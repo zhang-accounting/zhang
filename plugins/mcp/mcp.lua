@@ -20,7 +20,7 @@
 -- write tools, info and the router entry.
 
 -- VERSION is the Zhang release the script ships with (`[workspace.package] version` in Cargo.toml): bump them together
-local NAME, VERSION = "zhang-mcp", "0.3.0"
+local NAME, VERSION = "zhang-mcp", "0.3.1"
 local M = { name = NAME, version = VERSION, types = { "Router" }, writes = { "transaction", "open", "price" } }
 
 local fmt, concat, insert = string.format, table.concat, table.insert

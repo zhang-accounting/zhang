@@ -775,4 +775,4 @@ Where they work:
 | `router` exports actually served, `zhang.abi`, `zhang.plugin`, `zhang.seed`, `zhang.allowed_hosts`, `zhang.timeout_ms`, every host function above but the write functions, `allowed_paths`, `timeout`, `seed`, `features.plugins`, unknown plugin types ignored | 0.3.0 |
 | `zhang_write_preview`, `zhang_write_commit`, the `capabilities` export, `allowed_writes`, `zhang.allowed_writes` | 0.3.0 |
 | the `Analyzer` type (`manifest`, `analyze`), `zhang_convert`, analyzers in Lua, `zhang.max_memory` | 0.3.0 |
-| `WriteKind::Price` (`allowed_writes: "price"`, `PriceWrite`) | next release |
+| `WriteKind::Price` (`allowed_writes: "price"`, `PriceWrite`) | 0.3.1 |

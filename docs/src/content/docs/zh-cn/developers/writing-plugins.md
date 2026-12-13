@@ -630,4 +630,4 @@ fn route(request: Request) -> Result<Response, Error> {
 | 真正提供服务的 `router` 导出函数、`zhang.abi`、`zhang.plugin`、`zhang.seed`、`zhang.allowed_hosts`、`zhang.timeout_ms`、上面除写入函数之外的所有宿主函数、`allowed_paths`、`timeout`、`seed`、`features.plugins`、忽略未知插件类型 | 0.3.0 |
 | `zhang_write_preview`、`zhang_write_commit`、`capabilities` 导出函数、`allowed_writes`、`zhang.allowed_writes` | 0.3.0 |
 | `Analyzer` 类型（`manifest`、`analyze`）、`zhang_convert`、Lua 分析器、`zhang.max_memory` | 0.3.0 |
-| `WriteKind::Price`（`allowed_writes: "price"`、`PriceWrite`） | 下一版本 |
+| `WriteKind::Price`（`allowed_writes: "price"`、`PriceWrite`） | 0.3.1 |
