@@ -2371,7 +2371,7 @@ fn router_write_refuses_a_batch_over_its_bounds_before_the_ledger_sees_it() {
     assert_eq!(invalid("preview", r#"{"directives": []}"#), "the batch holds no directive");
     assert_eq!(
         invalid("preview", r#"{"directives": [{"kind": "balance"}]}"#),
-        "directives[0] has the kind \"balance\", which is not one of transaction, open"
+        "directives[0] has the kind \"balance\", which is not one of transaction, open, price"
     );
     assert_eq!(
         invalid(
