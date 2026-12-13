@@ -88,7 +88,7 @@ allows ([below](#what-the-server-allows)). These metadata keys are capabilities:
 |---|---|---|
 | `allowed_hosts` | HTTP requests to these hosts, within the hosts the server allows. Repeat the key for several hosts. | no network access |
 | `allowed_paths` | Read-only access to these files and directories of the ledger. Repeat the key for several. | no file access |
-| `allowed_writes` | Appending directives of these kinds to the ledger, through a router plugin's preview and commit: `"transaction"` or `"open"`. Repeat the key for both. Only when the server allows writes (`ZHANG_PLUGINS=write`). | no writes |
+| `allowed_writes` | Appending directives of these kinds to the ledger, through a router plugin's preview and commit: `"transaction"`, `"open"` or `"price"`. Repeat the key for several. Only when the server allows writes (`ZHANG_PLUGINS=write`). | no writes |
 | `timeout` | How long one call into the plugin may run, at most what the server allows. | 60 seconds, at most the server's limit (30 seconds unless set) |
 | `seed` | Nothing. Any text, mixed into the seed the plugin derives its random values from. | none |
 | `stage` | Where the plugin runs while the ledger loads: `"booked"`, after Zhang has booked the transactions, or `"raw"`, before. | `"booked"` |
@@ -120,7 +120,7 @@ A plugin granted both `allowed_paths` and `allowed_hosts` can send what it reads
 receives the whole ledger, so grant files and hosts together only to a plugin you would trust with both.
 :::
 
-**`allowed_writes`.** Each value is a kind of directive the plugin may append: `"transaction"` or `"open"`. It only
+**`allowed_writes`.** Each value is a kind of directive the plugin may append: `"transaction"`, `"open"` or `"price"`. It only
 takes effect for a plugin that declares it writes that kind (its `capabilities` export; a Lua script's `writes`
 table), and only while the plugin handles a request as a router. The plugin previews a batch of directives, which
 Zhang validates exactly as `POST /api/transactions/preview` does and writes exactly as `POST /api/transactions` would,

@@ -34,7 +34,7 @@ The settings of the `plugin` directive:
 | `allowed_origins` | browser origins (`scheme://host[:port]`) allowed to call the endpoint, comma-separated (`"https://ledger.example.com, http://localhost:5173"`) or the key repeated. Without it, only a page served by Zhang itself on `localhost` or `127.0.0.1` may call it; a Zhang behind a domain or a reverse proxy lists that address here | none |
 | `max_rows` | the most rows any tool returns | `"1000"` |
 | `write_tag` | the tag `add_transaction` puts on every entry it records, so you can find them later; `""` disables it | `"mcp"` |
-| `allowed_writes` | Zhang's own grant, one line per kind: `"transaction"` and `"open"`. With any, on a server run with `--plugins write`, the write tools are listed; see [Recording entries](#recording-entries) | none |
+| `allowed_writes` | Zhang's own grant, one line per kind: `"transaction"`, `"open"` and `"price"`. With any, on a server run with `--plugins write`, the write tools are listed; see [Recording entries](#recording-entries) | none |
 
 ### Run your own copy
 
@@ -120,6 +120,7 @@ The assistant is told what the ledger is, that amounts are exact decimals, to re
 | `preview_transaction` | the exact text a transaction would be written as, the file, the errors, and a `token` when it is clean; writes nothing | the same validation as the web UI's preview |
 | `add_transaction` | appends the transaction previewed with that `token` | the same append as the web UI |
 | `open_account` | appends an `open` directive, in one call; nothing when the account is already open with those commodities | the same append |
+| `add_price` | appends a `price` directive recording a commodity exchange rate, in one call; both commodities must already be defined | the same append |
 
 The named queries are the [built-in queries](/reference/builtin-queries/) of the app, run by name, so an answer here is the answer the web UI shows. Every result is returned both as text and as structured JSON with the cell encoding of `POST /api/query`: decimals and dates are strings, amounts are `{number, currency}`. A query that fails comes back as a tool error naming the line and column, which the assistant uses to correct itself. The write tools exist only when the directive grants writes and the server allows them.
 
@@ -134,6 +135,7 @@ plugin "zhang:mcp"
   timeout: "20s"
   allowed_writes: "transaction"     ; Zhang lets this plugin append transactions
   allowed_writes: "open"            ; ... and open directives
+  allowed_writes: "price"           ; ... and price directives
 ```
 
 `allowed_writes` is the same kind of line as `allowed_paths` or `allowed_hosts`. Without it, or on a server that runs plugins read-only, the write tools are not even listed, so a read-only deployment never shows them to the model; a grant the server does not allow is reported on the directive as [`PluginCapabilityReduced`](/reference/error-codes/#plugincapabilityreduced). With one kind granted, every write tool is listed, and a tool of the kind not granted answers with the exact line to add. The grant is the same for the built-in plugin and for a copy; grant it to a copy only when you trust the copy's code: see the [capabilities](/reference/directives/plugin/) of the `plugin` directive.
@@ -148,12 +150,14 @@ The token is valid for ten minutes and for one ledger state: anything written in
 
 Accounts are never created on the fly. When the preview reports `AccountDoesNotExist`, the assistant is told to ask you, then open the account explicitly with `open_account` (which a client also asks you to approve) and preview again. `open_account` writes nothing when the account is already open with the same commodities.
 
+Exchange rates are recorded with `add_price` in one call (taking `date`, `currency`, positive decimal string `amount`, optional `quote_currency` defaulting to the operating currency, and optional `metas`), subject to your client's approval prompt. Both `currency` and `quote_currency` must already be defined in the ledger at that date (`commodity` directive or `operating_currency`), or the write is refused before anything is written.
+
 ## Limits
 
 - `limit` defaults to 200 rows; asking for more than `max_rows` (1000) is answered with an error naming the cap. A result cut at the limit says `truncated: true`; the assistant can raise `limit`, narrow the query, or, for `journal`, `transactions` and `errors`, page on with `offset`.
 - Each query has the 10 second time limit and the result size limit of the Query page; a request as a whole has the plugin's `timeout`.
 - Request bodies over 1 MiB are refused, and so is an `Origin` or `Host` header over 2 KiB. A tool's text arguments have caps its schema states (`maxLength`): 16 KiB of BQL, 1 KiB of account name, 4 KiB of any other text.
-- A write is one transaction, or one `open`, per call; a preview token lives ten minutes; one entry is committed per reload cycle (the next one waits for the reload, which takes a moment).
+- A write is one transaction, one `open`, or one `price`, per call; a preview token lives ten minutes; one entry is committed per reload cycle (the next one waits for the reload, which takes a moment).
 
 ## Troubleshooting
 
@@ -167,7 +171,7 @@ Accounts are never created on the fly. When the preview reports `AccountDoesNotE
 | the ledger does not load: "plugin module not found: zhang:mcp" | the Zhang was released before the plugin was built in | upgrade Zhang, or [run a copy](#run-your-own-copy) of the plugin of your Zhang's release |
 | the client says the server needs OAuth | it got a `401` before any header was configured | configure the header first; Zhang's `401` carries no OAuth metadata |
 | the assistant says it has no tool to record a transaction | the directive has no `allowed_writes` line, or the server runs plugins read-only, its default (the ledger then reports `PluginCapabilityReduced` for `allowed_writes`) | add the lines of [Recording entries](#recording-entries) and reload; start Zhang with `--plugins write` (or `ZHANG_PLUGINS=write`) |
-| the assistant says Zhang does not let the plugin write transactions, or open accounts | the `allowed_writes` line for that kind is missing | add the line the message names and reload |
+| the assistant says Zhang does not let the plugin write transactions, open accounts or record prices | the `allowed_writes` line for that kind is missing | add the line the message names and reload |
 | `add_transaction` answers that the ledger changed | something was written since the preview, or the token is older than ten minutes, or it was already used | let the assistant preview again and show you the new text |
 | `add_transaction` failed with a `504` (or `500`), yet the entry is in the ledger | the request failed after the entry was written, for example at the plugin's `timeout`; the response says the entry is recorded (the `zhang-plugin-committed` header and a `committed` object), but many clients show the assistant only the failure | before recording it again, ask the assistant to look for it with `transactions` and `tags: ["mcp"]`: a new preview mints a new token, so an assistant that retries from the start records the entry twice. Raise `timeout` if it happens often |
 

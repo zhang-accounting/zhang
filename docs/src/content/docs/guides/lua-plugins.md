@@ -52,7 +52,7 @@ The script is one chunk that returns a table:
 | `router` | for a router | The function that answers a request. |
 | `analyze` | for an analyzer | The function that analyses the ledger ([Analyzers](#analyzers)). |
 | `analysis_abi`, `namespace`, `consumes`, `open_meta`, `diagnostics`, `tables`, `columns` | for an analyzer | Its manifest, the fields of [the manifest](/developers/writing-plugins/#the-manifest) as Lua tables: `analysis_abi = 1`, `consumes = { "custom:shop" }`, `tables = { { name = "items", kind = "records", columns = { … } } }`. |
-| `writes` | no | The kinds of directives the plugin appends with `zhang.write`, `{ "transaction", "open" }`. The ledger owner grants them with `allowed_writes` on the `plugin` directive; without the declaration the write functions raise `unavailable: …`, without the grant `denied: …`. |
+| `writes` | no | The kinds of directives the plugin appends with `zhang.write`, `{ "transaction", "open", "price" }`. The ledger owner grants them with `allowed_writes` on the `plugin` directive; without the declaration the write functions raise `unavailable: …`, without the grant `denied: …`. |
 
 Zhang runs the chunk when it loads the ledger, to read the name, the version, the types and an analyzer's manifest, and again for every request and every analysis. Every run starts from scratch, in a fresh interpreter: no global, no table and no upvalue survives from one request to the next, and nothing is shared between plugins.
 

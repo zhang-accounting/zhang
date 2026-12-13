@@ -55,7 +55,7 @@ plugin "plugins/large_expense.wasm"
 |---|---|---|
 | `allowed_hosts` | 向这些主机发送 HTTP 请求，限于服务器允许的主机。有多个主机时重复这个键。 | 无网络访问 |
 | `allowed_paths` | 读取账本中的这些文件和目录。有多个时重复这个键。 | 无文件访问 |
-| `allowed_writes` | 在处理请求时（比如一个记账助手）往你的账本文件里添加这些种类的条目：`"transaction"` 或 `"open"`，并且只在 `zhang serve` 以 `--plugins write`（`ZHANG_PLUGINS=write`）运行时生效。两种都要就重复这个键。 | 不能写入 |
+| `allowed_writes` | 在处理请求时（比如一个记账助手）往你的账本文件里添加这些种类的条目：`"transaction"`、`"open"` 或 `"price"`，并且只在 `zhang serve` 以 `--plugins write`（`ZHANG_PLUGINS=write`）运行时生效。需要多种就重复这个键。 | 不能写入 |
 | `timeout` | 每次调用最多运行这么久，不超过服务器允许的时长：整秒数（`"90"`），或带单位 `ms`、`s`、`m` 或 `h` 的数字（`"500ms"`、`"2m"`） | 60 秒，不超过服务器的限制（未设置时为 30 秒） |
 | `seed` | 不增加任何权限。可以是任意文本：它会改变插件派生随机值所用的种子。 | 默认种子 |
 

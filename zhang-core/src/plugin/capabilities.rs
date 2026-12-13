@@ -28,7 +28,7 @@
 //!   plugin you would trust with both.
 //! - `allowed_writes` (multi-valued) lets a router plugin append directives of these kinds to the ledger
 //!   through the `zhang_write_preview` and `zhang_write_commit` host functions ([`crate::plugin::write`]):
-//!   `transaction` or `open`. No entry means no writes, whatever the plugin declares. Any other value is a
+//!   `transaction`, `open` or `price`. No entry means no writes, whatever the plugin declares. Any other value is a
 //!   `ParseInvalidMeta` error on the directive and grants nothing.
 //!
 //!   **Warning:** a plugin granted `allowed_writes` can add entries to the ledger's files. It cannot edit
@@ -782,13 +782,17 @@ mod test {
         let declaration = PluginDeclaration::parse(&directive(&[
             ("allowed_writes", "open"),
             ("allowed_writes", " transaction "),
+            ("allowed_writes", "price"),
             ("allowed_writes", "open"),
         ]));
 
-        assert_eq!(declaration.capabilities.allowed_writes, vec![WriteKind::Open, WriteKind::Transaction]);
+        assert_eq!(
+            declaration.capabilities.allowed_writes,
+            vec![WriteKind::Open, WriteKind::Transaction, WriteKind::Price]
+        );
         assert_eq!(declaration.errors, vec![]);
         assert_eq!(declaration.config, map(&[("allowed_writes", "open")]));
-        assert_eq!(declaration.directive.meta["allowed_writes"], vec!["open", " transaction ", "open"]);
+        assert_eq!(declaration.directive.meta["allowed_writes"], vec!["open", " transaction ", "price", "open"]);
     }
 
     #[test]

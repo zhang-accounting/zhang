@@ -34,7 +34,7 @@ MCP 端点是 `POST <你的张记账地址>/api/plugins/zhang-mcp/mcp`，例如 
 | `allowed_origins` | 允许调用端点的浏览器来源（`scheme://host[:port]`），用逗号分隔（`"https://ledger.example.com, http://localhost:5173"`）或重复该键。不设置时，只有张记账自己在 `localhost` 或 `127.0.0.1` 上提供的页面可以调用；部署在域名或反向代理之后的张记账要在这里列出那个地址 | 无 |
 | `max_rows` | 任何工具最多返回的行数 | `"1000"` |
 | `write_tag` | `add_transaction` 给每条记录的条目加上的标签，便于日后查找；`""` 关闭 | `"mcp"` |
-| `allowed_writes` | 张记账自己的授权，每种一行：`"transaction"` 和 `"open"`。有任何一行、并且服务器以 `--plugins write` 运行时，写入工具就会被列出；见[记录条目](#记录条目) | 无 |
+| `allowed_writes` | 张记账自己的授权，每种一行：`"transaction"`、`"open"` 和 `"price"`。有任何一行、并且服务器以 `--plugins write` 运行时，写入工具就会被列出；见[记录条目](#记录条目) | 无 |
 
 ### 运行你自己的副本
 
@@ -120,6 +120,7 @@ npx @modelcontextprotocol/inspector --cli http://localhost:8000/api/plugins/zhan
 | `preview_transaction` | 一笔交易将被写入的确切文本、文件、错误，以及（干净时的）`token`；不写入任何内容 | 和网页界面预览相同的校验 |
 | `add_transaction` | 追加用该 `token` 预览过的那笔交易 | 和网页界面相同的追加 |
 | `open_account` | 一次调用追加一条 `open` 指令；账户已以相同商品开户时不写入 | 同样的追加 |
+| `add_price` | 一次调用追加一条 `price` 指令记录汇率；两种货币都必须已在账本中声明 | 同样的追加 |
 
 这些具名查询就是应用的[内置查询](/zh-cn/reference/builtin-queries/)，按名称运行，所以这里的答案就是网页界面显示的答案。每个结果同时以文本和结构化 JSON 返回，采用 `POST /api/query` 的单元格编码：小数和日期是字符串，金额是 `{number, currency}`。失败的查询会以工具错误返回，并指出行和列，助手据此自行纠正。写入工具只在指令授予写入、并且服务器允许写入时存在。
 
@@ -132,6 +133,7 @@ plugin "zhang:mcp"
   timeout: "20s"
   allowed_writes: "transaction"     ; 张记账允许这个插件追加交易
   allowed_writes: "open"            ; ……以及 open 指令
+  allowed_writes: "price"           ; ……以及 price 指令
 ```
 
 `allowed_writes` 和 `allowed_paths`、`allowed_hosts` 是同一类行。没有它，或者服务器以只读方式运行插件时，写入工具根本不会被列出，所以只读部署永远不会把它们展示给模型；服务器不允许的授权会作为 [`PluginCapabilityReduced`](/zh-cn/reference/error-codes/#plugincapabilityreduced) 报告在指令上。授予其中一种时，所有写入工具都会被列出，未被授予那一种的工具会回答应该添加的那一行。内置插件和副本的授权方式相同；只有在你信任副本的代码时才把授权给它：见 `plugin` 指令的[能力](/zh-cn/reference/directives/plugin/)。
@@ -146,12 +148,14 @@ token 的有效期是十分钟，并且只对一个账本状态有效：在此�
 
 账户永远不会被顺手创建。预览报告 `AccountDoesNotExist` 时，助手被要求先问你，然后用 `open_account` 显式开户（客户端同样会请你批准），再重新预览。账户已以相同商品开户时，`open_account` 不写入任何内容。
 
+汇率通过 `add_price` 一次调用追加（接收 `date`、`currency`、严格大于 0 的十进制字符串 `amount`、可选的 `quote_currency` 默认记账本位币，以及可选的 `metas`），同样由客户端弹出审批确认。`currency` 和 `quote_currency` 在该日期都必须已在账本中声明（`commodity` 指令或 `operating_currency`），否则在写入任何内容前就会被拒绝。
+
 ## 限制
 
 - `limit` 默认 200 行；请求超过 `max_rows`（1000）会得到一个指出上限的错误。被截断的结果会标明 `truncated: true`；助手可以提高 `limit`、缩小查询，或者对 `journal`、`transactions` 和 `errors` 用 `offset` 翻页。
 - 每条查询有和查询页面相同的 10 秒时间限制和结果大小限制；整个请求受插件的 `timeout` 限制。
 - 超过 1 MiB 的请求体会被拒绝，超过 2 KiB 的 `Origin` 或 `Host` 头也一样。工具的文本参数有上限，并在其 schema 中写明（`maxLength`）：BQL 16 KiB，账户名 1 KiB，其他文本 4 KiB。
-- 每次调用写入一笔交易或一条 `open`；预览 token 存活十分钟；每个重新加载周期只提交一条条目（下一条要等重新加载完成，这只需片刻）。
+- 每次调用写入一笔交易、一条 `open` 或一条 `price`；预览 token 存活十分钟；每个重新加载周期只提交一条条目（下一条要等重新加载完成，这只需片刻）。
 
 ## 排错
 
@@ -165,7 +169,7 @@ token 的有效期是十分钟，并且只对一个账本状态有效：在此�
 | 账本加载失败："plugin module not found: zhang:mcp" | 这个张记账发布于插件内置之前 | 升级张记账，或[运行](#运行你自己的副本)你的张记账版本自带的插件副本 |
 | 客户端说服务器需要 OAuth | 在配置请求头之前它收到了 `401` | 先配置请求头；张记账的 `401` 不带 OAuth 元数据 |
 | 助手说它没有记录交易的工具 | 指令中没有 `allowed_writes` 行，或者服务器以只读方式运行插件（默认如此，此时账本会为 `allowed_writes` 报告 `PluginCapabilityReduced`） | 加上[记录条目](#记录条目)中的那几行并重新加载；用 `--plugins write`（或 `ZHANG_PLUGINS=write`）启动张记账 |
-| 助手说张记账不允许插件写入交易或开户 | 缺少对应种类的 `allowed_writes` 行 | 加上错误信息中指出的那一行并重新加载 |
+| 助手说张记账不允许插件写入交易、开户或记录汇率 | 缺少对应种类的 `allowed_writes` 行 | 加上错误信息中指出的那一行并重新加载 |
 | `add_transaction` 回答账本已变化 | 预览之后有内容被写入，或 token 超过十分钟，或它已被用过 | 让助手重新预览并把新文本展示给你 |
 | `add_transaction` 以 `504`（或 `500`）失败，但条目已经在账本里 | 请求在条目写入之后失败，例如到了插件的 `timeout`；响应会说明条目已经记录（`zhang-plugin-committed` 头和 `committed` 对象），但很多客户端只把失败交给助手 | 再次记录之前，先让助手用 `transactions` 加 `tags: ["mcp"]` 查找它：新的预览会签发新的 token，所以从头重试的助手会把条目记录两次。经常发生时请提高 `timeout` |
 

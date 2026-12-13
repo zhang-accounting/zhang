@@ -321,7 +321,7 @@ pub enum InvalidKind {
     InvalidLink,
     BeancountLink,
     InvalidFlag,
-    /// a date that cannot be read (an `open` of a plugin's write batch)
+    /// a date that cannot be read (an `open` or `price` of a plugin's write batch)
     InvalidDate,
     /// an `open` of an account that is open already, with other commodities than the request lists (a plugin's write
     /// batch): the account's commodities are not changed through a plugin
@@ -344,10 +344,16 @@ pub enum TransactionField {
     Tags,
     Links,
     Flag,
-    /// an `open` of a plugin's write batch: its `date`
+    /// an `open` or `price` of a plugin's write batch: its `date`
     Date,
     /// an `open` of a plugin's write batch: its `commodities`
     Commodities,
+    /// a `price` of a plugin's write batch: its `currency`
+    Currency,
+    /// a `price` of a plugin's write batch: its `amount`
+    Amount,
+    /// a `price` of a plugin's write batch: its `quote_currency`
+    QuoteCurrency,
 }
 
 /// An error the ledger would report against a transaction once written.
@@ -469,7 +475,7 @@ pub struct PluginEntity {
     /// where a router plugin serves requests, `/api/plugins/{name}`; null for a plugin that is not a
     /// router, and for a router whose name an earlier router plugin already serves
     pub route: Nullable<String>,
-    /// the kinds of directives the plugin declares it writes, `transaction` or `open`, from its `capabilities`
+    /// the kinds of directives the plugin declares it writes, `transaction`, `open` or `price`, from its `capabilities`
     /// export; empty for a plugin that writes nothing
     pub writes_requested: Vec<String>,
     /// the kinds of directives its `plugin` directive lets it write, its `allowed_writes` values; it writes the

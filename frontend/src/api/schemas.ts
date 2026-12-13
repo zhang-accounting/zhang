@@ -2323,7 +2323,7 @@ export interface operations {
                */
               writes_granted: string[];
               /**
-               * @description the kinds of directives the plugin declares it writes, `transaction` or `open`, from its `capabilities`
+               * @description the kinds of directives the plugin declares it writes, `transaction`, `open` or `price`, from its `capabilities`
                *     export; empty for a plugin that writes nothing
                */
               writes_requested: string[];
@@ -3178,7 +3178,20 @@ export interface operations {
                */
               field_errors: {
                 /** @enum {string} */
-                field: 'unit' | 'cost' | 'price' | 'account' | 'metas' | 'tags' | 'links' | 'flag' | 'date' | 'commodities';
+                field:
+                  | 'unit'
+                  | 'cost'
+                  | 'price'
+                  | 'account'
+                  | 'metas'
+                  | 'tags'
+                  | 'links'
+                  | 'flag'
+                  | 'date'
+                  | 'commodities'
+                  | 'currency'
+                  | 'amount'
+                  | 'quote_currency';
                 /**
                  * @description why it cannot be written, for a client to tell in its own words with `value`
                  * @enum {string}
@@ -3532,7 +3545,20 @@ export interface operations {
                */
               field_errors: {
                 /** @enum {string} */
-                field: 'unit' | 'cost' | 'price' | 'account' | 'metas' | 'tags' | 'links' | 'flag' | 'date' | 'commodities';
+                field:
+                  | 'unit'
+                  | 'cost'
+                  | 'price'
+                  | 'account'
+                  | 'metas'
+                  | 'tags'
+                  | 'links'
+                  | 'flag'
+                  | 'date'
+                  | 'commodities'
+                  | 'currency'
+                  | 'amount'
+                  | 'quote_currency';
                 /**
                  * @description why it cannot be written, for a client to tell in its own words with `value`
                  * @enum {string}

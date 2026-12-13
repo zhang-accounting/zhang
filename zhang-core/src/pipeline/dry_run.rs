@@ -1,12 +1,12 @@
-//! A dry run of one transaction, or of one `open`: what the ledger would report against it once written, found by the
-//! stages a load checks it with, without writing it. A batch of directives previewed together is checked one at a
-//! time, each with the earlier ones of the batch counted as written ([`Ledger::check_transaction_with`]).
+//! A dry run of one transaction, one `open`, or one `price`: what the ledger would report against it once written,
+//! found by the stages a load checks it with, without writing it. A batch of directives previewed together is checked
+//! one at a time, each with the earlier ones of the batch counted as written ([`Ledger::check_transaction_with`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use zhang_ast::amount::Amount;
 use zhang_ast::error::ErrorKind;
-use zhang_ast::{Directive, Open, SpanInfo, Spanned, Transaction};
+use zhang_ast::{Directive, Open, Price, SpanInfo, Spanned, Transaction};
 
 use super::balance::AccountCommodities;
 use super::validate::Watched;
@@ -132,6 +132,30 @@ impl Ledger {
             open_with: (!same).then(|| open_with.to_vec()),
             closed: None,
         }
+    }
+
+    /// Check what a load of the ledger would report against `price` once written: whether both `price.currency` and
+    /// `price.amount.commodity` are defined at its date (by the ledger's options or by a `commodity` directive sorted
+    /// before it, `with` included). Nothing is written.
+    pub fn check_price(&self, price: &Price, with: &[Directive]) -> Vec<(ErrorKind, HashMap<String, String>)> {
+        let span = dry_run_span(0);
+        let stream = self.stream_until(Spanned::new(Directive::Price(price.clone()), span), None, with);
+        let mut defined: HashSet<&str> = self.options.commodities().map(|it| it.name.as_str()).collect();
+        for directive in &stream {
+            if let Directive::Commodity(commodity) = &directive.data {
+                defined.insert(commodity.currency.as_str());
+            }
+        }
+        let mut errors = vec![];
+        for commodity in [&price.currency, &price.amount.commodity] {
+            if !defined.contains(commodity.as_str()) {
+                errors.push((
+                    ErrorKind::CommodityDoesNotDefine,
+                    HashMap::from([("commodity_name".to_owned(), commodity.clone())]),
+                ));
+            }
+        }
+        errors
     }
 
     /// the dated directives of the ledger and `with`, sorted as a load sorts them, with `candidate` in place of
@@ -489,3 +513,7 @@ mod test {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "dry_run_tests.rs"]
+mod price_tests;

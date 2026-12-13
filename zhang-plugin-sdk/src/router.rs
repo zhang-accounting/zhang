@@ -7,7 +7,7 @@
 //! Every request runs in a fresh plugin instance: nothing survives between requests. The ledger is read-only:
 //! [`query`] and [`query_with_params`] run BQL over it, [`schema`] lists what a query can use, [`ledger_info`]
 //! describes the ledger, and no host function changes it, with one exception a plugin opts into and the ledger owner
-//! grants: [`write_preview`] and [`write_commit`] append transactions and `open`s to the ledger's files (see
+//! grants: [`write_preview`] and [`write_commit`] append transactions, `open`s and `price`s to the ledger's files (see
 //! "Writes" below). All of them answer [`HostErrorKind::Unavailable`](crate::HostErrorKind::Unavailable) outside a
 //! request, e.g. in a processor.
 //!
@@ -30,8 +30,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 pub use zhang_shared::plugin_abi::{
-    Encoding as BodyEncoding, LedgerInfo, MetaWrite, OpenWrite, PostingWrite, QueryParam as Param, Request, Response, TransactionWrite, UnitWrite, WriteBatch,
-    WriteCommitted, WriteDirective, WriteKind, WritePreview, WritePreviewEntry,
+    Encoding as BodyEncoding, LedgerInfo, MetaWrite, OpenWrite, PostingWrite, PriceWrite, QueryParam as Param, Request, Response, TransactionWrite, UnitWrite,
+    WriteBatch, WriteCommitted, WriteDirective, WriteKind, WritePreview, WritePreviewEntry,
 };
 
 use crate::abi;
@@ -346,7 +346,7 @@ mod test {
 mod write_test {
     use serde_json::json;
 
-    use super::{batch, OpenWrite, PostingWrite, TransactionWrite, UnitWrite, WriteDirective, WritePreview};
+    use super::{batch, MetaWrite, OpenWrite, PostingWrite, PriceWrite, TransactionWrite, UnitWrite, WriteDirective, WritePreview};
     use crate::error::{host_result, HostErrorKind};
 
     #[test]
@@ -381,6 +381,16 @@ mod write_test {
                 tags: vec!["mcp".into()],
                 ..Default::default()
             }),
+            WriteDirective::Price(PriceWrite {
+                date: "2026-10-13".into(),
+                currency: "JPY".into(),
+                amount: "0.0475".into(),
+                quote_currency: Some("CNY".into()),
+                metas: vec![MetaWrite {
+                    key: "source".into(),
+                    value: "ecb".into(),
+                }],
+            }),
         ];
         let encoded: serde_json::Value = serde_json::from_slice(&batch(&directives, Some("t0k")).unwrap()).unwrap();
         assert_eq!(
@@ -394,6 +404,8 @@ mod write_test {
                         {"account": "Assets:Cash", "unit": null},
                      ],
                      "tags": ["mcp"], "links": [], "metas": []},
+                    {"kind": "price", "date": "2026-10-13", "currency": "JPY", "amount": "0.0475", "quote_currency": "CNY",
+                     "metas": [{"key": "source", "value": "ecb"}]},
                 ],
                 "token": "t0k",
             })

@@ -294,6 +294,23 @@ pub struct OpenAccountRequest {
     pub metas: Vec<MetaRequest>,
 }
 
+/// A `price` of a commodity, as a plugin's write batch carries one (`zhang_write_preview`, kind `price`).
+#[derive(Schematic, Deserialize)]
+pub struct PriceRequest {
+    /// the date of the `price`, `2026-10-13`, or the ledger's wall-clock date and time as [`LedgerDateTime`] reads it
+    pub date: String,
+    /// the commodity being priced, e.g. `JPY`
+    pub currency: String,
+    /// the rate as a decimal string strictly greater than zero, e.g. `"0.0475"`
+    pub amount: String,
+    /// the currency `amount` is denominated in, e.g. `CNY`; defaults to the ledger's operating currency when absent
+    #[serde(default)]
+    pub quote_currency: Option<String>,
+    /// metadata of the `price`, checked like a transaction's `metas`
+    #[serde(default)]
+    pub metas: Vec<MetaRequest>,
+}
+
 #[derive(Schematic, Deserialize)]
 pub struct QueryRequest {
     /// the BQL query text

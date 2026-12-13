@@ -52,7 +52,7 @@ return M
 | `router` | router 需要 | 响应请求的函数。 |
 | `analyze` | 分析器需要 | 分析账本的函数（[分析器](#分析器)）。 |
 | `analysis_abi`、`namespace`、`consumes`、`open_meta`、`diagnostics`、`tables`、`columns` | 分析器需要 | 它的清单，即[清单](/zh-cn/developers/writing-plugins/#清单)中的字段，写成 Lua 表：`analysis_abi = 1`、`consumes = { "custom:shop" }`、`tables = { { name = "items", kind = "records", columns = { … } } }`。 |
-| `writes` | 否 | 插件用 `zhang.write` 追加的指令种类，`{ "transaction", "open" }`。账本所有者在 `plugin` 指令上用 `allowed_writes` 授予它们；没有声明时写入函数抛出 `unavailable: …`，没有授予时抛出 `denied: …`。 |
+| `writes` | 否 | 插件用 `zhang.write` 追加的指令种类，`{ "transaction", "open", "price" }`。账本所有者在 `plugin` 指令上用 `allowed_writes` 授予它们；没有声明时写入函数抛出 `unavailable: …`，没有授予时抛出 `denied: …`。 |
 
 张记账加载账本时运行这个代码块以读取名字、版本、类型和分析器的清单，之后每个请求、每次分析再运行一次。每次运行都从头开始，在一个全新的解释器里：全局变量、表和 upvalue 都不会从一个请求残留到下一个请求，插件之间也不共享任何东西。
 

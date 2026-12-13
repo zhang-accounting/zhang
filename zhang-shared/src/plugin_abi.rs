@@ -492,7 +492,7 @@ pub struct BuiltinQueryCall {
     pub params: BTreeMap<String, serde_json::Value>,
 }
 
-/// What a plugin's optional [`export::CAPABILITIES`] export answers: `{"writes": ["transaction", "open"]}`, the kinds
+/// What a plugin's optional [`export::CAPABILITIES`] export answers: `{"writes": ["transaction", "open", "price"]}`, the kinds
 /// of directives it wants to append through `zhang_write_preview` and `zhang_write_commit`. The host reads it while
 /// the plugin registers, ignores a kind it does not know with a warning, and only lets the plugin write the kinds it
 /// declared *and* its `plugin` directive grants with `allowed_writes`. A plugin without the export declares nothing.
@@ -512,13 +512,15 @@ pub enum WriteKind {
     Transaction,
     /// an `open` of an account
     Open,
+    /// a `price` of a commodity
+    Price,
 }
 
 impl WriteKind {
     /// every kind, in the order the docs list them
-    pub const ALL: [WriteKind; 2] = [WriteKind::Transaction, WriteKind::Open];
+    pub const ALL: [WriteKind; 3] = [WriteKind::Transaction, WriteKind::Open, WriteKind::Price];
 
-    /// the kind named `name` exactly as it is written on the wire: `transaction` or `open`
+    /// the kind named `name` exactly as it is written on the wire: `transaction`, `open` or `price`
     pub fn parse(name: &str) -> Option<WriteKind> {
         WriteKind::ALL.into_iter().find(|kind| kind.name() == name)
     }
@@ -528,6 +530,7 @@ impl WriteKind {
         match self {
             WriteKind::Transaction => "transaction",
             WriteKind::Open => "open",
+            WriteKind::Price => "price",
         }
     }
 }
@@ -553,7 +556,7 @@ impl Display for WriteKind {
 /// ```
 ///
 /// A `transaction` entry is what `POST /api/transactions` takes ([`TransactionWrite`] is the typed view); an `open`
-/// entry is an [`OpenWrite`]. Amounts are strings: a JSON number anywhere in the batch is refused as `invalid`, so a
+/// entry is an [`OpenWrite`]; a `price` entry is a [`PriceWrite`]. Amounts are strings: a JSON number anywhere in the batch is refused as `invalid`, so a
 /// float can never change a balance. At most 50 directives, whose text is at most 64 KiB, in an input of at most 1 MiB.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteBatch {
@@ -572,6 +575,7 @@ pub struct WriteBatch {
 pub enum WriteDirective {
     Transaction(TransactionWrite),
     Open(OpenWrite),
+    Price(PriceWrite),
 }
 
 /// A transaction to append, as `POST /api/transactions` takes one.
@@ -646,6 +650,22 @@ pub struct OpenWrite {
     /// the `booking_method` metadata, e.g. `FIFO`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub booking_method: Option<String>,
+    #[serde(default)]
+    pub metas: Vec<MetaWrite>,
+}
+
+/// A `price` to append: `2026-10-13 price JPY 0.0475 CNY`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriceWrite {
+    /// the date, `2026-10-13`, or a wall-clock date and time
+    pub date: String,
+    /// the commodity being priced, e.g. `JPY`
+    pub currency: String,
+    /// the rate as a decimal string, strictly above zero, keeping its scale: `"0.0475"`
+    pub amount: String,
+    /// the currency `amount` is denominated in, e.g. `CNY`; defaults to the ledger's `operating_currency` when absent
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_currency: Option<String>,
     #[serde(default)]
     pub metas: Vec<MetaWrite>,
 }
