@@ -1000,7 +1000,10 @@ async fn a_plugin_previews_and_commits_prices_in_beancount_with_price_map_update
     }]);
     let previewed = preview_commit_and_reload(&router, &reload_sender, bean_price).await;
     assert_eq!(previewed["file"], "data/2026/10.bean");
-    assert_eq!(previewed["entries"][0]["text"], "2026-10-13 price JPY 0.047525 CNY\n  source: \"fx\"\n  time: \"08:15:00\"");
+    assert_eq!(
+        previewed["entries"][0]["text"],
+        "2026-10-13 price JPY 0.047525 CNY\n  source: \"fx\"\n  time: \"08:15:00\""
+    );
     assert!(read(bean.dir(), "main.bean").contains("include \"data/2026/10.bean\""));
 
     let day = NaiveDate::from_ymd_opt(2026, 10, 13).unwrap();

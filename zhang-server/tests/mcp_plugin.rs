@@ -981,7 +981,11 @@ async fn without_a_grant_the_write_tools_are_hidden_and_with_one_the_others_name
     let reply = post(
         &router,
         &[],
-        &request(6, "tools/call", json!({"name": "add_price", "arguments": {"date": "2024-03-15", "currency": "USD", "amount": "7.2"}})),
+        &request(
+            6,
+            "tools/call",
+            json!({"name": "add_price", "arguments": {"date": "2024-03-15", "currency": "USD", "amount": "7.2"}}),
+        ),
     )
     .await;
     assert_eq!(reply.json()["error"]["code"], -32602);
