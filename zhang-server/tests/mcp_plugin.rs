@@ -978,6 +978,14 @@ async fn without_a_grant_the_write_tools_are_hidden_and_with_one_the_others_name
     )
     .await;
     assert_eq!(reply.json()["error"]["code"], -32602);
+    let reply = post(
+        &router,
+        &[],
+        &request(6, "tools/call", json!({"name": "add_price", "arguments": {"date": "2024-03-15", "currency": "USD", "amount": "7.2"}})),
+    )
+    .await;
+    assert_eq!(reply.json()["error"]["code"], -32602);
+    assert_eq!(reply.json()["error"]["message"], "Unknown tool: add_price");
     let router = server(&dir, &writable()).await;
     let mut expected: Vec<&str> = READ_TOOLS.to_vec();
     expected.extend(WRITE_TOOLS);
@@ -1116,7 +1124,7 @@ async fn write_session(dir: TempDir) {
     let add_price_tool = find_tool("add_price");
     assert_eq!(
         add_price_tool["annotations"],
-        json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})
+        json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false})
     );
     assert_eq!(add_price_tool["inputSchema"]["additionalProperties"], false);
     assert_eq!(add_price_tool["inputSchema"]["required"], json!(["date", "currency", "amount"]));
@@ -1276,14 +1284,14 @@ async fn add_price_records_reads_back_and_rejects_invalid_or_undeclared_commodit
             json!({
                 "date": "2024-03-15",
                 "currency": "JPY",
-                "amount": "0.041384",
+                "amount": "0.047525",
                 "metas": {"source": "reference"}
             }),
         )
         .await;
         assert_eq!(added["recorded"], true, "{added}");
         assert_eq!(added["file"], "data/2024/03.zhang");
-        assert_eq!(added["text"], "2024-03-15 price JPY 0.041384 CNY\n  source: \"reference\"");
+        assert_eq!(added["text"], "2024-03-15 price JPY 0.047525 CNY\n  source: \"reference\"");
         reload.reload_and_wait().await.unwrap();
 
         // read back through the `prices` tool (direct and reverse)
@@ -1291,7 +1299,10 @@ async fn add_price_records_reads_back_and_rejects_invalid_or_undeclared_commodit
         assert_eq!(jpy["row_count"], 1, "{jpy}");
         assert_eq!(cell(&jpy, 0, "currency"), "JPY");
         assert_eq!(cell(&jpy, 0, "date"), "2024-03-15");
-        assert_eq!(cell(&jpy, 0, "rate"), "0.041384");
+        assert_eq!(cell(&jpy, 0, "rate"), "0.047525");
+        let cny_in_jpy = structured(&router, "prices", json!({"commodity": "CNY", "currency": "JPY"})).await;
+        assert_eq!(cny_in_jpy["row_count"], 1, "{cny_in_jpy}");
+        assert!((number(cell(&cny_in_jpy, 0, "rate")) - 1.0 / 0.047525).abs() < 1e-6, "{cny_in_jpy}");
 
         // explicit quote_currency and time component
         let timed = structured(
@@ -1346,9 +1357,9 @@ async fn add_price_records_reads_back_and_rejects_invalid_or_undeclared_commodit
             let err = error_text(&router, "add_price", json!({"date": "2024-03-17", "currency": "JPY", "amount": bad_amount})).await;
             assert!(err.contains("strictly greater than zero"), "{bad_amount}: {err}");
         }
-        let float_err = error_text(&router, "add_price", json!({"date": "2024-03-17", "currency": "JPY", "amount": 0.041384})).await;
+        let float_err = error_text(&router, "add_price", json!({"date": "2024-03-17", "currency": "JPY", "amount": 0.047525})).await;
         assert!(float_err.contains("never a number"), "{float_err}");
-        let bad_date = error_text(&router, "add_price", json!({"date": "2024-13-01", "currency": "JPY", "amount": "0.041384"})).await;
+        let bad_date = error_text(&router, "add_price", json!({"date": "2024-13-01", "currency": "JPY", "amount": "0.047525"})).await;
         assert!(bad_date.contains("the argument `date`"), "{bad_date}");
 
         assert_eq!(std::fs::read_to_string(&main_path).unwrap(), main_before, "main file unchanged");

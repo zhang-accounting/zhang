@@ -987,12 +987,16 @@ local function host_failure(err)
   return error_text(err):match("^(%l+): (.*)$")
 end
 
--- run a write call; a host failure of a known kind is a tool error the model can act on
-local function with_host(run)
+-- run a write call; a host failure of a known kind is a tool error the model can act on.
+-- `conflict_remedy` overrides the transaction preview/add guidance for one-shot tools.
+local function with_host(run, conflict_remedy)
   local ok, result = pcall(run)
   if ok then return result end
   local kind, message = host_failure(result)
   if kind == "conflict" then
+    if conflict_remedy then
+      tool_error("the ledger changed or is reloading (" .. message .. "): " .. conflict_remedy)
+    end
     -- the host names what differs between the token and the batch it is asked to commit; each case has its own remedy
     if message:find("expired", 1, true) then
       tool_error("the preview expired (a token is valid for 10 minutes): run preview_transaction again, show the user the text, then add_transaction with the new token")
@@ -1151,9 +1155,10 @@ local WRITE_TOOLS = {
       return { recorded = true, already_open = false, account = open.account, text = entry.text, file = committed.file, bytes = committed.bytes }
     end, { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
   tool("add_price", "Record a price",
-    "Append a `price` directive recording the exchange rate of a commodity, in one call. Amounts are decimal strings "
-    .. "strictly greater than zero. Both `currency` and `quote_currency` (default: the ledger's operating currency) must "
-    .. "already be defined in the ledger. Nothing is ever edited or deleted.",
+    "Append a `price` directive recording the exchange rate of a commodity, in one call. Each call appends a new line; "
+    .. "call `prices` first to check existing rates. Amounts are decimal strings strictly greater than zero. Both "
+    .. "`currency` and `quote_currency` (default: the ledger's operating currency) must already be defined in the ledger. "
+    .. "Nothing is ever edited or deleted.",
     {
       required("date", "datetime", "the day of the price, YYYY-MM-DD, optionally with a time HH:MM:SS"),
       required("currency", "str", "the commodity being priced, e.g. JPY or AAPL"),
@@ -1180,14 +1185,15 @@ local WRITE_TOOLS = {
         metas = metas,
       }
       local directives = { price }
-      local preview = with_host(function() return write_preview(directives) end)
+      local retry_hint = "wait for the reload to finish, then call `prices` to check whether the rate was recorded before retrying `add_price`"
+      local preview = with_host(function() return write_preview(directives) end, retry_hint)
       local entry = (preview.entries or {})[1] or {}
       if preview.ok ~= true or type(preview.token) ~= "string" then
         tool_error("the ledger refuses this price directive (" .. entry_errors_text(entry) .. ")")
       end
-      local committed = with_host(function() return write_commit(directives, preview.token) end)
+      local committed = with_host(function() return write_commit(directives, preview.token) end, retry_hint)
       return { recorded = true, text = entry.text, file = committed.file, bytes = committed.bytes, generation = committed.generation }
-    end, { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+    end, { readOnlyHint = false, destructiveHint = false, idempotentHint = false, openWorldHint = false }),
 }
 
 -- ---- tools/list and tools/call ------------------------------------------------------------------------------------

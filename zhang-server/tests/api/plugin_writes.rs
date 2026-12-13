@@ -893,15 +893,24 @@ async fn an_edit_of_a_plugins_code_voids_a_token_and_the_same_code_keeps_it() {
     }
 }
 
+/// preview `batch`, assert it is clean, commit it, reload, and return the preview `Ok` payload
+async fn preview_commit_and_reload(router: &Router, reload_sender: &ReloadSender, batch: Value) -> Value {
+    let previewed = preview(router, batch.clone()).await;
+    let previewed = ok(&previewed).clone();
+    assert_eq!(previewed["ok"], true, "{previewed}");
+    ok(&commit(router, batch, &previewed["token"]).await);
+    reload_sender.reload_and_wait().await.unwrap();
+    previewed
+}
+
 #[tokio::test]
-async fn a_plugin_previews_and_commits_prices_in_zhang_and_beancount_with_price_map_updates() {
+async fn a_plugin_previews_and_commits_prices_in_zhang_with_price_map_updates() {
     use std::str::FromStr;
 
     use bigdecimal::BigDecimal;
     use chrono::NaiveDate;
     use zhang_core::domains::schemas::price_map;
 
-    // zhang format: declare JPY and CNY in addition to operating_currency USD
     let scratch = ledger_with("main.zhang", r#"["transaction","open","price"]"#, &["transaction", "open", "price"]);
     scratch.write(
         "main.zhang",
@@ -913,112 +922,92 @@ async fn a_plugin_previews_and_commits_prices_in_zhang_and_beancount_with_price_
         "kind": "price",
         "date": "2026-10-13T09:30:00",
         "currency": "JPY",
-        "amount": "0.041384",
+        "amount": "0.047525",
         "quote_currency": "CNY",
         "metas": [{"key": "source", "value": "fx"}]
     }]);
-    let previewed = preview(&router, first.clone()).await;
-    let previewed = ok(&previewed);
-    assert_eq!(previewed["ok"], true, "{previewed}");
+    let previewed = preview_commit_and_reload(&router, &reload_sender, first).await;
     assert_eq!(previewed["file"], "data/2026/10.zhang");
-    assert_eq!(previewed["entries"][0]["text"], "2026-10-13 09:30:00 price JPY 0.041384 CNY\n  source: \"fx\"");
-    ok(&commit(&router, first, &previewed["token"]).await);
+    assert_eq!(previewed["entries"][0]["text"], "2026-10-13 09:30:00 price JPY 0.047525 CNY\n  source: \"fx\"");
     assert!(read(scratch.dir(), "main.zhang").contains("include \"data/2026/10.zhang\""));
-    reload_sender.reload_and_wait().await.unwrap();
 
-    // verify forward and reverse rates in PriceMap
     let day = NaiveDate::from_ymd_opt(2026, 10, 13).unwrap();
     {
         let guard = ledger.read().await;
         assert!(guard.errors.is_empty(), "{:?}", guard.errors);
         let map = price_map(&guard.directives, &guard.options.timezone);
-        assert_eq!(map.rate("JPY", "CNY", Some(day)), Some(BigDecimal::from_str("0.041384").unwrap()));
+        assert_eq!(map.rate("JPY", "CNY", Some(day)), Some(BigDecimal::from_str("0.047525").unwrap()));
         let reverse = map.rate("CNY", "JPY", Some(day)).expect("reverse rate exists");
-        let product = &reverse * BigDecimal::from_str("0.041384").unwrap();
-        let diff = (product - BigDecimal::from(1)).abs();
+        let diff = (&reverse * BigDecimal::from_str("0.047525").unwrap() - BigDecimal::from(1)).abs();
         assert!(diff < BigDecimal::from_str("1e-20").unwrap(), "reverse rate {reverse}");
     }
 
-    // same-day append overrides the earlier rate in PriceMap (later time on same day, and date-only appended later)
-    let override_timed = json!([{
-        "kind": "price",
-        "date": "2026-10-13T15:00:00",
-        "currency": "JPY",
-        "amount": "0.042500",
-        "quote_currency": "CNY"
-    }]);
-    let previewed = preview(&router, override_timed.clone()).await;
-    ok(&commit(&router, override_timed, &previewed["Ok"]["token"]).await);
-    reload_sender.reload_and_wait().await.unwrap();
+    // same-day append overrides the earlier rate in PriceMap (later time, and date-only appended later)
+    let override_timed = json!([{"kind": "price", "date": "2026-10-13T15:00:00", "currency": "JPY", "amount": "0.048500", "quote_currency": "CNY"}]);
+    preview_commit_and_reload(&router, &reload_sender, override_timed).await;
     {
         let guard = ledger.read().await;
         assert!(guard.errors.is_empty(), "{:?}", guard.errors);
         let map = price_map(&guard.directives, &guard.options.timezone);
-        assert_eq!(map.rate("JPY", "CNY", Some(day)), Some(BigDecimal::from_str("0.042500").unwrap()));
+        assert_eq!(map.rate("JPY", "CNY", Some(day)), Some(BigDecimal::from_str("0.048500").unwrap()));
     }
 
-    // date-only same-day append: last appended entry wins
     let day_before = NaiveDate::from_ymd_opt(2026, 10, 12).unwrap();
-    for rate in ["0.041000", "0.041900"] {
+    for rate in ["0.047000", "0.047900"] {
         let entry = json!([{"kind": "price", "date": "2026-10-12", "currency": "JPY", "amount": rate, "quote_currency": "CNY"}]);
-        let previewed = preview(&router, entry.clone()).await;
-        ok(&commit(&router, entry, &previewed["Ok"]["token"]).await);
-        reload_sender.reload_and_wait().await.unwrap();
+        preview_commit_and_reload(&router, &reload_sender, entry).await;
     }
     {
         let guard = ledger.read().await;
         assert!(guard.errors.is_empty(), "{:?}", guard.errors);
         let map = price_map(&guard.directives, &guard.options.timezone);
-        assert_eq!(map.rate("JPY", "CNY", Some(day_before)), Some(BigDecimal::from_str("0.041900").unwrap()));
+        assert_eq!(map.rate("JPY", "CNY", Some(day_before)), Some(BigDecimal::from_str("0.047900").unwrap()));
     }
 
     // default quote_currency uses operating_currency (USD)
     let default_quote = json!([{"kind": "price", "date": "2026-10-14", "currency": "JPY", "amount": "0.0067"}]);
-    let previewed = preview(&router, default_quote.clone()).await;
-    assert_eq!(previewed["Ok"]["entries"][0]["text"], "2026-10-14 price JPY 0.0067 USD");
-    ok(&commit(&router, default_quote, &previewed["Ok"]["token"]).await);
-    reload_sender.reload_and_wait().await.unwrap();
-    {
-        let guard = ledger.read().await;
-        let map = price_map(&guard.directives, &guard.options.timezone);
-        assert_eq!(
-            map.rate("JPY", "USD", Some(NaiveDate::from_ymd_opt(2026, 10, 14).unwrap())),
-            Some(BigDecimal::from_str("0.0067").unwrap())
-        );
-    }
+    let previewed = preview_commit_and_reload(&router, &reload_sender, default_quote).await;
+    assert_eq!(previewed["entries"][0]["text"], "2026-10-14 price JPY 0.0067 USD");
+    let guard = ledger.read().await;
+    let map = price_map(&guard.directives, &guard.options.timezone);
+    assert_eq!(
+        map.rate("JPY", "USD", Some(NaiveDate::from_ymd_opt(2026, 10, 14).unwrap())),
+        Some(BigDecimal::from_str("0.0067").unwrap())
+    );
+}
 
-    // beancount format: time is exported as `time` metadata, and reload is clean
+#[tokio::test]
+async fn a_plugin_previews_and_commits_prices_in_beancount_with_price_map_updates() {
+    use std::str::FromStr;
+
+    use bigdecimal::BigDecimal;
+    use chrono::NaiveDate;
+    use zhang_core::domains::schemas::price_map;
+
     let bean = ledger_with("main.bean", r#"["price"]"#, &["price"]);
     bean.write(
         "main.bean",
         &format!("{}1970-01-01 commodity JPY\n1970-01-01 commodity CNY\n", read(bean.dir(), "main.bean")),
     );
-    let (bean_router, bean_ledger, bean_reload) = server(&bean, true).await;
+    let (router, ledger, reload_sender) = server(&bean, true).await;
     let bean_price = json!([{
         "kind": "price",
         "date": "2026-10-13T08:15:00",
         "currency": "JPY",
-        "amount": "0.041384",
+        "amount": "0.047525",
         "quote_currency": "CNY",
         "metas": [{"key": "source", "value": "fx"}]
     }]);
-    let previewed = preview(&bean_router, bean_price.clone()).await;
-    let previewed = ok(&previewed);
-    assert_eq!(previewed["ok"], true, "{previewed}");
+    let previewed = preview_commit_and_reload(&router, &reload_sender, bean_price).await;
     assert_eq!(previewed["file"], "data/2026/10.bean");
-    assert_eq!(
-        previewed["entries"][0]["text"],
-        "2026-10-13 price JPY 0.041384 CNY\n  source: \"fx\"\n  time: \"08:15:00\""
-    );
-    ok(&commit(&bean_router, bean_price, &previewed["token"]).await);
+    assert_eq!(previewed["entries"][0]["text"], "2026-10-13 price JPY 0.047525 CNY\n  source: \"fx\"\n  time: \"08:15:00\"");
     assert!(read(bean.dir(), "main.bean").contains("include \"data/2026/10.bean\""));
-    bean_reload.reload_and_wait().await.unwrap();
-    {
-        let guard = bean_ledger.read().await;
-        assert!(guard.errors.is_empty(), "{:?}", guard.errors);
-        let map = price_map(&guard.directives, &guard.options.timezone);
-        assert_eq!(map.rate("JPY", "CNY", Some(day)), Some(BigDecimal::from_str("0.041384").unwrap()));
-    }
+
+    let day = NaiveDate::from_ymd_opt(2026, 10, 13).unwrap();
+    let guard = ledger.read().await;
+    assert!(guard.errors.is_empty(), "{:?}", guard.errors);
+    let map = price_map(&guard.directives, &guard.options.timezone);
+    assert_eq!(map.rate("JPY", "CNY", Some(day)), Some(BigDecimal::from_str("0.047525").unwrap()));
 }
 
 #[tokio::test]

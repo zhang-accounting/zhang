@@ -2,7 +2,8 @@
 
 An [MCP](https://modelcontextprotocol.io/) server for a zhang ledger, as one Lua script: `mcp.lua`. It gives an AI
 assistant (Claude Code, Claude.ai, the MCP Inspector, any Streamable HTTP client) twelve read tools over the queries
-the app runs, and, when you turn writes on, four tools that record transactions, account opens and commodity prices. It runs inside zhang's Lua plugin runtime: nothing to build, nothing to install.
+the app runs, and, when you turn writes on, four tools that record transactions, account opens and commodity prices.
+It runs inside zhang's Lua plugin runtime: nothing to build, nothing to install.
 
 ## Install
 

@@ -55,7 +55,7 @@ Outside its own memory, a plugin can do nothing that its directive does not gran
 |---|---|---|
 | `allowed_hosts` | make HTTP requests to these hosts, among those the server allows. Repeat the key for several hosts. | no network access |
 | `allowed_paths` | read these files and directories of the ledger. Repeat the key for several. | no file access |
-| `allowed_writes` | add entries of these kinds to your ledger files, `"transaction"` or `"open"`, when it serves a request (a recording assistant, say), and only when `zhang serve` runs with `--plugins write` (`ZHANG_PLUGINS=write`). Repeat the key for both. | no writes |
+| `allowed_writes` | add entries of these kinds to your ledger files, `"transaction"`, `"open"` or `"price"`, when it serves a request (a recording assistant, say), and only when `zhang serve` runs with `--plugins write` (`ZHANG_PLUGINS=write`). Repeat the key for several. | no writes |
 | `timeout` | run each call for up to this long, at most what the server allows: whole seconds (`"90"`) or a number with a unit `ms`, `s`, `m` or `h` (`"500ms"`, `"2m"`) | 60 seconds, at most the server's limit (30 seconds unless set) |
 | `seed` | nothing more. Any text: it changes the seed the plugin derives random values from. | the default seed |
 

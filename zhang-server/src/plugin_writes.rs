@@ -761,7 +761,7 @@ fn parse_price_amount(text: &str) -> Result<BigDecimal, Invalid> {
 /// differ from each other, `amount` must be a valid decimal strictly greater than zero, and metadata keys must read
 /// back unchanged. Every field is checked, in the order date, currency, amount, quote_currency, metadata; the errors
 /// are those of each field that fails.
-pub(crate) fn price_from_request(payload: PriceRequest, ledger: &Ledger) -> Result<Price, Vec<FieldError>> {
+fn price_from_request(payload: PriceRequest, ledger: &Ledger) -> Result<Price, Vec<FieldError>> {
     let rules = validate::Rules::of(ledger);
     let mut errors = vec![];
     let mut check = |field: TransactionField, result: Result<(), Invalid>| {
@@ -1178,7 +1178,7 @@ mod test {
         let scratch = Scratch::zhang(&format!("{LEDGER}1970-01-01 commodity JPY\n1970-01-01 commodity CNY\n"));
         let ledger = scratch.ledger().unwrap();
         let price = |fields: Value| {
-            let mut object = json!({"kind": "price", "date": "2026-10-13", "currency": "JPY", "amount": "0.041384", "quote_currency": "CNY"});
+            let mut object = json!({"kind": "price", "date": "2026-10-13", "currency": "JPY", "amount": "0.047525", "quote_currency": "CNY"});
             object.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
             object
         };
@@ -1189,7 +1189,7 @@ mod test {
         );
         assert_eq!(clean["ok"], true, "{clean}");
         assert_eq!(clean["file"], "data/2026/10.zhang");
-        assert_eq!(clean["entries"][0]["text"], "2026-10-13 09:30:00 price JPY 0.041384 CNY\n  source: \"fx\"");
+        assert_eq!(clean["entries"][0]["text"], "2026-10-13 09:30:00 price JPY 0.047525 CNY\n  source: \"fx\"");
         assert!(clean["token"].is_string(), "{clean}");
 
         // omitting quote_currency defaults to the ledger's operating_currency (USD)
@@ -1222,7 +1222,7 @@ mod test {
         );
 
         // amount <= 0, non-numeric text, huge exponent, and currency == quote_currency are all refused
-        for bad_amount in ["0", "0.00", "-0.041384", "abc", "1e300000000"] {
+        for bad_amount in ["0", "0.00", "-0.047525", "abc", "1e300000000"] {
             let refused = ok(&ledger, json!([price(json!({"amount": bad_amount}))]));
             assert_eq!(refused["ok"], false, "{bad_amount}");
             assert_eq!(refused["entries"][0]["field_errors"][0]["field"], "amount", "{bad_amount}");

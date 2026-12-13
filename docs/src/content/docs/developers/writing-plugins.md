@@ -570,7 +570,7 @@ The host functions of this page are the `zhang` table (`zhang.query`, `zhang.que
 
 ## Writes
 
-A router may append transactions and `open`s to the ledger, in two steps, when two switches are on: the plugin
+A router may append transactions, `open`s and `price`s to the ledger, in two steps, when two switches are on: the plugin
 **declares** the kinds it writes (`writes:` in `plugin!`, the `capabilities` export), and the ledger owner **grants**
 them on the `plugin` directive with [`allowed_writes`](/reference/directives/plugin/#capabilities). Without the
 declaration the write functions answer `unavailable`; without the grant, or for a kind not granted, `denied`.
@@ -583,7 +583,7 @@ plugin! {
     name: "recorder",
     version: env!("CARGO_PKG_VERSION"),
     router: route,
-    writes: [WriteKind::Transaction, WriteKind::Open],
+    writes: [WriteKind::Transaction, WriteKind::Open, WriteKind::Price],
 }
 
 fn route(request: Request) -> Result<Response, Error> {
@@ -607,12 +607,16 @@ fn route(request: Request) -> Result<Response, Error> {
 
 1. **Preview.** `write_preview` takes a batch of up to 50 directives, each a `transaction` exactly as
    `POST /api/transactions` takes one (without an `idempotency-key` meta, the one that API writes its
-   `Idempotency-Key` header under), or an `open` (`date`, `account`, `commodities`, `booking_method`, `metas`).
+   `Idempotency-Key` header under), an `open` (`date`, `account`, `commodities`, `booking_method`, `metas`), or a
+   `price` (`PriceWrite`: `date`, `currency`, positive decimal string `amount`, optional `quote_currency` defaulting
+   to the ledger's `operating_currency`, and `metas`).
    Zhang validates them in order, an `open` earlier in the batch counting for the transactions after it, with the
    checks of `POST /api/transactions/preview`: for each entry, the text as the ledger's format writes it (the one a
    commit appends, byte for byte), the file it goes to by the `directive_output_path` option, the fields refused
    (`field_errors`), what the transaction is unbalanced by, and the errors the ledger would report, such as
-   `AccountDoesNotExist`. An `open` of an account the ledger has an `open` for already, at any date, is
+   `AccountDoesNotExist` or `CommodityDoesNotDefine`. For a `price`, both `currency` and `quote_currency` must differ
+   and must already be defined in the ledger at that date (by a `commodity` directive or `operating_currency`), or
+   preview reports `CommodityDoesNotDefine` and mints no token. An `open` of an account the ledger has an `open` for already, at any date, is
    `already_open` and written nowhere when the commodities are the same, and a field error on `commodities`
    otherwise; an `open` of an account a `close` closed is a field error on `account` (`account_closed`, naming the
    close's date): a plugin opens only accounts the ledger never opened, so it cannot change an account's
@@ -672,7 +676,7 @@ Inputs and outputs are Extism plug-in input and output, as JSON.
 | `router` | the request | the response |
 | `manifest` (an analyzer) | none | its [manifest](#the-manifest) |
 | `analyze` (an analyzer) | the [records](#analyze) it consumes | its diagnostics and the rows of its tables |
-| `capabilities` (optional) | none | `{"writes": ["transaction", "open"]}`, the kinds of directives the plugin appends with `zhang_write_preview` and `zhang_write_commit`; a kind this Zhang does not know is ignored |
+| `capabilities` (optional) | none | `{"writes": ["transaction", "open", "price"]}`, the kinds of directives the plugin appends with `zhang_write_preview` and `zhang_write_commit`; a kind this Zhang does not know is ignored |
 
 A directive is the serde JSON of `zhang-ast`'s `Spanned<Directive>`, of a kind ABI v1 knows: Zhang never hands a plugin a `pad` directive (see [the stage order contract](#the-stage-order-contract)). For example:
 
@@ -722,12 +726,14 @@ They live in the `extism:host/user` namespace. Arguments and results are `i64` o
 | `zhang_query_schema` | none | `{"tables": [{"name", "description", "columns": [{"name", "type", "description", "provided_by"}], "provided_by"}], "columns": […], "functions": [{"name", "signature", "description", "aggregate"}], "keywords": […]}`, the `data` of `GET /api/query/schema` for the served ledger; `provided_by` is the provider of a table or column that is not the core's (`zhang:budget` for the budget tables), else `null` | `unavailable` |
 | `zhang_ledger_info` | none | `{"title": "…" \| null, "operating_currency": "CNY", "timezone": "Asia/Shanghai"}` | `unavailable` |
 | `zhang_convert` | `[{"amount": {"number": "1.50", "currency": "USD"}, "target": "CNY", "date": "2024-03-01", "via": "USD"?}]`, at most 10,000 a call, each number of at most 1,000 digits written out | for each, the amount in `target` as `convert(position, target, date)` converts a position held at a cost in `via`, with the ledger's prices (`{"number", "currency"}`, exact), or `null` when no price converts it | `unavailable`, `invalid_input` |
-| `zhang_write_preview` | `{"directives": [{"kind": "transaction", …}, {"kind": "open", …}]}` | `{"ok", "file", "generation", "entries": [{"index", "kind", "file", "text", "field_errors", "unbalanced", "errors", "already_open"?}], "token"}` | `unavailable`, `denied`, `invalid_input`, `invalid`, `conflict`, `io` |
+| `zhang_write_preview` | `{"directives": [{"kind": "transaction", …}, {"kind": "open", …}, {"kind": "price", …}]}` | `{"ok", "file", "generation", "entries": [{"index", "kind", "file", "text", "field_errors", "unbalanced", "errors", "already_open"?}], "token"}` | `unavailable`, `denied`, `invalid_input`, `invalid`, `conflict`, `io` |
 | `zhang_write_commit` | the same, with `"token"` | `{"file", "bytes", "entries", "generation"}` | as `zhang_write_preview` |
 
 `zhang_write_preview` and `zhang_write_commit` append directives to the ledger, see [writes](#writes): a `transaction`
 entry is the body of `POST /api/transactions` with `"kind": "transaction"`; an `open` entry is `{"kind": "open", "date",
-"account", "commodities"?, "booking_method"?, "metas"?}`. Every entry's `text`, `field_errors`, `unbalanced` and
+"account", "commodities"?, "booking_method"?, "metas"?}`; a `price` entry is `{"kind": "price", "date", "currency",
+"amount", "quote_currency"?, "metas"?}` (`quote_currency` defaults to the ledger's `operating_currency`, and both
+commodities must already be defined). Every entry's `text`, `field_errors`, `unbalanced` and
 `errors` are what `POST /api/transactions/preview` answers. The error kinds: `unavailable` outside a router request or
 when the plugin declared no writes, `denied` when the server does not let plugins write (`--plugins read`, its
 default), the directive grants nothing, or not the kind of an entry (checked before the input is read),
@@ -769,3 +775,4 @@ Where they work:
 | `router` exports actually served, `zhang.abi`, `zhang.plugin`, `zhang.seed`, `zhang.allowed_hosts`, `zhang.timeout_ms`, every host function above but the write functions, `allowed_paths`, `timeout`, `seed`, `features.plugins`, unknown plugin types ignored | 0.3.0 |
 | `zhang_write_preview`, `zhang_write_commit`, the `capabilities` export, `allowed_writes`, `zhang.allowed_writes` | 0.3.0 |
 | the `Analyzer` type (`manifest`, `analyze`), `zhang_convert`, analyzers in Lua, `zhang.max_memory` | 0.3.0 |
+| `WriteKind::Price` (`allowed_writes: "price"`, `PriceWrite`) | next release |

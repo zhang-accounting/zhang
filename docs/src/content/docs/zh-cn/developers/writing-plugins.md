@@ -486,7 +486,7 @@ return M
 
 ## 写入
 
-当两个开关同时打开时，router 可以分两步向账本追加交易和 `open`：插件**声明**自己写入的种类（`plugin!` 中的 `writes:`，即 `capabilities` 导出），账本所有者在 `plugin` 指令上用 [`allowed_writes`](/zh-cn/reference/directives/plugin/#能力) **授予**它们。没有声明时，写入函数返回 `unavailable`；没有授予，或者某种类没有被授予时，返回 `denied`。
+当两个开关同时打开时，router 可以分两步向账本追加交易、`open` 和 `price`：插件**声明**自己写入的种类（`plugin!` 中的 `writes:`，即 `capabilities` 导出），账本所有者在 `plugin` 指令上用 [`allowed_writes`](/zh-cn/reference/directives/plugin/#能力) **授予**它们。没有声明时，写入函数返回 `unavailable`；没有授予，或者某种类没有被授予时，返回 `denied`。
 
 ```rust
 use zhang_plugin_sdk::router::{self, PostingWrite, Request, Response, TransactionWrite, UnitWrite, WriteDirective, WriteKind};
@@ -496,7 +496,7 @@ plugin! {
     name: "recorder",
     version: env!("CARGO_PKG_VERSION"),
     router: route,
-    writes: [WriteKind::Transaction, WriteKind::Open],
+    writes: [WriteKind::Transaction, WriteKind::Open, WriteKind::Price],
 }
 
 fn route(request: Request) -> Result<Response, Error> {
@@ -518,7 +518,7 @@ fn route(request: Request) -> Result<Response, Error> {
 }
 ```
 
-1. **预览。** `write_preview` 接受一批最多 50 条指令，每条要么是与 `POST /api/transactions` 请求体完全相同的 `transaction`（不带 `idempotency-key` 元数据，该接口把 `Idempotency-Key` 请求头写在这个键下），要么是 `open`（`date`、`account`、`commodities`、`booking_method`、`metas`）。张记账按顺序校验它们，批次中靠前的 `open` 对它之后的交易生效，检查项与 `POST /api/transactions/preview` 相同：对每个条目给出账本格式写出的文本（提交时逐字节追加的就是它）、按 `directive_output_path` 选项选定的文件、被拒绝的字段（`field_errors`）、交易的不平衡额，以及账本会报告的错误，例如 `AccountDoesNotExist`。对账本中已经有 `open` 指令的账户再 `open`（无论日期如何），商品相同时结果是 `already_open`，不会写到任何地方；商品不同时是 `commodities` 上的字段错误；对已被 `close` 关闭的账户再 `open`，是 `account` 上的字段错误（`account_closed`，指明关闭日期）：插件只能开立账本从未开立过的账户，所以它不能更改账户的商品、把商品倒填到更早日期，也不能重新开立已关闭的账户。当每个条目都没有问题、并且确实有内容要写时，预览带有 `token`。
+1. **预览。** `write_preview` 接受一批最多 50 条指令，每条要么是与 `POST /api/transactions` 请求体完全相同的 `transaction`（不带 `idempotency-key` 元数据，该接口把 `Idempotency-Key` 请求头写在这个键下），要么是 `open`（`date`、`account`、`commodities`、`booking_method`、`metas`），要么是 `price`（`PriceWrite`：`date`、`currency`、严格大于 0 的十进制字符串 `amount`、可选的 `quote_currency` 缺省取账本 `operating_currency`，以及 `metas`）。张记账按顺序校验它们，批次中靠前的 `open` 对它之后的交易生效，检查项与 `POST /api/transactions/preview` 相同：对每个条目给出账本格式写出的文本（提交时逐字节追加的就是它）、按 `directive_output_path` 选项选定的文件、被拒绝的字段（`field_errors`）、交易的不平衡额，以及账本会报告的错误，例如 `AccountDoesNotExist` 或 `CommodityDoesNotDefine`。对于 `price`，`currency` 和 `quote_currency` 必须不同，且在该日期都必须已在账本中声明（由 `commodity` 指令或 `operating_currency` 定义），否则预览会报告 `CommodityDoesNotDefine` 且不签发令牌。对账本中已经有 `open` 指令的账户再 `open`（无论日期如何），商品相同时结果是 `already_open`，不会写到任何地方；商品不同时是 `commodities` 上的字段错误；对已被 `close` 关闭的账户再 `open`，是 `account` 上的字段错误（`account_closed`，指明关闭日期）：插件只能开立账本从未开立过的账户，所以它不能更改账户的商品、把商品倒填到更早日期，也不能重新开立已关闭的账户。当每个条目都没有问题、并且确实有内容要写时，预览带有 `token`。
 2. **提交。** `write_commit` 接受同一批指令和令牌。张记账重新计算写入计划、检查令牌，然后像 API 写入那样每个文件写一次：新的月份文件的 `include` 先写入主文件，然后该文件一次性收到它的全部条目。在本地目录上，文件是原子替换的（文本先写到旁边的临时文件，再重命名覆盖原文件；符号链接仍是链接，文件权限保持不变），所以写到一半崩溃或磁盘写满时文件保持原样；在对象存储（S3、GitHub、WebDAV）上，每个文件按对象整体替换。跨多个文件的一批写入不是原子的：文件是一个接一个写的。调用返回时文本已经在文件里；账本重新加载，与 `POST /api/transactions` 之后一样，服务器记录一行日志 `plugin <name> committed <n> directives (<bytes> bytes) to <file> generation <g>`。**把提交放在请求的最后一步**：它返回 `Ok` 之后条目已经记录。如果插件在此之后失败（trap、错误、超时），它的回答就丢失了：路由以失败的状态码回答，并带上 `zhang-plugin-committed` 头和指明已记录内容的 `committed` 对象（见 [Router 插件](/zh-cn/guides/router-plugins/#隔离与错误)），读取它们的客户端就不会再次发送这些条目；不读取的客户端则会重试一次已经发生的写入。某个文件无法写入时，`io` 错误会指明已写入和未写入的条目与文件，整批作废（所有令牌随之作废），账本重新加载：告诉用户记录了什么，只对其余条目重新预览。
 3. **令牌是乐观并发控制，不是同意。** 它是宿主对账本代（每次提交、以及每次加载到与之前不同内容的重新加载都会推进的计数器，插件的代码也算在内：就地修改的 wasm 模块或 Lua 脚本；文件监视器对未改变文件的重新加载不会推进它）、插件名称、文件和精确文本做的 HMAC，并附带 10 分钟后的过期时间。它让提交能够发现账本或批次在预览之后发生了变化：批次有差异、令牌属于另一代、令牌过期、账本正在写入后重新加载、或者在那次重新加载之前再提交一次，都是 `conflict`，插件应重新预览。它不能证明谁看过预览：令牌由插件自己取得（它可以在同一个请求里预览并提交），而且无论令牌如何，提交都会重新规划并校验整批指令。提交之前征求用户同意是插件的职责，`allowed_writes` 是账本所有者的决定；令牌只防止提交落在一个已经变化的账本上。宿主不为预览保存任何状态。
 
@@ -542,7 +542,7 @@ fn route(request: Request) -> Result<Response, Error> {
 | `router` | 请求 | 响应 |
 | `manifest`（分析器） | 无 | 它的[清单](#清单) |
 | `analyze`（分析器） | 它消费的[记录](#analyze) | 它的诊断和它的表的行 |
-| `capabilities`（可选） | 无 | `{"writes": ["transaction", "open"]}`，插件用 `zhang_write_preview` 和 `zhang_write_commit` 追加的指令种类；这个版本的张记账不认识的种类会被忽略 |
+| `capabilities`（可选） | 无 | `{"writes": ["transaction", "open", "price"]}`，插件用 `zhang_write_preview` 和 `zhang_write_commit` 追加的指令种类；这个版本的张记账不认识的种类会被忽略 |
 
 一条指令是 `zhang-ast` 中 `Spanned<Directive>` 的 serde JSON，并且是 ABI v1 认识的类型：张记账从不把 `pad` 指令交给插件（参见[阶段顺序约定](#阶段顺序约定)）。例如：
 
@@ -592,10 +592,10 @@ fn route(request: Request) -> Result<Response, Error> {
 | `zhang_query_schema` | 无 | `{"tables": [{"name", "description", "columns": [{"name", "type", "description", "provided_by"}], "provided_by"}], "columns": […], "functions": [{"name", "signature", "description", "aggregate"}], "keywords": […]}`，即当前服务账本的 `GET /api/query/schema` 的 `data`；不属于核心的表或列的 `provided_by` 是其提供者（预算表为 `zhang:budget`），其余为 `null` | `unavailable` |
 | `zhang_ledger_info` | 无 | `{"title": "…" \| null, "operating_currency": "CNY", "timezone": "Asia/Shanghai"}` | `unavailable` |
 | `zhang_convert` | `[{"amount": {"number": "1.50", "currency": "USD"}, "target": "CNY", "date": "2024-03-01", "via": "USD"?}]`，每次最多 10,000 项，每个数字写出后最多 1,000 位 | 对每一项，按账本的价格换算到 `target` 的金额（`{"number", "currency"}`，精确），与 `convert(position, target, date)` 换算一个以 `via` 计成本的持仓相同；没有价格可以换算时为 `null` | `unavailable`、`invalid_input` |
-| `zhang_write_preview` | `{"directives": [{"kind": "transaction", …}, {"kind": "open", …}]}` | `{"ok", "file", "generation", "entries": [{"index", "kind", "file", "text", "field_errors", "unbalanced", "errors", "already_open"?}], "token"}` | `unavailable`、`denied`、`invalid_input`、`invalid`、`conflict`、`io` |
+| `zhang_write_preview` | `{"directives": [{"kind": "transaction", …}, {"kind": "open", …}, {"kind": "price", …}]}` | `{"ok", "file", "generation", "entries": [{"index", "kind", "file", "text", "field_errors", "unbalanced", "errors", "already_open"?}], "token"}` | `unavailable`、`denied`、`invalid_input`、`invalid`、`conflict`、`io` |
 | `zhang_write_commit` | 同上，外加 `"token"` | `{"file", "bytes", "entries", "generation"}` | 同 `zhang_write_preview` |
 
-`zhang_write_preview` 和 `zhang_write_commit` 向账本追加指令，见[写入](#写入)：`transaction` 条目是 `POST /api/transactions` 的请求体加上 `"kind": "transaction"`；`open` 条目是 `{"kind": "open", "date", "account", "commodities"?, "booking_method"?, "metas"?}`。每个条目的 `text`、`field_errors`、`unbalanced` 和 `errors` 与 `POST /api/transactions/preview` 的答复相同。错误类型：在 router 请求之外或插件没有声明写入时是 `unavailable`；服务器不允许插件写入（`--plugins read`，默认值）、指令没有授予任何写入、或没有授予某个条目的种类时是 `denied`（在读取输入之前就检查）；内存块不是批次的 JSON 时是 `invalid_input`；超过 50 条指令、文本超过 64 KiB、条目没有已知的 `kind`、任何位置出现 JSON 数字、交易带有 `idempotency-key` 元数据、或者账本拒绝这批指令（提交时；预览则逐条报告）时是 `invalid`；令牌不属于当前账本代或这批指令、已过期、或账本正在写入后重新加载时是 `conflict`；文件无法写入时是 `io`。
+`zhang_write_preview` 和 `zhang_write_commit` 向账本追加指令，见[写入](#写入)：`transaction` 条目是 `POST /api/transactions` 的请求体加上 `"kind": "transaction"`；`open` 条目是 `{"kind": "open", "date", "account", "commodities"?, "booking_method"?, "metas"?}`；`price` 条目是 `{"kind": "price", "date", "currency", "amount", "quote_currency"?, "metas"?}`（`quote_currency` 缺省取账本 `operating_currency`，且两种货币都必须已在账本中声明）。每个条目的 `text`、`field_errors`、`unbalanced` 和 `errors` 与 `POST /api/transactions/preview` 的答复相同。错误类型：在 router 请求之外或插件没有声明写入时是 `unavailable`；服务器不允许插件写入（`--plugins read`，默认值）、指令没有授予任何写入、或没有授予某个条目的种类时是 `denied`（在读取输入之前就检查）；内存块不是批次的 JSON 时是 `invalid_input`；超过 50 条指令、文本超过 64 KiB、条目没有已知的 `kind`、任何位置出现 JSON 数字、交易带有 `idempotency-key` 元数据、或者账本拒绝这批指令（提交时；预览则逐条报告）时是 `invalid`；令牌不属于当前账本代或这批指令、已过期、或账本正在写入后重新加载时是 `conflict`；文件无法写入时是 `io`。
 
 `zhang_query_params` 绑定命名参数（`from` 绑定 `:from`；位置参数 `$1` 不能绑定），插件因此可以绑定用户输入的内容，而不是把它写进 BQL。查询按参数的类型编译。每个参数是 `{"type": "…", "value": …}`，值的写法与 API 的内置查询相同；`null` 或缺少 `value` 对任何类型都表示 NULL：
 
@@ -630,3 +630,4 @@ fn route(request: Request) -> Result<Response, Error> {
 | 真正提供服务的 `router` 导出函数、`zhang.abi`、`zhang.plugin`、`zhang.seed`、`zhang.allowed_hosts`、`zhang.timeout_ms`、上面除写入函数之外的所有宿主函数、`allowed_paths`、`timeout`、`seed`、`features.plugins`、忽略未知插件类型 | 0.3.0 |
 | `zhang_write_preview`、`zhang_write_commit`、`capabilities` 导出函数、`allowed_writes`、`zhang.allowed_writes` | 0.3.0 |
 | `Analyzer` 类型（`manifest`、`analyze`）、`zhang_convert`、Lua 分析器、`zhang.max_memory` | 0.3.0 |
+| `WriteKind::Price`（`allowed_writes: "price"`、`PriceWrite`） | 下一版本 |

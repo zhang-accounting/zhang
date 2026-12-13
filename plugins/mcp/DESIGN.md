@@ -114,7 +114,7 @@ after `to`, a numeric amount, an empty `bql`) → `isError: true` with a text na
 | `preview_transaction` | `date` (required, optional time), `payee`, `narration` (required), `postings` (required: `account`, `amount` string, `currency`, `cost`, `price`), `tags`, `links`, `flag`, `metas` | `zhang.write.preview` of one transaction, `write_tag` added to `tags` | the web UI's preview | `readOnlyHint: true, idempotentHint: true` |
 | `add_transaction` | the same + `token` (required) | re-preview for the errors, `zhang.write.commit` with the caller's token (verified by the host) | the web UI's append | `readOnlyHint: false, destructiveHint: false, idempotentHint: false` |
 | `open_account` | `date`, `account` (required), `commodities`, `booking_method` | `zhang.write.preview` of one `open`, then `zhang.write.commit` unless `already_open` | — | `readOnlyHint: false, destructiveHint: false, idempotentHint: true` |
-| `add_price` | `date`, `currency`, `amount` (required, decimal string > 0), `quote_currency` (default operating), `metas` | `zhang.write.preview` of one `price` (checks both commodities are defined), then `zhang.write.commit` | — | `readOnlyHint: false, destructiveHint: false, idempotentHint: true` |
+| `add_price` | `date`, `currency`, `amount` (required, decimal string > 0), `quote_currency` (default operating), `metas` | `zhang.write.preview` of one `price` (checks both commodities are defined), then `zhang.write.commit` | — | `readOnlyHint: false, destructiveHint: false, idempotentHint: false` |
 
 "read-only" = `{readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false}`; every tool has
 `openWorldHint: false`. The eleven built-in queries are run by name through `zhang.query_builtin` (Lua API version 3),
@@ -155,7 +155,8 @@ that open's date in the file to record earlier transactions (the plugin reads th
 another commodity set is the host's field error naming the existing open, and a closed account the host's
 `account_closed` error ("was closed on <date>: a plugin does not reopen a closed account"), both relayed as the tool's error. The instructions tell
 the model to date a new open on or before the earliest transaction that needs it, not today. `add_price` is also
-one-shot (a `price` changes no account balance): preview, then commit with the preview's token. The host refuses a
+one-shot (a `price` changes no account balance): preview, then commit with the preview's token. Each call appends a new
+line (`idempotentHint: false`; callers are advised to check `prices` first). The host refuses a
 non-positive rate, a commodity priced in itself (`currency == quote_currency`), or a commodity not yet defined in the
 ledger at that date (`CommodityDoesNotDefine`), so an invalid or undefined-commodity price is never written.
 
