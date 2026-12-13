@@ -8,10 +8,11 @@
 --     write_tag: "mcp"                                ; the tag add_transaction puts on every entry; "" disables
 --     allowed_writes: "transaction"                   ; the owner's grant: the write tools are listed when the
 --     allowed_writes: "open"                          ; server allows it too (zhang serve --plugins write)
+--     allowed_writes: "price"
 --
 -- It serves `POST /api/plugins/zhang-mcp/mcp` behind zhang's own authentication, speaking both the legacy
 -- `initialize` lifecycle (2025-03-26 … 2025-11-25) and the stateless 2026-07-28 revision, with twelve read tools
--- mapping onto the BQL the app runs and three write tools (preview, add, open) over the host's write capability.
+-- mapping onto the BQL the app runs and four write tools (preview, add, open, add_price) over the host's write capability.
 -- `GET /api/plugins/zhang-mcp/` describes the endpoint. Design: plugins/mcp/DESIGN.md. Guide:
 -- docs/src/content/docs/guides/mcp.md.
 --
@@ -20,7 +21,7 @@
 
 -- VERSION is the Zhang release the script ships with (`[workspace.package] version` in Cargo.toml): bump them together
 local NAME, VERSION = "zhang-mcp", "0.3.0"
-local M = { name = NAME, version = VERSION, types = { "Router" }, writes = { "transaction", "open" } }
+local M = { name = NAME, version = VERSION, types = { "Router" }, writes = { "transaction", "open", "price" } }
 
 local fmt, concat, insert = string.format, table.concat, table.insert
 
@@ -312,7 +313,9 @@ local function instructions()
       .. "`AccountDoesNotExist`, do not guess an account name: ask the user, open the account explicitly with "
       .. "`open_account`, dated on or before the earliest transaction that needs it (not today), then preview again. A "
       .. "ledger keeps one `open` per account: if the account is already opened later than needed, tell the user to "
-      .. "move that open's date in the file rather than opening it again."
+      .. "move that open's date in the file rather than opening it again. Use `add_price` to record a commodity "
+      .. "exchange rate; both `currency` and `quote_currency` (default: the operating currency) must already be "
+      .. "defined in the ledger."
   end
   return text
 end
@@ -524,7 +527,10 @@ local function check(a, value)
   local wrong = function(what) return fmt("the argument `%s` must be %s", a.name, what) end
   local kind = a.kind
   if kind == "str" or kind == "amount" then
-    if type(value) ~= "string" then return nil, wrong("a string") end
+    if type(value) ~= "string" then
+      local hint = kind == "amount" and 'a decimal string such as "4.50", never a number: decimals stay exact' or "a string"
+      return nil, wrong(hint)
+    end
     local max = a.max or MAX_TEXT
     if length(value) > max then return nil, wrong(fmt("at most %d characters", max)) end
     if kind == "amount" and not is_amount(trim(value)) then return nil, wrong('a decimal string such as "4.50"') end
@@ -945,7 +951,7 @@ local TOOLS = {
     end),
 }
 
--- ---- write tools: preview, add, open over the host's write capability (allowed_writes) ----------------------------
+-- ---- write tools: preview, add, open, add_price over the host's write capability (allowed_writes) ----------------
 -- Listed when the host grants the plugin a kind of write (`zhang.allowed_writes`: the directive's allowed_writes, on a
 -- server run with --plugins write); otherwise they are unknown tools. A tool of a kind the host did not grant answers
 -- an isError naming the line to add. The host validates a batch
@@ -1143,6 +1149,44 @@ local WRITE_TOOLS = {
       end
       local committed = with_host(function() return write_commit(directives, preview.token) end)
       return { recorded = true, already_open = false, account = open.account, text = entry.text, file = committed.file, bytes = committed.bytes }
+    end, { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
+  tool("add_price", "Record a price",
+    "Append a `price` directive recording the exchange rate of a commodity, in one call. Amounts are decimal strings "
+    .. "strictly greater than zero. Both `currency` and `quote_currency` (default: the ledger's operating currency) must "
+    .. "already be defined in the ledger. Nothing is ever edited or deleted.",
+    {
+      required("date", "datetime", "the day of the price, YYYY-MM-DD, optionally with a time HH:MM:SS"),
+      required("currency", "str", "the commodity being priced, e.g. JPY or AAPL"),
+      required("amount", "amount", 'the rate as a decimal string strictly greater than zero, e.g. "0.0475"'),
+      arg("quote_currency", "str", "the currency `amount` is denominated in; default the ledger's operating currency"),
+      arg("metas", "strmap", "metadata key-value pairs, all strings"),
+    }, COMMITTED, function(call)
+      require_grant("price")
+      local args = call.args
+      local currency = trim(args.currency)
+      if currency == "" then tool_error("the argument `currency` must not be empty") end
+      local quote_currency = args.quote_currency ~= nil and trim(args.quote_currency) or call:info().operating_currency
+      if quote_currency == "" then tool_error("the argument `quote_currency` must not be empty") end
+      local metas = json.array()
+      for _, key in ipairs(sorted_keys(args.metas or {})) do
+        metas[#metas + 1] = { key = key, value = args.metas[key] }
+      end
+      local price = {
+        kind = "price",
+        date = args.date,
+        currency = currency,
+        amount = trim(args.amount),
+        quote_currency = quote_currency,
+        metas = metas,
+      }
+      local directives = { price }
+      local preview = with_host(function() return write_preview(directives) end)
+      local entry = (preview.entries or {})[1] or {}
+      if preview.ok ~= true or type(preview.token) ~= "string" then
+        tool_error("the ledger refuses this price directive (" .. entry_errors_text(entry) .. ")")
+      end
+      local committed = with_host(function() return write_commit(directives, preview.token) end)
+      return { recorded = true, text = entry.text, file = committed.file, bytes = committed.bytes, generation = committed.generation }
     end, { readOnlyHint = false, destructiveHint = false, idempotentHint = true, openWorldHint = false }),
 }
 

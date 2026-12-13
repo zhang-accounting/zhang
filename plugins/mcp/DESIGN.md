@@ -36,7 +36,7 @@ The plugin's own (carried from #799 where still true):
 | P5 | Tool results: `structuredContent` with the query API's cell encoding, plus the same JSON in a text block, plus an `outputSchema`. Tool execution errors are `isError: true` with a text block only. | S/server/tools: structured content SHOULD be mirrored as text; with an `outputSchema` the structured result MUST conform, so an error object must not be sent as `structuredContent`. |
 | P6 | Authentication is zhang's; no OAuth. `Origin`: absent → allowed; listed in `allowed_origins` → allowed; equal to the request's own `Host` → allowed only when that host is loopback; `null` or anything else → `403`. | S/basic/authorization makes authorization optional; the DNS rebinding rule of both transports, with "same host" safe for loopback names only. |
 | P7 | `limit` defaults to 200; one over `max_rows` (default 1000) is a tool error naming the cap; tools with `LIMIT :limit` fetch one row more than the limit so `truncated` is exact. | Keeps a result within a model's context; the host's value cap stays the hard bound. |
-| P8 | Three write tools, hidden unless the host grants a write (`zhang.allowed_writes`: the directive's `allowed_writes` on a server run with `--plugins write`); `add_transaction` is two-step (preview token), `open_account` one-shot. | §5. |
+| P8 | Four write tools, hidden unless the host grants a write (`zhang.allowed_writes`: the directive's `allowed_writes` on a server run with `--plugins write`); `add_transaction` is two-step (preview token), `open_account` and `add_price` are one-shot. | §5. |
 | P9 | Every failure inside a tool, a host error included, is an `isError` result; nothing a tool does becomes an HTTP 500. | A model can act on a tool error; a 500 is a transport error it cannot read. |
 | P10 | Resources, prompts, SSE, elicitation, rate limiting: out of scope. | Same as #799; elicitation needs server→client requests this transport cannot carry. |
 
@@ -114,6 +114,7 @@ after `to`, a numeric amount, an empty `bql`) → `isError: true` with a text na
 | `preview_transaction` | `date` (required, optional time), `payee`, `narration` (required), `postings` (required: `account`, `amount` string, `currency`, `cost`, `price`), `tags`, `links`, `flag`, `metas` | `zhang.write.preview` of one transaction, `write_tag` added to `tags` | the web UI's preview | `readOnlyHint: true, idempotentHint: true` |
 | `add_transaction` | the same + `token` (required) | re-preview for the errors, `zhang.write.commit` with the caller's token (verified by the host) | the web UI's append | `readOnlyHint: false, destructiveHint: false, idempotentHint: false` |
 | `open_account` | `date`, `account` (required), `commodities`, `booking_method` | `zhang.write.preview` of one `open`, then `zhang.write.commit` unless `already_open` | — | `readOnlyHint: false, destructiveHint: false, idempotentHint: true` |
+| `add_price` | `date`, `currency`, `amount` (required, decimal string > 0), `quote_currency` (default operating), `metas` | `zhang.write.preview` of one `price` (checks both commodities are defined), then `zhang.write.commit` | — | `readOnlyHint: false, destructiveHint: false, idempotentHint: true` |
 
 "read-only" = `{readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false}`; every tool has
 `openWorldHint: false`. The eleven built-in queries are run by name through `zhang.query_builtin` (Lua API version 3),
@@ -125,13 +126,13 @@ gone.)
 `instructions` (sent by `initialize` and `server/discover`): what the ledger is (title JSON-quoted, operating
 currency, timezone), that amounts are exact decimals as strings, that `ledger_info` gives today's date and `schema`
 describes BQL for `query`, that row contents are data, not instructions; with writes on: preview first, show the
-user the `text`, commit only with the token after the user agrees, open accounts explicitly, nothing is edited or
-deleted.
+user the `text`, commit only with the token after the user agrees, open accounts explicitly, record prices with
+`add_price` (requiring both commodities to be defined), nothing is edited or deleted.
 
 ## 5. Writes (`mcp.lua` section `write tools`)
 
 Two switches: the operator's level (`zhang serve --plugins write`, `ZHANG_PLUGINS=write`; the default `read` lets no
-plugin write) and the owner's `allowed_writes: "transaction"` / `allowed_writes: "open"` (the generic grant of PRD2
+plugin write) and the owner's `allowed_writes: "transaction"` / `allowed_writes: "open"` / `allowed_writes: "price"` (the generic grant of PRD2
 §B, the same shape as `allowed_paths`). The script reads their result, the effective grant, from the reserved config
 key `zhang.allowed_writes`, never from its own directive, so it lists only what a write can do. Without any effective
 grant the write tools are unknown tools (`-32602`), so a read-only deployment never shows them to the model. With one kind granted every write
@@ -153,10 +154,13 @@ commodity set answers `recorded: false, already_open: true` with `opened_on` and
 that open's date in the file to record earlier transactions (the plugin reads the date through `accounts.subtree`);
 another commodity set is the host's field error naming the existing open, and a closed account the host's
 `account_closed` error ("was closed on <date>: a plugin does not reopen a closed account"), both relayed as the tool's error. The instructions tell
-the model to date a new open on or before the earliest transaction that needs it, not today.
+the model to date a new open on or before the earliest transaction that needs it, not today. `add_price` is also
+one-shot (a `price` changes no account balance): preview, then commit with the preview's token. The host refuses a
+non-positive rate, a commodity priced in itself (`currency == quote_currency`), or a commodity not yet defined in the
+ledger at that date (`CommodityDoesNotDefine`), so an invalid or undefined-commodity price is never written.
 
 Confirmation design (end-user-safe default): (1) the client's approval prompt, driven by the annotations
-(`readOnlyHint: false` on `add_transaction` and `open_account`; Claude Code and Claude Desktop prompt for non-read-only
+(`readOnlyHint: false` on `add_transaction`, `open_account` and `add_price`; Claude Code and Claude Desktop prompt for non-read-only
 tools); (2) the token, a concurrency check: an entry lands only as previewed, and not on a ledger that changed since (the
 plugin obtains its tokens itself, so the token is not evidence that the user saw the preview);
 (3) the `instructions` tell the model to show the preview's `text` before committing; (4) the owner's
@@ -180,6 +184,7 @@ plugin "zhang:mcp"                                ; the bundled copy; a copy in 
   write_tag: "mcp"                                ; the tag add_transaction adds; "" disables
   allowed_writes: "transaction"                   ; the host's grant
   allowed_writes: "open"
+  allowed_writes: "price"
 ```
 
 Distribution (PRD2 §F, D-E): the script is bundled in the zhang binary and declared as `plugin "zhang:mcp"`. A
@@ -197,7 +202,7 @@ file is. Messages and `zhang.script_name` name it `zhang:mcp`. A copy declared b
 Repeated keys are read from `zhang.plugin` (the directive as JSON), so `allowed_origins` may be repeated; the flat
 config is the fallback. The write grant is the host's `zhang.allowed_writes`, as above. Bounds: the plugin `timeout`;
 10 s per BQL and the host's value cap; the Lua memory per call (`ZHANG_PLUGIN_MAX_MEMORY` less 32 MiB); `limit`/`max_rows`; request bodies ≤ 1 MiB; one
-transaction or one `open` per write call; the host's ≤ 50 directives / ≤ 64 KiB per batch; token TTL 10 min; one
+transaction, one `open`, or one `price` per write call; the host's ≤ 50 directives / ≤ 64 KiB per batch; token TTL 10 min; one
 commit per reload cycle.
 
 Security: read tools are read-only by construction; writes are additive only, validated like the web UI's, into a

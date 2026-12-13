@@ -48,7 +48,7 @@ const READ_TOOLS: [&str; 12] = [
     "errors",
     "prices",
 ];
-const WRITE_TOOLS: [&str; 3] = ["preview_transaction", "add_transaction", "open_account"];
+const WRITE_TOOLS: [&str; 4] = ["preview_transaction", "add_transaction", "open_account", "add_price"];
 
 // ---- the fixture ledger -----------------------------------------------------------------------------------------------
 
@@ -820,8 +820,8 @@ async fn the_endpoint_sits_behind_zhang_authentication() {
 
 // ---- writes ---------------------------------------------------------------------------------------------------------
 
-/// the directive lines of a ledger that lists the write tools and grants both kinds
-const GRANTED: &str = "  allowed_writes: \"transaction\"\n  allowed_writes: \"open\"\n";
+/// the directive lines of a ledger that lists the write tools and grants every write kind
+const GRANTED: &str = "  allowed_writes: \"transaction\"\n  allowed_writes: \"open\"\n  allowed_writes: \"price\"\n";
 
 /// a server started with `zhang serve --plugins write`, the one that lets plugins write
 fn writable() -> Settings {
@@ -997,6 +997,16 @@ async fn without_a_grant_the_write_tools_are_hidden_and_with_one_the_others_name
     assert!(denied.contains(&format!("under the `plugin \"{}\"` directive", module.display())), "{denied}");
     let denied = error_text(&router, "add_transaction", coffee(Some("x"))).await;
     assert!(denied.contains("allowed_writes: \"transaction\""), "{denied}");
+    let denied = error_text(&router, "add_price", json!({"date": "2024-03-15", "currency": "USD", "amount": "7.2"})).await;
+    assert!(denied.contains("allowed_writes: \"price\""), "{denied}");
+    assert!(denied.contains(&format!("under the `plugin \"{}\"` directive", module.display())), "{denied}");
+
+    // bundled plugin without `price` grant names `plugin "zhang:mcp"`
+    let bundled = bundled_ledger_dir("  allowed_writes: \"transaction\"\n  allowed_writes: \"open\"\n");
+    let router = server(&bundled, &writable()).await;
+    let denied = error_text(&router, "add_price", json!({"date": "2024-03-15", "currency": "USD", "amount": "7.2"})).await;
+    assert!(denied.contains("allowed_writes: \"price\""), "{denied}");
+    assert!(denied.contains("under the `plugin \"zhang:mcp\"` directive"), "{denied}");
 }
 
 #[tokio::test]
@@ -1073,7 +1083,7 @@ async fn a_write_session_against_the_bundled_plugin() {
 async fn write_session(dir: TempDir) {
     let (router, reload) = serving(&dir, &writable()).await;
 
-    // the instructions tell the model the write flow, and the catalogue has fifteen tools
+    // the instructions tell the model the write flow, and the catalogue has sixteen tools
     let reply = post(&router, &[], &request(1, "initialize", json!({"protocolVersion": "2025-11-25"}))).await;
     let instructions = reply.json()["result"]["instructions"].as_str().unwrap().to_owned();
     assert!(
@@ -1081,7 +1091,7 @@ async fn write_session(dir: TempDir) {
         "{instructions}"
     );
     assert!(
-        instructions.contains("`preview_transaction` first") && instructions.contains("`open_account`"),
+        instructions.contains("`preview_transaction` first") && instructions.contains("`open_account`") && instructions.contains("`add_price`"),
         "{instructions}"
     );
     let mut expected: Vec<&str> = READ_TOOLS.to_vec();
@@ -1089,7 +1099,8 @@ async fn write_session(dir: TempDir) {
     assert_eq!(tool_names(&router).await, expected);
     let reply = post(&router, &[("mcp-protocol-version", "2025-06-18")], &request(3, "tools/list", json!({}))).await;
     let tools = reply.json()["result"]["tools"].clone();
-    let annotations = |name: &str| tools.as_array().unwrap().iter().find(|tool| tool["name"] == name).unwrap()["annotations"].clone();
+    let find_tool = |name: &str| tools.as_array().unwrap().iter().find(|tool| tool["name"] == name).unwrap().clone();
+    let annotations = |name: &str| find_tool(name)["annotations"].clone();
     assert_eq!(
         annotations("preview_transaction"),
         json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})
@@ -1102,6 +1113,16 @@ async fn write_session(dir: TempDir) {
         annotations("open_account"),
         json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})
     );
+    let add_price_tool = find_tool("add_price");
+    assert_eq!(
+        add_price_tool["annotations"],
+        json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})
+    );
+    assert_eq!(add_price_tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(add_price_tool["inputSchema"]["required"], json!(["date", "currency", "amount"]));
+    assert!(add_price_tool["inputSchema"]["properties"]["quote_currency"].is_object());
+    assert!(add_price_tool["inputSchema"]["properties"]["metas"].is_object());
+    assert!(add_price_tool["outputSchema"].is_object());
 
     // a preview against an account that does not exist: not an error of the tool, a finding for the model
     let preview = structured(&router, "preview_transaction", coffee(None)).await;
@@ -1233,6 +1254,110 @@ async fn write_session(dir: TempDir) {
         "{closed}"
     );
     assert_eq!(std::fs::read_to_string(dir.path().join("main.zhang")).unwrap(), main);
+}
+
+#[tokio::test]
+async fn add_price_records_reads_back_and_rejects_invalid_or_undeclared_commodities() {
+    for install in [Install::Copied, Install::Bundled] {
+        let dir = ledger_dir_with(install, GRANTED);
+        let main_path = dir.path().join("main.zhang");
+        let existing = std::fs::read_to_string(&main_path).unwrap();
+        std::fs::write(
+            &main_path,
+            existing.replace("1970-01-01 commodity USD\n", "1970-01-01 commodity USD\n1970-01-01 commodity JPY\n"),
+        )
+        .unwrap();
+        let (router, reload) = serving(&dir, &writable()).await;
+
+        // default quote_currency uses operating_currency (CNY) with high-precision decimal rate and metas
+        let added = structured(
+            &router,
+            "add_price",
+            json!({
+                "date": "2024-03-15",
+                "currency": "JPY",
+                "amount": "0.041384",
+                "metas": {"source": "reference"}
+            }),
+        )
+        .await;
+        assert_eq!(added["recorded"], true, "{added}");
+        assert_eq!(added["file"], "data/2024/03.zhang");
+        assert_eq!(added["text"], "2024-03-15 price JPY 0.041384 CNY\n  source: \"reference\"");
+        reload.reload_and_wait().await.unwrap();
+
+        // read back through the `prices` tool (direct and reverse)
+        let jpy = structured(&router, "prices", json!({"commodity": "JPY"})).await;
+        assert_eq!(jpy["row_count"], 1, "{jpy}");
+        assert_eq!(cell(&jpy, 0, "currency"), "JPY");
+        assert_eq!(cell(&jpy, 0, "date"), "2024-03-15");
+        assert_eq!(cell(&jpy, 0, "rate"), "0.041384");
+
+        // explicit quote_currency and time component
+        let timed = structured(
+            &router,
+            "add_price",
+            json!({
+                "date": "2024-03-16 09:30:00",
+                "currency": "JPY",
+                "amount": "0.0067",
+                "quote_currency": "USD"
+            }),
+        )
+        .await;
+        assert_eq!(timed["recorded"], true, "{timed}");
+        assert_eq!(timed["text"], "2024-03-16 09:30:00 price JPY 0.0067 USD");
+        reload.reload_and_wait().await.unwrap();
+        let jpy_usd = structured(&router, "prices", json!({"commodity": "JPY", "currency": "USD"})).await;
+        assert_eq!(jpy_usd["row_count"], 1, "{jpy_usd}");
+        assert_eq!(cell(&jpy_usd, 0, "date"), "2024-03-16");
+        assert_eq!(cell(&jpy_usd, 0, "rate"), "0.0067");
+
+        // snapshot disk state before testing error cases: none of them may modify any file
+        let main_before = std::fs::read_to_string(&main_path).unwrap();
+        let data_before = std::fs::read_to_string(dir.path().join("data/2024/03.zhang")).unwrap();
+
+        // undeclared currency and undeclared quote_currency are refused
+        let missing_currency = error_text(&router, "add_price", json!({"date": "2024-03-17", "currency": "EUR", "amount": "7.80"})).await;
+        assert!(
+            missing_currency.contains("CommodityDoesNotDefine") && missing_currency.contains("EUR"),
+            "{missing_currency}"
+        );
+        let missing_quote = error_text(
+            &router,
+            "add_price",
+            json!({"date": "2024-03-17", "currency": "JPY", "amount": "0.006", "quote_currency": "GBP"}),
+        )
+        .await;
+        assert!(
+            missing_quote.contains("CommodityDoesNotDefine") && missing_quote.contains("GBP"),
+            "{missing_quote}"
+        );
+
+        // currency == quote_currency, amount <= 0, float JSON number, invalid date
+        let same = error_text(
+            &router,
+            "add_price",
+            json!({"date": "2024-03-17", "currency": "CNY", "amount": "1", "quote_currency": "CNY"}),
+        )
+        .await;
+        assert!(same.contains("must differ"), "{same}");
+        for bad_amount in ["0", "-0.05"] {
+            let err = error_text(&router, "add_price", json!({"date": "2024-03-17", "currency": "JPY", "amount": bad_amount})).await;
+            assert!(err.contains("strictly greater than zero"), "{bad_amount}: {err}");
+        }
+        let float_err = error_text(&router, "add_price", json!({"date": "2024-03-17", "currency": "JPY", "amount": 0.041384})).await;
+        assert!(float_err.contains("never a number"), "{float_err}");
+        let bad_date = error_text(&router, "add_price", json!({"date": "2024-13-01", "currency": "JPY", "amount": "0.041384"})).await;
+        assert!(bad_date.contains("the argument `date`"), "{bad_date}");
+
+        assert_eq!(std::fs::read_to_string(&main_path).unwrap(), main_before, "main file unchanged");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("data/2024/03.zhang")).unwrap(),
+            data_before,
+            "data file unchanged"
+        );
+    }
 }
 
 // ---- the latency of the Lua runtime's JSON path (#698's codec gate): a benchmark, not a test -------------------------

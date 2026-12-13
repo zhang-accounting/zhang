@@ -3360,7 +3360,7 @@ mod bundled {
         // an embedded module changes only with the binary: it is no input of the load
         assert!(ledger.extra_inputs.is_empty(), "{:?}", ledger.extra_inputs);
         // bundling grants nothing: the plugin declares writes, its directive grants none
-        assert_eq!(plugin.declared_writes(), [WriteKind::Transaction, WriteKind::Open]);
+        assert_eq!(plugin.declared_writes(), [WriteKind::Transaction, WriteKind::Open, WriteKind::Price]);
         assert!(plugin.capabilities().allowed_writes.is_empty());
 
         let initialized = answer(
@@ -3405,8 +3405,8 @@ mod bundled {
 
         let plugin = ledger.plugins.router("zhang-mcp").unwrap();
         assert_eq!(plugin.capabilities().allowed_writes, [WriteKind::Transaction]);
-        // the twelve read tools and the three write tools: the grant lists them all
-        assert_eq!(tools(&ledger), 15);
+        // the twelve read tools and the four write tools: the grant lists them all
+        assert_eq!(tools(&ledger), 16);
 
         // within the server's level, as for a file: at the default `read` the grant is reported and lists nothing
         let ledger = load_in_memory(&source).unwrap();

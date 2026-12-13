@@ -5,7 +5,8 @@
 //! One validation, one exporter and one file policy, the API's: a `transaction` is read as `POST /api/transactions`
 //! reads one and checked as `POST /api/transactions/preview` checks one ([`transaction_from_request`],
 //! [`Ledger::check_transaction_with`]); an `open` is read with the same rules ([`open_from_request`],
-//! [`Ledger::check_open`]); the file of each directive is the one the ledger's `directive_output_path` option gives it
+//! [`Ledger::check_open`]); a `price` is read with the same rules ([`price_from_request`], [`Ledger::check_price`]);
+//! the file of each directive is the one the ledger's `directive_output_path` option gives it
 //! ([`append_plan`]); and a commit is one `append` of the ledger's data source, as an API write is. The batch is
 //! checked in order, each directive with the earlier ones counted as written, so "open, then post to the account"
 //! previews clean in one call.
@@ -28,17 +29,19 @@ use std::sync::{Mutex, PoisonError};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use bigdecimal::{BigDecimal, Zero};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::Sha256;
-use zhang_ast::{Date, Directive, DirectiveType, Open, ZhangString};
+use zhang_ast::amount::Amount;
+use zhang_ast::{Date, Directive, DirectiveType, Open, Price, ZhangString};
 use zhang_core::data_source::{append_plan, output_file, slashed};
 use zhang_core::inventory::BookingMethod;
 use zhang_core::ledger::Ledger;
 use zhang_core::plugin::write::{MAX_TEXT_LEN, TOKEN_TTL_SECS};
 pub use zhang_shared::plugin_abi::{HostError, HostErrorKind, WriteCommitted, WriteKind, WritePreview, WritePreviewEntry};
 
-use crate::request::{CreateTransactionRequest, LedgerDateTime, OpenAccountRequest};
+use crate::request::{CreateTransactionRequest, LedgerDateTime, OpenAccountRequest, PriceRequest};
 use crate::response::{InvalidKind, TransactionField, TransactionPreviewErrorEntity};
 use crate::routes::transaction::{metas_from_request, transaction_from_request, FieldError, IDEMPOTENCY_KEY_META};
 use crate::validate::{self, Invalid};
@@ -359,6 +362,7 @@ fn plan_batch(ledger: &Ledger, directives: &[Value]) -> Result<Planned, HostErro
         let checked = match kind {
             WriteKind::Transaction => check_transaction(ledger, index, value.clone(), &overlay, &mut text_len)?,
             WriteKind::Open => check_open(ledger, index, value.clone(), &overlay, &mut text_len)?,
+            WriteKind::Price => check_price(ledger, index, value.clone(), &overlay, &mut text_len)?,
         };
         if problem.is_none() {
             problem = checked.problem;
@@ -420,28 +424,31 @@ fn text_of(ledger: &Ledger, directive: Directive, text_len: &mut usize) -> Resul
 }
 
 /// Check that every number `directive` writes is within the bound of a request's numbers ([`validate::number`]):
-/// the units, the cost and its compound total, and the price of each posting. The validation of an entry refuses
-/// such a number already, as a field error; this keeps an export from ever running on one
+/// the units, the cost and its compound total, and the price of each posting, and the amount of a `price`. The
+/// validation of an entry refuses such a number already, as a field error; this keeps an export from ever running on one
 fn numbers_bounded(directive: &Directive) -> Result<(), Invalid> {
-    let Directive::Transaction(transaction) = directive else {
-        return Ok(());
-    };
-    for posting in &transaction.postings {
-        let cost = posting.cost.as_ref();
-        let price = posting.price.as_ref().map(|price| match price {
-            zhang_ast::SingleTotalPrice::Single(amount) | zhang_ast::SingleTotalPrice::Total(amount) => amount,
-        });
-        let amounts = [posting.units.as_ref(), cost.and_then(|cost| cost.base.as_ref()), price];
-        for number in amounts
-            .into_iter()
-            .flatten()
-            .map(|amount| &amount.number)
-            .chain(cost.and_then(|cost| cost.compound_total.as_ref()))
-        {
-            validate::number(number)?;
+    match directive {
+        Directive::Transaction(transaction) => {
+            for posting in &transaction.postings {
+                let cost = posting.cost.as_ref();
+                let price = posting.price.as_ref().map(|price| match price {
+                    zhang_ast::SingleTotalPrice::Single(amount) | zhang_ast::SingleTotalPrice::Total(amount) => amount,
+                });
+                let amounts = [posting.units.as_ref(), cost.and_then(|cost| cost.base.as_ref()), price];
+                for number in amounts
+                    .into_iter()
+                    .flatten()
+                    .map(|amount| &amount.number)
+                    .chain(cost.and_then(|cost| cost.compound_total.as_ref()))
+                {
+                    validate::number(number)?;
+                }
+            }
+            Ok(())
         }
+        Directive::Price(price) => validate::number(&price.amount.number),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// the `field_errors` of an entry, as `POST /api/transactions/preview` lists them, and the first as the problem
@@ -525,7 +532,7 @@ fn metas_text(metas: &std::collections::HashMap<String, String>) -> String {
 fn check_open(ledger: &Ledger, index: usize, value: Value, overlay: &[Directive], text_len: &mut usize) -> Result<Checked, HostError> {
     let payload: OpenAccountRequest =
         serde_json::from_value(value).map_err(|e| invalid(format!("directives[{index}] is not an open as a write batch takes one: {e}")))?;
-    let datetime = open_date(&payload.date, ledger).ok().map(|date| date.naive_datetime());
+    let datetime = directive_date(&payload.date, ledger).ok().map(|date| date.naive_datetime());
     let file = file_of(ledger, datetime, DirectiveType::Open)?;
     let entry = |text, field_errors, already_open| WritePreviewEntry {
         index,
@@ -614,9 +621,9 @@ fn check_open(ledger: &Ledger, index: usize, value: Value, overlay: &[Directive]
     })
 }
 
-/// the date of an `open` request: a date `2026-10-13`, or the ledger's wall-clock date and time, as every request
-/// writes one ([`LedgerDateTime`])
-fn open_date(text: &str, ledger: &Ledger) -> Result<Date, Invalid> {
+/// the date of an `open` or `price` request: a date `2026-10-13`, or the ledger's wall-clock date and time, as every
+/// request writes one ([`LedgerDateTime`])
+fn directive_date(text: &str, ledger: &Ledger) -> Result<Date, Invalid> {
     LedgerDateTime::from_str(text)
         .map(|datetime| datetime.ledger_date(&ledger.options.timezone))
         .map_err(|message| Invalid {
@@ -638,7 +645,7 @@ pub(crate) fn open_from_request(payload: OpenAccountRequest, ledger: &Ledger) ->
             errors.push(FieldError { posting: None, field, invalid });
         }
     };
-    let date = open_date(&payload.date, ledger);
+    let date = directive_date(&payload.date, ledger);
     check(TransactionField::Date, date.as_ref().map(|_| ()).map_err(Clone::clone));
     let account = validate::account(&payload.account, &rules);
     check(TransactionField::Account, account.as_ref().map(|_| ()).map_err(Clone::clone));
@@ -681,6 +688,115 @@ pub(crate) fn open_from_request(payload: OpenAccountRequest, ledger: &Ledger) ->
         date,
         account,
         commodities: payload.commodities,
+        meta,
+    })
+}
+
+/// the entry of the `price` at `index`: read with the rules of a transaction's fields, then checked against the
+/// commodities defined in the ledger at its date, with `overlay` counted as written before it
+fn check_price(ledger: &Ledger, index: usize, value: Value, overlay: &[Directive], text_len: &mut usize) -> Result<Checked, HostError> {
+    let payload: PriceRequest =
+        serde_json::from_value(value).map_err(|e| invalid(format!("directives[{index}] is not a price as a write batch takes one: {e}")))?;
+    let datetime = directive_date(&payload.date, ledger).ok().map(|date| date.naive_datetime());
+    let file = file_of(ledger, datetime, DirectiveType::Price)?;
+    let entry = |text, field_errors, errors| WritePreviewEntry {
+        index,
+        kind: WriteKind::Price.name().to_owned(),
+        file,
+        text,
+        field_errors,
+        unbalanced: None,
+        errors,
+        already_open: None,
+    };
+    let price = match price_from_request(payload, ledger) {
+        Ok(price) => price,
+        Err(errors) => {
+            let (field_errors, problem) = field_errors(index, errors);
+            return Ok(Checked {
+                entry: entry(None, field_errors, vec![]),
+                directive: None,
+                written: false,
+                problem,
+            });
+        }
+    };
+    let text = text_of(ledger, Directive::Price(price.clone()), text_len)?;
+    let ledger_errors = ledger.check_price(&price, overlay);
+    let problem = ledger_errors
+        .first()
+        .map(|(kind, metas)| format!("directives[{index}]: the ledger would report {kind} ({})", metas_text(metas)));
+    let errors = ledger_errors
+        .into_iter()
+        .map(|(error_type, metas)| serde_json::to_value(TransactionPreviewErrorEntity { error_type, metas }).expect("an error serializes"))
+        .collect();
+    Ok(Checked {
+        entry: entry(Some(text), vec![], errors),
+        directive: Some(Directive::Price(price)),
+        written: true,
+        problem,
+    })
+}
+
+/// Parse the rate of a `price` request: a valid decimal within [`validate::MAX_WRITTEN_DIGITS`], strictly greater than zero.
+fn parse_price_amount(text: &str) -> Result<BigDecimal, Invalid> {
+    let number = BigDecimal::from_str(text).map_err(|_| Invalid {
+        kind: InvalidKind::InvalidAmount,
+        value: text.to_owned(),
+        message: format!("invalid amount {text:?}: write a positive decimal string, such as \"0.0475\""),
+    })?;
+    validate::number(&number)?;
+    if number <= BigDecimal::zero() {
+        return Err(Invalid {
+            kind: InvalidKind::InvalidAmount,
+            value: text.to_owned(),
+            message: format!("invalid amount {text:?}: price amount must be strictly greater than zero"),
+        });
+    }
+    Ok(number)
+}
+
+/// The `price` a request describes, with the checks of a transaction's fields: the date must be readable, `currency`
+/// and `quote_currency` (defaulting to the ledger's operating currency when absent) must read back unchanged and
+/// differ from each other, `amount` must be a valid decimal strictly greater than zero, and metadata keys must read
+/// back unchanged. Every field is checked, in the order date, currency, amount, quote_currency, metadata; the errors
+/// are those of each field that fails.
+pub(crate) fn price_from_request(payload: PriceRequest, ledger: &Ledger) -> Result<Price, Vec<FieldError>> {
+    let rules = validate::Rules::of(ledger);
+    let mut errors = vec![];
+    let mut check = |field: TransactionField, result: Result<(), Invalid>| {
+        if let Err(invalid) = result {
+            errors.push(FieldError { posting: None, field, invalid });
+        }
+    };
+    let date = directive_date(&payload.date, ledger);
+    check(TransactionField::Date, date.as_ref().map(|_| ()).map_err(Clone::clone));
+    let currency_ok = validate::commodity(&payload.currency, &rules);
+    check(TransactionField::Currency, currency_ok.clone());
+    let amount = parse_price_amount(&payload.amount);
+    check(TransactionField::Amount, amount.as_ref().map(|_| ()).map_err(Clone::clone));
+    let quote_currency = payload.quote_currency.unwrap_or_else(|| ledger.options.operating_currency.clone());
+    let quote_ok = validate::commodity(&quote_currency, &rules);
+    check(TransactionField::QuoteCurrency, quote_ok.clone());
+    if currency_ok.is_ok() && quote_ok.is_ok() && payload.currency == quote_currency {
+        check(
+            TransactionField::QuoteCurrency,
+            Err(Invalid {
+                kind: InvalidKind::InvalidCommodity,
+                value: quote_currency.clone(),
+                message: format!("currency and quote_currency must differ: {} cannot be priced in itself", payload.currency),
+            }),
+        );
+    }
+    let meta = metas_from_request(payload.metas, &rules, None);
+    check(TransactionField::Metas, meta.as_ref().map(|_| ()).map_err(Clone::clone));
+    let (Ok(date), Ok(number), Ok(meta), true) = (date, amount, meta, errors.is_empty()) else {
+        return Err(errors);
+    };
+    Ok(Price {
+        date,
+        currency: payload.currency,
+        amount: Amount::new(number, quote_currency),
         meta,
     })
 }
@@ -1055,5 +1171,89 @@ mod test {
         let written = ok(&ledger, coffee(json!([{"key": "note", "value": "x"}])));
         let text = written["entries"][0]["text"].as_str().unwrap();
         assert!(!text.contains("idempotency-key"), "{text}");
+    }
+
+    #[test]
+    fn a_price_is_validated_and_checks_defined_commodities() {
+        let scratch = Scratch::zhang(&format!("{LEDGER}1970-01-01 commodity JPY\n1970-01-01 commodity CNY\n"));
+        let ledger = scratch.ledger().unwrap();
+        let price = |fields: Value| {
+            let mut object = json!({"kind": "price", "date": "2026-10-13", "currency": "JPY", "amount": "0.041384", "quote_currency": "CNY"});
+            object.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            object
+        };
+
+        let clean = ok(
+            &ledger,
+            json!([price(json!({"date": "2026-10-13T09:30:00", "metas": [{"key": "source", "value": "fx"}]}))]),
+        );
+        assert_eq!(clean["ok"], true, "{clean}");
+        assert_eq!(clean["file"], "data/2026/10.zhang");
+        assert_eq!(clean["entries"][0]["text"], "2026-10-13 09:30:00 price JPY 0.041384 CNY\n  source: \"fx\"");
+        assert!(clean["token"].is_string(), "{clean}");
+
+        // omitting quote_currency defaults to the ledger's operating_currency (USD)
+        let default_quote = ok(&ledger, json!([{"kind": "price", "date": "2026-10-13", "currency": "JPY", "amount": "0.0067"}]));
+        assert_eq!(default_quote["ok"], true, "{default_quote}");
+        assert_eq!(default_quote["entries"][0]["text"], "2026-10-13 price JPY 0.0067 USD");
+
+        // field validation: invalid date, invalid currency, non-positive/invalid amount, invalid quote_currency
+        let wrong = ok(
+            &ledger,
+            json!([price(json!({"date": "soon", "currency": "1JPY", "amount": "0", "quote_currency": "1CNY"}))]),
+        );
+        assert_eq!(wrong["ok"], false);
+        assert_eq!(wrong["token"], Value::Null);
+        assert_eq!(wrong["entries"][0]["text"], Value::Null);
+        let kinds: Vec<_> = wrong["entries"][0]["field_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|error| (error["field"].as_str().unwrap().to_owned(), error["kind"].as_str().unwrap().to_owned()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("date".to_owned(), "invalid_date".to_owned()),
+                ("currency".to_owned(), "invalid_commodity".to_owned()),
+                ("amount".to_owned(), "invalid_amount".to_owned()),
+                ("quote_currency".to_owned(), "invalid_commodity".to_owned()),
+            ]
+        );
+
+        // amount <= 0, non-numeric text, huge exponent, and currency == quote_currency are all refused
+        for bad_amount in ["0", "0.00", "-0.041384", "abc", "1e300000000"] {
+            let refused = ok(&ledger, json!([price(json!({"amount": bad_amount}))]));
+            assert_eq!(refused["ok"], false, "{bad_amount}");
+            assert_eq!(refused["entries"][0]["field_errors"][0]["field"], "amount", "{bad_amount}");
+            assert_eq!(refused["entries"][0]["field_errors"][0]["kind"], "invalid_amount", "{bad_amount}");
+        }
+        let same = ok(&ledger, json!([price(json!({"currency": "CNY", "quote_currency": "CNY"}))]));
+        assert_eq!(same["ok"], false);
+        assert_eq!(same["entries"][0]["field_errors"][0]["field"], "quote_currency");
+        assert_eq!(same["entries"][0]["field_errors"][0]["kind"], "invalid_commodity");
+
+        // undeclared currency or quote_currency is refused with CommodityDoesNotDefine and no token
+        let undeclared_currency = ok(&ledger, json!([price(json!({"currency": "EUR"}))]));
+        assert_eq!(undeclared_currency["ok"], false);
+        assert_eq!(undeclared_currency["token"], Value::Null);
+        assert_eq!(undeclared_currency["entries"][0]["errors"][0]["error_type"], "CommodityDoesNotDefine");
+        assert_eq!(undeclared_currency["entries"][0]["errors"][0]["metas"]["commodity_name"], "EUR");
+
+        let undeclared_quote = ok(&ledger, json!([price(json!({"quote_currency": "GBP"}))]));
+        assert_eq!(undeclared_quote["ok"], false);
+        assert_eq!(undeclared_quote["token"], Value::Null);
+        assert_eq!(undeclared_quote["entries"][0]["errors"][0]["error_type"], "CommodityDoesNotDefine");
+        assert_eq!(undeclared_quote["entries"][0]["errors"][0]["metas"]["commodity_name"], "GBP");
+
+        // export guard on a raw Price directive with a huge exponent
+        let huge = zhang_ast::Directive::Price(zhang_ast::Price {
+            date: zhang_ast::Date::Date(chrono::NaiveDate::from_ymd_opt(2026, 10, 13).unwrap()),
+            currency: "JPY".to_owned(),
+            amount: zhang_ast::amount::Amount::new("1e300000000".parse().unwrap(), "CNY"),
+            meta: zhang_ast::Meta::default(),
+        });
+        let refused = super::text_of(&ledger, huge, &mut 0).unwrap_err();
+        assert!(refused.message.contains("number out of range"), "{}", refused.message);
     }
 }

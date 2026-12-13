@@ -1,7 +1,7 @@
 //! The write capability: `zhang_write_preview` and `zhang_write_commit`, the host functions a router plugin appends
 //! directives to the ledger with. Off unless two switches are on:
 //!
-//! 1. the plugin **declares** the kinds it writes, `{"writes": ["transaction", "open"]}`, in its optional
+//! 1. the plugin **declares** the kinds it writes, `{"writes": ["transaction", "open", "price"]}`, in its optional
 //!    `capabilities` export ([`DeclaredCapabilities`]), read while it registers;
 //! 2. the ledger owner **grants** them on the `plugin` directive, `allowed_writes: "transaction"`, one value per kind
 //!    ([`crate::plugin::capabilities`]).
@@ -371,6 +371,12 @@ mod test {
         // a plugin granted and declaring only transactions writes one
         let transactions = call(&[WriteKind::Transaction], &[WriteKind::Transaction]);
         assert_eq!(preview(Some(&transactions), &batch(json!([{"kind": "transaction"}])))["Ok"]["file"], "writer:1");
+        // a plugin granted and declaring price writes one
+        let prices = call(&[WriteKind::Price], &[WriteKind::Price]);
+        assert_eq!(
+            preview(Some(&prices), &batch(json!([{"kind": "price", "currency": "JPY", "amount": "0.0475"}])))["Ok"]["file"],
+            "writer:1"
+        );
     }
 
     #[test]
@@ -458,11 +464,15 @@ mod test {
         assert_eq!(invalid(json!([{"kind": 1}])), "directives[0].kind is 1, not a string");
         assert_eq!(
             invalid(json!([{"kind": "balance"}])),
-            "directives[0] has the kind \"balance\", which is not one of transaction, open"
+            "directives[0] has the kind \"balance\", which is not one of transaction, open, price"
         );
         assert_eq!(
             invalid(json!([{"kind": "transaction", "postings": [{"account": "a"}, {"account": "b", "unit": {"number": 4.5, "commodity": "USD"}}]}])),
             "directives[0].postings[1].unit.number is the number 4.5: write amounts as strings, such as \"4.5\", so nothing is rounded"
+        );
+        assert_eq!(
+            invalid(json!([{"kind": "price", "date": "2026-10-13", "currency": "JPY", "amount": 0.0475}])),
+            "directives[0].amount is the number 0.0475: write amounts as strings, such as \"0.0475\", so nothing is rounded"
         );
         assert_eq!(
             invalid(json!([{"kind": "open", "metas": [{"key": "n", "value": 3}]}])),
@@ -491,8 +501,8 @@ mod test {
 
     #[test]
     fn should_read_the_declared_kinds_and_ignore_unknown_ones() {
-        let declared: DeclaredCapabilities = serde_json::from_value(json!({"writes": ["open", "balance", "transaction", "open"]})).unwrap();
-        assert_eq!(declared_writes("p", &declared), vec![WriteKind::Open, WriteKind::Transaction]);
+        let declared: DeclaredCapabilities = serde_json::from_value(json!({"writes": ["open", "balance", "price", "transaction", "open"]})).unwrap();
+        assert_eq!(declared_writes("p", &declared), vec![WriteKind::Open, WriteKind::Price, WriteKind::Transaction]);
         assert_eq!(declared_writes("p", &DeclaredCapabilities::default()), vec![]);
         let access = WriteAccess {
             declared: vec![WriteKind::Open, WriteKind::Transaction],
