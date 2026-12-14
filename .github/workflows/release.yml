@@ -17,7 +17,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
-# read-only unless a job says otherwise: create-release, publish and plugin-mcp write the release
+# read-only unless a job says otherwise: create-release and publish write the release
 permissions:
   contents: read
 
@@ -173,48 +173,51 @@ jobs:
           asset_name: zhang-${{ steps.extract_version.outputs.version }}-${{ matrix.target }}${{ env.EXE }}
   
   
-  # the official MCP plugin, `zhang-mcp-<version>.lua`: a release asset on version tags, a workflow artifact otherwise.
-  # It is a Lua script, so nothing is built: the file is copied under its versioned name. On a tag the asset is
-  # uploaded after `create-release` made the release; on the nightly and manual runs the artifact is still produced
+  # the official MCP plugin, `zhang-mcp-<mcp-version>.lua` and `SHA256SUMS`: produced as a workflow artifact only.
+  # Standalone MCP script releases are published exclusively via `mcp-v*` tags (`.github/workflows/release-mcp.yml`)
+  # so a single version always maps to a single checksum and asset source; Zhang core `v*` binaries still embed
+  # `plugins/mcp/mcp.lua` via `include_bytes!` for `plugin "zhang:mcp"`.
   plugin-mcp:
     name: Plugin zhang-mcp (lua)
-    needs: create-release
-    if: ${{ !cancelled() && needs.create-release.result != 'failure' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 5
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
 
-      # the tag's version on a tag (`v0.3.0`: `0.3.0`); on a branch its name with every `/` made `-`, so that a manual
-      # run of `fix/x` copies the script to `zhang-mcp-fix-x.lua` instead of into a folder `zhang-mcp-fix` that does
-      # not exist
-      - name: Get version from tag
+      - name: Extract MCP plugin version
         id: extract_version
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          echo "version=${version//\//-}" >> "$GITHUB_OUTPUT"
         shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -nE 's/^local NAME, VERSION = "zhang-mcp", "([^"]+)"/\1/p' plugins/mcp/mcp.lua)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid or missing VERSION in plugins/mcp/mcp.lua: '${version}'"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Name the script
-        run: cp plugins/mcp/mcp.lua zhang-mcp-${{ steps.extract_version.outputs.version }}.lua
+      - name: Package script and checksum
+        shell: bash
+        env:
+          MCP_VERSION: ${{ steps.extract_version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-mcp
+          file="zhang-mcp-${MCP_VERSION}.lua"
+          cp plugins/mcp/mcp.lua "dist-mcp/${file}"
+          (
+            cd dist-mcp
+            sha256sum "$file" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: zhang-mcp-lua
-          path: zhang-mcp-${{ steps.extract_version.outputs.version }}.lua
-
-      - name: Release
-        uses: svenstaro/upload-release-action@v2
-        # only release if the commit is tagged with version
-        if: startsWith(github.ref_name, 'v') && github.ref_type == 'tag'
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: zhang-mcp-${{ steps.extract_version.outputs.version }}.lua
-          tag: ${{ github.ref_name }}
-          asset_name: zhang-mcp-${{ steps.extract_version.outputs.version }}.lua
+          path: |
+            dist-mcp/zhang-mcp-${{ steps.extract_version.outputs.version }}.lua
+            dist-mcp/SHA256SUMS
 
   docker-image-release:
     runs-on: ubuntu-22.04

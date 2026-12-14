@@ -188,17 +188,39 @@ plugin "zhang:mcp"                                ; the bundled copy; a copy in 
   allowed_writes: "price"
 ```
 
-Distribution (PRD2 §F, D-E): the script is bundled in the zhang binary and declared as `plugin "zhang:mcp"`. A
-`zhang:` module resolves to an entry of the host's small table of bundled plugins (`zhang-core/src/plugin/bundled.rs`:
-name → the repository file, embedded with `include_bytes!` under `plugin_runtime`) instead of a file read through the
-ledger's data source, so the install is the same two lines on a local disk and on remote storage (the owner's ledger
-is on R2 through opendal, where copying a file in is the painful step). The bundled copy is this file unchanged: the
-same identity (`zhang-mcp`), the same metas, the same grant (`allowed_writes` on the directive, within the server's
-level; bundling grants nothing); it is no `ExtraInput` of the load and its version moves with the binary. A `zhang:`
-module is looked up after the check of the server's level, so with plugins off it is reported and not loaded, as a
-file is. Messages and `zhang.script_name` name it `zhang:mcp`. A copy declared by its path
-(`plugin "plugins/mcp.lua"`) keeps working and is the way to customise it; the release asset
-`zhang-mcp-<version>.lua` stays for that.
+Distribution and independent releases (PRD2 §F, D-E): the script is bundled in the zhang binary and declared as
+`plugin "zhang:mcp"`, and is also released independently from Zhang core via `mcp-v<SemVer>` tags (see
+`plugins/mcp/CHANGELOG.md` and `.github/workflows/release-mcp.yml`). A `zhang:` module resolves to an entry of the
+host's small table of bundled plugins (`zhang-core/src/plugin/bundled.rs`: name → the repository file, embedded with
+`include_bytes!` under `plugin_runtime`) instead of a file read through the ledger's data source, so the install is the
+same two lines on a local disk and on remote storage. The bundled copy is this file unchanged: the same identity
+(`zhang-mcp`), the same metas, the same grant (`allowed_writes` on the directive, within the server's level; bundling
+grants nothing); it is no `ExtraInput` of the load and its version moves with the binary. A `zhang:` module is looked up
+after the check of the server's level, so with plugins off it is reported and not loaded, as a file is. Messages and
+`zhang.script_name` name it `zhang:mcp`.
+
+Standalone releases (`mcp-v<SemVer>`): `mcp.lua`'s `VERSION` is decoupled from `[workspace.package] version` in
+`Cargo.toml`. Tagging `mcp-v<SemVer>` triggers `.github/workflows/release-mcp.yml`, which validates the tag against
+`VERSION`, runs the MCP and Lua plugin test suites, packages `zhang-mcp-<version>.lua` with `SHA256SUMS`, and publishes
+a GitHub Release with `make_latest: false` so `self_update` (`zhang update` and the server update checker) never treats
+a plugin release as a Zhang core update. Core `v*` releases do not duplicate standalone `.lua` uploads onto `v*` GitHub
+Releases (keeping `mcp-v*` as the single source of truth for downloadable script assets and checksums, while
+`release.yml` still packages a workflow artifact and core binaries continue embedding `plugins/mcp/mcp.lua` via
+`include_bytes!`). Switching a ledger from `plugin "zhang:mcp"` to `plugin "plugins/mcp.lua"` keeps
+`/api/plugins/zhang-mcp/mcp` unchanged; on local storage replacing the file hot-reloads without recompiling WebAssembly,
+and on remote storage uploading the file followed by `POST /api/reload` (or `PUT /api/files/...`) reloads synchronously.
+
+Cross-version compatibility: `mcp.lua` declares `MIN_API_VERSION`, `MIN_HOST_VERSION`, and per-write-kind minimum host
+versions (`WRITE_MIN_HOST_VERSION`), checks `zhang.api_version >= MIN_API_VERSION` on entry (`501` otherwise; hosts
+older than the Lua plugin runtime fail ledger loading before the script runs), exposes
+`minHostVersion` and `apiVersion` (plus `hostVersion` when reported) on `GET /api/plugins/zhang-mcp`, and includes the
+required Zhang version in missing `allowed_writes` errors. Under plugin ABI v1 (additive config keys, no
+`lua-runtime.wasm` change), the host injects `zhang.host_version` (from `zhang-core`'s crate version) and
+`zhang.supported_writes` (a JSON array of `WriteKind::ALL`); when `zhang.supported_writes` is present, `mcp.lua` hides
+write tools whose kind the host does not support (graceful degradation), and when absent (Zhang 0.3.1 and earlier) it
+seamlessly falls back to listing all write tools. Pure Lua read tools, BQL queries, schema/description/instruction
+updates, MCP protocol updates, and tools reusing existing `WriteKind`s ship as `.lua`-only updates; adding a new
+`WriteKind`, built-in query, BQL function, or `zhang.*` host function requires upgrading Zhang core.
 
 Repeated keys are read from `zhang.plugin` (the directive as JSON), so `allowed_origins` may be repeated; the flat
 config is the fallback. The write grant is the host's `zhang.allowed_writes`, as above. Bounds: the plugin `timeout`;
@@ -255,3 +277,4 @@ results; `server/discover` is `cacheScope: "private"`; the same-host `Origin` ru
 - A body-size cap per plugin in the host (the 1 MiB check runs after the host buffered the body).
 - Rate limiting in the host, if a shared deployment needs it.
 - More write kinds (`balance`, `note`) once the host's capability grows; editing stays out by design.
+- Optional `sha256: "<hex>"` metadata on the `plugin` directive for host-enforced integrity verification of external scripts on remote storage.

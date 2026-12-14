@@ -706,6 +706,8 @@ Zhang hands every plugin instance a string-to-string Extism config:
 | `zhang.allowed_hosts` | the hosts the plugin may reach, a JSON array: its `allowed_hosts` within what the server allows. `zhang.plugin` keeps what the directive asked for |
 | `zhang.timeout_ms` | how long one call may run, in milliseconds: its `timeout` (or the default) within what the server allows. The flat `timeout` key keeps what the directive asked for |
 | `zhang.allowed_writes` | the kinds of directives the plugin may write, a JSON array such as `["transaction"]`: its `allowed_writes` within what the server allows, so `[]` unless the server runs with `--plugins write`. Read this, not `zhang.plugin`, to tell whether a write can succeed |
+| `zhang.host_version` | the host Zhang version (`zhang-core`'s crate version, e.g. `"0.3.1"`); absent on Zhang 0.3.1 and earlier |
+| `zhang.supported_writes` | every write kind this host supports, a JSON array of `WriteKind` names such as `["transaction","open","price"]`; absent on Zhang 0.3.1 and earlier. A plugin reads this to hide write tools whose kind an older host does not support |
 | `zhang.max_memory` | the most memory one instance of the plugin may use, in bytes, a decimal `u64`: `ZHANG_PLUGIN_MAX_MEMORY` in whole pages of 64 KiB (`268435456` by default). It counts every linear memory of the instance, Extism's included, which holds the input, the output and the host functions' answers; growing past it fails the call |
 
 A Zhang that sets no `zhang.abi` predates ABI v1: it sets none of the `zhang.*` keys and links none of the host functions below.
@@ -776,3 +778,4 @@ Where they work:
 | `zhang_write_preview`, `zhang_write_commit`, the `capabilities` export, `allowed_writes`, `zhang.allowed_writes` | 0.3.0 |
 | the `Analyzer` type (`manifest`, `analyze`), `zhang_convert`, analyzers in Lua, `zhang.max_memory` | 0.3.0 |
 | `WriteKind::Price` (`allowed_writes: "price"`, `PriceWrite`) | 0.3.1 |
+| `zhang.host_version`, `zhang.supported_writes` | unreleased (after 0.3.1) |

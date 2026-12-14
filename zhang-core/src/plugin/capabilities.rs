@@ -98,8 +98,9 @@ const SEED_KEY: &str = "seed";
 const STAGE_KEY: &str = "stage";
 
 pub use zhang_shared::plugin_abi::config::{
-    ABI as ABI_CONFIG_KEY, ALLOWED_HOSTS as ALLOWED_HOSTS_CONFIG_KEY, ALLOWED_WRITES as ALLOWED_WRITES_CONFIG_KEY, PLUGIN as PLUGIN_CONFIG_KEY,
-    RESERVED_PREFIX as RESERVED_CONFIG_PREFIX, SEED as SEED_CONFIG_KEY, TIMEOUT_MS as TIMEOUT_MS_CONFIG_KEY,
+    ABI as ABI_CONFIG_KEY, ALLOWED_HOSTS as ALLOWED_HOSTS_CONFIG_KEY, ALLOWED_WRITES as ALLOWED_WRITES_CONFIG_KEY, HOST_VERSION as HOST_VERSION_CONFIG_KEY,
+    PLUGIN as PLUGIN_CONFIG_KEY, RESERVED_PREFIX as RESERVED_CONFIG_PREFIX, SEED as SEED_CONFIG_KEY, SUPPORTED_WRITES as SUPPORTED_WRITES_CONFIG_KEY,
+    TIMEOUT_MS as TIMEOUT_MS_CONFIG_KEY,
 };
 /// The plugin's directive as written, which the plugin receives as JSON under the config key
 /// [`PLUGIN_CONFIG_KEY`] (`zhang.plugin`): its positional arguments and every value of its meta keys.
@@ -255,16 +256,19 @@ impl PluginDeclaration {
     }
 
     /// the config values the host sets under [`RESERVED_CONFIG_PREFIX`] for this plugin:
-    /// [`ABI_CONFIG_KEY`], [`PLUGIN_CONFIG_KEY`], [`SEED_CONFIG_KEY`], and the capabilities the plugin has, which the
-    /// operator's policy may have bounded ([`PluginCapabilities::bound_by`]): [`ALLOWED_HOSTS_CONFIG_KEY`],
-    /// [`TIMEOUT_MS_CONFIG_KEY`] and [`ALLOWED_WRITES_CONFIG_KEY`]. `occurrence` is the number of `plugin` directives before this one declaring the same
-    /// module. Pass them to [`PluginDeclaration::config_with`]
+    /// [`ABI_CONFIG_KEY`], [`PLUGIN_CONFIG_KEY`], [`SEED_CONFIG_KEY`], [`HOST_VERSION_CONFIG_KEY`],
+    /// [`SUPPORTED_WRITES_CONFIG_KEY`], and the capabilities the plugin has, which the operator's policy may have
+    /// bounded ([`PluginCapabilities::bound_by`]): [`ALLOWED_HOSTS_CONFIG_KEY`], [`TIMEOUT_MS_CONFIG_KEY`] and
+    /// [`ALLOWED_WRITES_CONFIG_KEY`]. `occurrence` is the number of `plugin` directives before this one declaring the
+    /// same module. Pass them to [`PluginDeclaration::config_with`]
     pub fn host_config(&self, occurrence: usize) -> Vec<(String, String)> {
         let directive = serde_json::to_string(&self.directive).expect("strings, arrays and maps of strings always serialize to JSON");
         let seed = plugin_seed(&self.directive.module, occurrence, self.capabilities.seed.as_deref());
         let allowed_hosts = serde_json::to_string(&self.capabilities.allowed_hosts).expect("strings always serialize to JSON");
         let allowed_writes: Vec<&str> = self.capabilities.allowed_writes.iter().map(|kind| kind.name()).collect();
         let allowed_writes = serde_json::to_string(&allowed_writes).expect("strings always serialize to JSON");
+        let supported_writes: Vec<&str> = WriteKind::ALL.iter().map(|kind| kind.name()).collect();
+        let supported_writes = serde_json::to_string(&supported_writes).expect("strings always serialize to JSON");
         vec![
             (ABI_CONFIG_KEY.to_owned(), ABI_VERSION.to_string()),
             (PLUGIN_CONFIG_KEY.to_owned(), directive),
@@ -272,6 +276,8 @@ impl PluginDeclaration {
             (ALLOWED_HOSTS_CONFIG_KEY.to_owned(), allowed_hosts),
             (TIMEOUT_MS_CONFIG_KEY.to_owned(), self.capabilities.timeout.as_millis().to_string()),
             (ALLOWED_WRITES_CONFIG_KEY.to_owned(), allowed_writes),
+            (HOST_VERSION_CONFIG_KEY.to_owned(), env!("CARGO_PKG_VERSION").to_owned()),
+            (SUPPORTED_WRITES_CONFIG_KEY.to_owned(), supported_writes),
         ]
     }
 
@@ -886,6 +892,8 @@ mod test {
                 ("zhang.allowed_hosts", r#"["b.example","a.example"]"#),
                 ("zhang.timeout_ms", "60000"),
                 ("zhang.allowed_writes", "[]"),
+                ("zhang.host_version", env!("CARGO_PKG_VERSION")),
+                ("zhang.supported_writes", r#"["transaction","open","price"]"#),
             ])
         );
     }
@@ -903,6 +911,8 @@ mod test {
                 ("zhang.allowed_hosts", "[]"),
                 ("zhang.timeout_ms", "60000"),
                 ("zhang.allowed_writes", "[]"),
+                ("zhang.host_version", env!("CARGO_PKG_VERSION")),
+                ("zhang.supported_writes", r#"["transaction","open","price"]"#),
             ])
         );
     }
@@ -953,6 +963,8 @@ mod test {
                 ("zhang.allowed_hosts", "[]"),
                 ("zhang.timeout_ms", "60000"),
                 ("zhang.allowed_writes", "[]"),
+                ("zhang.host_version", env!("CARGO_PKG_VERSION")),
+                ("zhang.supported_writes", r#"["transaction","open","price"]"#),
             ])
         );
     }

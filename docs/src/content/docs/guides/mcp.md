@@ -22,7 +22,7 @@ plugin "zhang:mcp"
 
 Reload. The **Settings** page lists `zhang-mcp` with an **Open** link, and `GET /api/plugins/zhang-mcp/` describes the server and where its endpoint is.
 
-`zhang:mcp` names the copy of the plugin built into your Zhang binary. Nothing is read from your ledger's storage, so it works the same for a ledger in a local directory and for one on S3 or R2, WebDAV or GitHub, where copying a file in is a chore. It is the version that shipped with your Zhang, and updating Zhang updates it. Being built in grants it nothing: it reads and writes only what its `plugin` directive allows, exactly as a copy of the file would. To change the script, [run your own copy](#run-your-own-copy).
+`zhang:mcp` names the copy of the plugin built into your Zhang binary. Nothing is read from your ledger's storage, so it works the same for a ledger in a local directory and for one on S3 or R2, WebDAV or GitHub, where copying a file in is a chore. It is the version bundled when your Zhang was built, and updating Zhang updates it. Being built in grants it nothing: it reads and writes only what its `plugin` directive allows, exactly as a copy of the file would. To upgrade `zhang-mcp` independently of Zhang or change the script, [run your own copy](#run-your-own-copy).
 
 The MCP endpoint is `POST <your zhang url>/api/plugins/zhang-mcp/mcp`, for example `http://localhost:8000/api/plugins/zhang-mcp/mcp`.
 
@@ -38,17 +38,48 @@ The settings of the `plugin` directive:
 
 ### Run your own copy
 
-To change what the plugin does (its instructions to the model, a tool, a query), run a copy of the script instead of the built-in one:
+`zhang-mcp` has its own release cycle (`mcp-v<version>` tags on GitHub Releases, tracked in `plugins/mcp/CHANGELOG.md`),
+independent of Zhang core (`v*`). Zhang still bundles the latest `mcp.lua` as `plugin "zhang:mcp"` for zero-setup use,
+but switching to a file copy lets you customize the script or upgrade `zhang-mcp` in seconds without rebuilding images or restarting Zhang.
 
-1. Get `mcp.lua`: `zhang-mcp-<version>.lua` from the [release](https://github.com/zhang-accounting/zhang/releases) of the Zhang you run, or `plugins/mcp/mcp.lua` from the repository at that version. Put it into your ledger directory, for example as `plugins/mcp.lua`; the script is read through your ledger's storage, so for a ledger on S3, WebDAV or GitHub, upload it there too.
-2. Declare it by its path instead of `zhang:mcp`, with the same settings (not next to it: both are named `zhang-mcp`, so the one declared first serves the route and the other is reported as an error and serves nothing):
+#### 1. Switch from `zhang:mcp` to `plugins/mcp.lua`
+
+1. Download `zhang-mcp-<version>.lua` and `SHA256SUMS` from a `mcp-v<version>` [release](https://github.com/zhang-accounting/zhang/releases) (standalone MCP scripts are distributed exclusively through `mcp-v*` releases; you can also take `plugins/mcp/mcp.lua` from the repository), and verify the checksum:
+
+   ```shell
+   sha256sum -c SHA256SUMS          # Linux
+   shasum -a 256 -c SHA256SUMS      # macOS
+   ```
+
+2. Place the verified script in your ledger directory as `plugins/mcp.lua` (for a ledger on S3/R2, WebDAV or GitHub, upload it to the same path inside your ledger storage).
+3. Replace `plugin "zhang:mcp"` with `plugin "plugins/mcp.lua"`, keeping all existing metadata lines intact (do **not** declare both side by side: both are named `zhang-mcp`, so the first declaration serves the route and the second reports a `PluginError`):
 
    ```zhang
    plugin "plugins/mcp.lua"
      timeout: "20s"
    ```
 
-For a ledger on the local disk, editing the file reloads it under `zhang serve`. A copy needs the Zhang it ships with, or newer: it is a Lua script and, for writes, uses the plugin write capability of that release. On an older Zhang the ledger fails to load with an error naming the script or a missing host function. A Zhang released before the plugin was built in answers `plugin "zhang:mcp"` with "plugin module not found: zhang:mcp"; run a copy there.
+The MCP endpoint URL stays `POST /api/plugins/zhang-mcp/mcp` — clients do not need any reconfiguration.
+
+#### 2. Upgrade, verify and roll back
+
+- **Local disk (`ZHANG_DATA_SOURCE=fs`)**: back up the old file (`cp plugins/mcp.lua plugins/mcp.lua.bak`), verify the new `SHA256SUMS`, and atomically replace `plugins/mcp.lua` using `mv` within the ledger directory (avoid symlinks pointing outside the ledger root). `zhang serve` watches the file and hot-reloads the script automatically without recompiling WebAssembly.
+- **Remote storage (`s3`/R2, WebDAV, GitHub)**: verify `SHA256SUMS` locally, then upload `plugins/mcp.lua` and call `POST /api/reload`, or write it via `PUT /api/files/cGx1Z2lucy9tY3AubHVh` (which reloads synchronously; if the new script fails validation, the server returns `409` and keeps serving the previous ledger).
+- **Verify**: call `GET /api/plugins/zhang-mcp` and check `version`, `minHostVersion`, `apiVersion` (and `hostVersion` when reported by the host), and confirm `/api/errors` has no new plugin errors.
+- **Roll back**: move `plugins/mcp.lua.bak` back over `plugins/mcp.lua` (or upload the previous version and reload), or change the directive back to `plugin "zhang:mcp"`.
+
+#### 3. When can you upgrade `.lua` alone vs. Zhang core?
+
+| Change | `.lua` only | Requires Zhang upgrade |
+|---|---|---|
+| New or improved read tools, BQL queries, output formatting, validation, tool descriptions & instructions | Yes | No |
+| MCP protocol updates or transport fixes | Yes | No |
+| New write tools built on existing write kinds (`transaction`, `open`, `price`) | Yes | No |
+| New `WriteKind` directive types (e.g. future `balance` or `note` writes) | No | Yes |
+| New built-in queries (`zhang.query_builtin`), new BQL functions, or new `zhang.*` Lua host APIs | No | Yes |
+| Changes to forwarded HTTP headers or host capability enforcement | No | Yes |
+
+On a Zhang older than the Lua plugin runtime (such as 0.2.x), loading the ledger fails outright with an error naming the script or a missing host function. On a Zhang with the Lua runtime that lacks `zhang.query_builtin` (Lua API version 1), requests return HTTP `501` naming the minimum Zhang version required. On newer hosts that report `zhang.supported_writes`, a newer `mcp.lua` automatically hides write tools whose kind the host does not support yet instead of failing on tool calls (while Zhang `0.3.1` and earlier seamlessly fall back to listing all write tools). A Zhang released before `zhang:mcp` was built in answers `plugin "zhang:mcp"` with `"plugin module not found: zhang:mcp"`; run a file copy there.
 
 ## Connect a client
 
