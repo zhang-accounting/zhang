@@ -79,7 +79,7 @@ plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/z
 - **严格的 URL 规则**：仅允许不带凭据（无 `user:pass@`）的 `https://` URL（拒绝 `http://`、`file://`、`s3://` 等）。URL 路径（剥离 `?query` 和 `#fragment` 后）必须以 `.lua` 或 `.wasm` 结尾（拒绝 `.wat` 与无扩展名 URL）。
 - **逐跳防 SSRF 与安全重定向**：在 30 秒总超时内最多跟随 5 跳 HTTPS 重定向（兼容 GitHub Releases 302 跳转）；每一跳都会校验 `https://`、`ZHANG_PLUGIN_REMOTE_HOSTS` 与 DNS 解析结果（要求非空且全部 IP 均为公网地址，拦截私网、回环、链路本地、CGNAT、ULA、NAT64 及混合 DNS 解析结果）。日志与错误信息会自动剥离 `?query` 和 `#fragment`。
 - **内容寻址持久缓存**：校验通过的插件原子写入 `<cache_root>/remote/<sha256>.<ext>`（与 `zhang-wasmtime-cache/` 平级，沿用 `ZHANG_PLUGIN_CACHE_DIR`、`$XDG_CACHE_HOME/zhang` 或 `~/.cache/zhang`，上限 128 MiB / 64 个文件，超出按修改时间从旧到新淘汰）。命中缓存时重新核验 `sha256`，完全离线、零联网加载；若缓存文件损坏或被篡改，直接报错并指明路径，不会静默删除。若缓存目录只读或已关闭（`ZHANG_PLUGIN_CACHE_DIR=`），张记账会输出告警并用内存中已验签的字节继续加载。
-- **热重载**：更新账本中的 URL 和 `sha256` 会触发重新加载并推进账本指纹。`plugin_seed` 与 Lua 脚本名仍保持指令中的原始 URL。
+- **热重载**：更新账本中的 URL 和 `sha256` 会触发重新加载并推进账本指纹。`plugin_seed` 仍保持指令中的原始 URL；下载日志、错误信息与 Lua 脚本名会自动剥离 `?query` 和 `#fragment`。
 
 ## 能力
 

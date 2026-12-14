@@ -171,7 +171,7 @@ impl RemoteModuleKind {
 /// Validated specification of a pinned remote HTTPS plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemotePluginSpec {
-    /// Original URL as written in the `plugin` directive (kept for `plugin_seed` and `LuaScript.name`).
+    /// Original URL as written in the `plugin` directive (kept by the directive for `plugin_seed`).
     pub raw_url: String,
     /// Parsed HTTPS URL (no credentials, valid `.lua` or `.wasm` extension).
     pub url: Url,
@@ -330,7 +330,8 @@ pub fn redact_raw_url(raw: &str) -> String {
 pub fn load_directive_module(plugin: &Plugin, policy: &PluginPolicy, ledger_root: Option<&Path>) -> ZhangResult<PluginModule> {
     let spec = RemotePluginSpec::from_directive(plugin)?;
     let bytes = load_verified_bytes(&spec, &policy.remote_hosts, ledger_root)?;
-    PluginModule::parse_as(&spec.raw_url, spec.kind.parse_filename(), || Ok(bytes))
+    let display_url = redact_url(&spec.url);
+    PluginModule::parse_as(&display_url, spec.kind.parse_filename(), || Ok(bytes))
 }
 
 /// Load verified raw bytes for `spec` from the persistent cache or over HTTPS, persisting newly downloaded bytes

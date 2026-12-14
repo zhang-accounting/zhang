@@ -94,96 +94,100 @@ struct TestHttpsServer {
     log_path: PathBuf,
 }
 
+fn generate_test_ca_and_cert(dir: &Path) -> (PathBuf, PathBuf, Vec<u8>) {
+    let ca_key = dir.join("ca.key");
+    let ca_pem = dir.join("ca.pem");
+    let ca_der = dir.join("ca.der");
+    let cert_key = dir.join("server.key");
+    let cert_csr = dir.join("server.csr");
+    let cert_pem = dir.join("server.pem");
+    let ext_file = dir.join("ext.cnf");
+
+    std::fs::write(
+        &ext_file,
+        "basicConstraints=critical,CA:FALSE\n\
+         keyUsage=critical,digitalSignature\n\
+         extendedKeyUsage=serverAuth\n\
+         subjectAltName=DNS:localhost,DNS:origin.example.test,DNS:cdn.example.test,DNS:blocked.example.test,IP:127.0.0.1\n",
+    )
+    .expect("write openssl ext");
+
+    let run_openssl = |args: &[&str]| {
+        let status = Command::new("openssl")
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("openssl must be installed for TLS tests");
+        assert!(status.success(), "openssl failed: {args:?}");
+    };
+    fn s(p: &Path) -> &str {
+        p.to_str().expect("utf-8 temp path")
+    }
+    run_openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        s(&ca_key),
+        "-out",
+        s(&ca_pem),
+        "-days",
+        "1",
+        "-subj",
+        "/CN=Zhang Test Root CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+    ]);
+    run_openssl(&["x509", "-in", s(&ca_pem), "-outform", "DER", "-out", s(&ca_der)]);
+    run_openssl(&[
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        s(&cert_key),
+        "-out",
+        s(&cert_csr),
+        "-subj",
+        "/CN=localhost",
+    ]);
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        s(&cert_csr),
+        "-CA",
+        s(&ca_pem),
+        "-CAkey",
+        s(&ca_key),
+        "-CAcreateserial",
+        "-out",
+        s(&cert_pem),
+        "-days",
+        "1",
+        "-extfile",
+        s(&ext_file),
+    ]);
+
+    let cert_der = std::fs::read(&ca_der).expect("read CA DER");
+    (cert_pem, cert_key, cert_der)
+}
+
 impl TestHttpsServer {
     fn start(routes: Value) -> Self {
         let dir = tempdir().expect("tempdir for TLS server");
-        let ca_key = dir.path().join("ca.key");
-        let ca_pem = dir.path().join("ca.pem");
-        let ca_der = dir.path().join("ca.der");
-        let cert_key = dir.path().join("server.key");
-        let cert_csr = dir.path().join("server.csr");
-        let cert_pem = dir.path().join("server.pem");
-        let ext_file = dir.path().join("ext.cnf");
         let routes_path = dir.path().join("routes.json");
         let log_path = dir.path().join("requests.log");
-
-        std::fs::write(
-            &ext_file,
-            "basicConstraints=critical,CA:FALSE\n\
-             keyUsage=critical,digitalSignature\n\
-             extendedKeyUsage=serverAuth\n\
-             subjectAltName=DNS:localhost,DNS:origin.example.test,DNS:cdn.example.test,DNS:blocked.example.test,IP:127.0.0.1\n",
-        )
-        .expect("write openssl ext");
-
-        let run_openssl = |args: &[&str]| {
-            let status = Command::new("openssl")
-                .args(args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .expect("openssl must be installed for TLS tests");
-            assert!(status.success(), "openssl failed: {args:?}");
-        };
-
-        fn s(p: &Path) -> &str {
-            p.to_str().expect("utf-8 temp path")
-        }
-        run_openssl(&[
-            "req",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-nodes",
-            "-keyout",
-            s(&ca_key),
-            "-out",
-            s(&ca_pem),
-            "-days",
-            "1",
-            "-subj",
-            "/CN=Zhang Test Root CA",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
-        ]);
-        run_openssl(&["x509", "-in", s(&ca_pem), "-outform", "DER", "-out", s(&ca_der)]);
-        run_openssl(&[
-            "req",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-nodes",
-            "-keyout",
-            s(&cert_key),
-            "-out",
-            s(&cert_csr),
-            "-subj",
-            "/CN=localhost",
-        ]);
-        run_openssl(&[
-            "x509",
-            "-req",
-            "-in",
-            s(&cert_csr),
-            "-CA",
-            s(&ca_pem),
-            "-CAkey",
-            s(&ca_key),
-            "-CAcreateserial",
-            "-out",
-            s(&cert_pem),
-            "-days",
-            "1",
-            "-extfile",
-            s(&ext_file),
-        ]);
-
-        let cert_der = std::fs::read(&ca_der).expect("read CA DER");
+        let (cert_pem, cert_key, cert_der) = generate_test_ca_and_cert(dir.path());
         std::fs::write(&routes_path, routes.to_string()).expect("write routes");
         std::fs::write(&log_path, "").expect("init request log");
 
@@ -391,8 +395,9 @@ fn loopback_tls_302_downloads_persists_cache_and_reloads_offline_after_server_st
     assert!(!cache.path().join(WASMTIME_SUBDIR).join(format!("{sha_v1}.lua")).exists());
 
     let plugin1 = ledger1.plugins.router("remote-echo").expect("router registered");
+    let redacted_v1 = format!("https://origin.example.test:{}/releases/v1/echo.lua", server.port);
     assert_eq!(plugin1.module(), url_v1);
-    assert_eq!(plugin1.script().map(|s| s.name.as_str()), Some(url_v1.as_str()));
+    assert_eq!(plugin1.script().map(|s| s.name.as_str()), Some(redacted_v1.as_str()));
     assert_eq!(plugin_seed(plugin1.module(), 0, None), plugin_seed(&url_v1, 0, None));
     assert!(ledger1.extra_inputs.is_empty(), "remote module must not enter local extra_inputs");
 
@@ -593,18 +598,19 @@ fn redirects_enforce_https_host_allowlist_ssrf_and_max_five_hops() {
 #[test]
 fn download_enforces_hash_match_size_limits_timeout_and_query_redaction() {
     let good = minimal_lua("check", "good");
+    let bad_lua = "local x = (";
+    let bad_lua_sha = Sha256Digest::from_bytes(bad_lua.as_bytes());
     let wrong_sha = Sha256Digest::from_bytes(b"other content");
     let good_sha = Sha256Digest::from_bytes(good.as_bytes());
     let server = TestHttpsServer::start(json!({
         "/good.lua": { "status": 200, "body": good },
+        "/broken.lua": { "status": 200, "body": bad_lua },
         "/declared-huge.lua": { "status": 200, "body": "tiny", "content_length": (MAX_REMOTE_LUA_BYTES + 1) },
         "/stream-huge.lua": { "status": 200, "repeat_byte": 97, "repeat_len": (MAX_REMOTE_LUA_BYTES + 10), "omit_content_length": true },
-        "/slow.lua": { "status": 200, "body": good, "delay_ms": 800 }
+        "/slow.lua": { "status": 200, "body": good, "delay_ms": 1500 }
     }));
     let cache = tempdir().unwrap();
-    let mut hooks = server.loopback_hooks(CacheDirOverride::Explicit(cache.path().to_path_buf()));
-    hooks.timeout = Some(Duration::from_millis(250));
-    let _guard = set_thread_hooks(hooks);
+    let _guard = set_thread_hooks(server.loopback_hooks(CacheDirOverride::Explicit(cache.path().to_path_buf())));
     let port = server.port;
 
     // Hash mismatch must fail, redact ?query, and leave cache empty
@@ -615,6 +621,27 @@ fn download_enforces_hash_match_size_limits_timeout_and_query_redaction() {
     assert!(!err.to_string().contains("topsecret"), "query secret leaked: {err}");
     assert!(!cache.path().join(REMOTE_CACHE_SUBDIR).exists(), "mismatched bytes must never be cached");
 
+    // Lua syntax error on a signed URL must also strip ?query from script name / error text
+    let ledger_dir = tempdir().unwrap();
+    let broken_url = format!("https://origin.example.test:{port}/broken.lua?token=leaked-token");
+    std::fs::write(
+        ledger_dir.path().join("main.zhang"),
+        format!("option \"features.plugin\" \"true\"\nplugin \"{broken_url}\"\n  sha256: \"{bad_lua_sha}\"\n"),
+    )
+    .unwrap();
+    let source = Arc::new(LocalFileSystemDataSource::new(ZhangDataType {}));
+    let lua_err = Ledger::load_with_policy(
+        ledger_dir.path().to_path_buf(),
+        "main.zhang".to_owned(),
+        source,
+        Clock::System,
+        Arc::new(PluginPolicy::default()),
+    )
+    .err()
+    .expect("broken Lua script must fail")
+    .to_string();
+    assert!(!lua_err.contains("leaked-token"), "Lua load error leaked query string: {lua_err}");
+
     // Content-Length pre-check rejects oversized response
     let declared = fetch_remote_plugin(
         &format!("https://origin.example.test:{port}/declared-huge.lua"),
@@ -624,7 +651,7 @@ fn download_enforces_hash_match_size_limits_timeout_and_query_redaction() {
     .unwrap_err();
     assert!(matches!(declared, RemotePluginError::TooLarge { .. }), "{declared}");
 
-    // Streaming limit rejects oversized body without Content-Length
+    // Streaming limit rejects oversized body without Content-Length (generous 5s timeout avoids CI flake)
     let streamed = fetch_remote_plugin(
         &format!("https://origin.example.test:{port}/stream-huge.lua"),
         &RemoteHostsPolicy::Any,
@@ -633,7 +660,10 @@ fn download_enforces_hash_match_size_limits_timeout_and_query_redaction() {
     .unwrap_err();
     assert!(matches!(streamed, RemotePluginError::TooLarge { .. }), "{streamed}");
 
-    // Timeout rejects slow response
+    // Dedicated short timeout scope for slow response
+    let mut slow_hooks = server.loopback_hooks(CacheDirOverride::Explicit(cache.path().to_path_buf()));
+    slow_hooks.timeout = Some(Duration::from_millis(400));
+    let _slow_guard = set_thread_hooks(slow_hooks);
     let timed_out = fetch_remote_plugin(
         &format!("https://origin.example.test:{port}/slow.lua"),
         &RemoteHostsPolicy::Any,
@@ -821,4 +851,123 @@ fn plugins_off_short_circuits_remote_plugin_without_network() {
 fn set_mtime(path: &Path, time: SystemTime) {
     let file = std::fs::OpenOptions::new().write(true).open(path).expect("open for mtime");
     file.set_modified(time).expect("set_modified");
+}
+
+#[test]
+fn eviction_ignores_and_preserves_non_cache_files_in_remote_dir() {
+    let dir = tempdir().unwrap();
+    let limits = CacheLimits { max_bytes: 100, max_files: 2 };
+    let cache = RemoteCache::from_inputs(Some(dir.path().as_os_str().to_os_string()), None, None, None, limits);
+    let remote_dir = dir.path().join(REMOTE_CACHE_SUBDIR);
+    std::fs::create_dir_all(&remote_dir).unwrap();
+
+    let ancient = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let mut non_cache_paths = Vec::new();
+    for i in 0..70 {
+        let path = remote_dir.join(format!("operator-note-{i:02}.txt"));
+        std::fs::write(&path, format!("important user file {i}")).unwrap();
+        set_mtime(&path, ancient + Duration::from_secs(i));
+        non_cache_paths.push(path);
+    }
+    for (name, bytes) in [
+        ("custom.lua", vec![b'x'; 500]),
+        (&format!("{}.lua", "A".repeat(64)), vec![b'y'; 500]),
+        (&format!("{}.wat", "a".repeat(64)), vec![b'z'; 500]),
+        (&format!("{}.lua", "a".repeat(63)), vec![b'w'; 500]),
+    ] {
+        let path = remote_dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        set_mtime(&path, ancient);
+        non_cache_paths.push(path);
+    }
+
+    // Write two valid cached entries totaling 80 bytes (<= max_bytes 100 and <= max_files 2):
+    // neither should be evicted because the 74 non-cache files must not count toward either limit.
+    let e1 = vec![b'1'; 40];
+    let e2 = vec![b'2'; 40];
+    let d1 = Sha256Digest::from_bytes(&e1);
+    let d2 = Sha256Digest::from_bytes(&e2);
+    cache.write_and_evict(&d1, RemoteModuleKind::Lua, &e1);
+    set_mtime(&cache.entry_path(&d1, RemoteModuleKind::Lua).unwrap(), ancient + Duration::from_secs(1000));
+    cache.write_and_evict(&d2, RemoteModuleKind::Wasm, &e2);
+    set_mtime(&cache.entry_path(&d2, RemoteModuleKind::Wasm).unwrap(), ancient + Duration::from_secs(2000));
+
+    assert!(
+        cache.entry_path(&d1, RemoteModuleKind::Lua).unwrap().exists(),
+        "non-cache files must not consume quota"
+    );
+    assert!(cache.entry_path(&d2, RemoteModuleKind::Wasm).unwrap().exists());
+
+    // Writing a 3rd cache entry triggers eviction of d1 only, leaving every non-cache file untouched.
+    let e3 = vec![b'3'; 40];
+    let d3 = Sha256Digest::from_bytes(&e3);
+    cache.write_and_evict(&d3, RemoteModuleKind::Lua, &e3);
+
+    assert!(!cache.entry_path(&d1, RemoteModuleKind::Lua).unwrap().exists(), "oldest cache file evicted");
+    assert!(cache.entry_path(&d2, RemoteModuleKind::Wasm).unwrap().exists());
+    assert!(cache.entry_path(&d3, RemoteModuleKind::Lua).unwrap().exists());
+    for path in &non_cache_paths {
+        assert!(path.exists(), "non-cache file {} must never be deleted", path.display());
+    }
+}
+
+#[test]
+fn edge_cases_initial_host_denied_empty_dns_sni_mismatch_and_shared_redirect_timeout() {
+    let body = minimal_lua("edge", "ok");
+    let sha = Sha256Digest::from_bytes(body.as_bytes());
+    let server = TestHttpsServer::start(json!({
+        "/good.lua": { "status": 200, "body": body },
+        "/slow-hop0.lua": { "status": 302, "delay_ms": 300, "location": "https://origin.example.test:{port}/slow-hop1" },
+        "/slow-hop1": { "status": 302, "delay_ms": 300, "location": "https://origin.example.test:{port}/slow-hop2" },
+        "/slow-hop2": { "status": 200, "delay_ms": 300, "body": body }
+    }));
+    let cache = tempdir().unwrap();
+    let port = server.port;
+
+    // 1. Hop 0 (initial URL) denied by ZHANG_PLUGIN_REMOTE_HOSTS allowlist without contacting server
+    {
+        let _guard = set_thread_hooks(server.loopback_hooks(CacheDirOverride::Explicit(cache.path().to_path_buf())));
+        let allow_only_cdn = RemoteHostsPolicy::AllowList(vec!["cdn.example.test".to_owned()]);
+        let err = fetch_remote_plugin(&format!("https://origin.example.test:{port}/good.lua"), &allow_only_cdn, Some(&sha)).unwrap_err();
+        assert!(
+            matches!(err, RemotePluginError::RemoteHostDenied { ref host, redirect_hop: None, .. } if host == "origin.example.test"),
+            "{err}"
+        );
+        assert_eq!(server.requests().len(), 0, "hop 0 denial must not touch the network");
+    }
+
+    // 2. Empty DNS resolution fails closed with DnsFailed
+    {
+        let mut hooks = server.loopback_hooks(CacheDirOverride::Explicit(cache.path().to_path_buf()));
+        hooks.resolver = Some(Arc::new(|_, _| Ok(vec![])));
+        let _guard = set_thread_hooks(hooks);
+        let err = fetch_remote_plugin(&format!("https://origin.example.test:{port}/good.lua"), &RemoteHostsPolicy::Any, Some(&sha)).unwrap_err();
+        assert!(matches!(err, RemotePluginError::DnsFailed { .. }), "{err}");
+        assert!(err.to_string().contains("no addresses"), "{err}");
+    }
+
+    // 3. TLS certificate hostname mismatch is rejected even when Checked binds to server IP
+    {
+        let mut hooks = server.loopback_hooks(CacheDirOverride::Explicit(cache.path().to_path_buf()));
+        hooks.resolver = Some(Arc::new(move |_host, _req_port| {
+            Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)])
+        }));
+        let _guard = set_thread_hooks(hooks);
+        let err = fetch_remote_plugin(&format!("https://wrong-host.example.test:{port}/good.lua"), &RemoteHostsPolicy::Any, Some(&sha)).unwrap_err();
+        assert!(matches!(err, RemotePluginError::Network { .. }), "{err}");
+    }
+
+    // 4. Shared total timeout budget exhausted across multiple redirect hops (each hop 300ms < 500ms, total 900ms > 500ms)
+    {
+        let mut hooks = server.loopback_hooks(CacheDirOverride::Explicit(cache.path().to_path_buf()));
+        hooks.timeout = Some(Duration::from_millis(500));
+        let _guard = set_thread_hooks(hooks);
+        let err = fetch_remote_plugin(
+            &format!("https://origin.example.test:{port}/slow-hop0.lua"),
+            &RemoteHostsPolicy::Any,
+            Some(&sha),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RemotePluginError::Timeout { .. }), "{err}");
+    }
 }

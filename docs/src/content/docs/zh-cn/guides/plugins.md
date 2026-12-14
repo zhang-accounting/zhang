@@ -34,7 +34,7 @@ plugin "plugins/large_expense.wasm"
 - 模块之后的值是传给插件的参数，元数据行是它的设置（这里是 `threshold`）。插件支持哪些参数和设置由它的作者决定。插件还会收到账本的选项。
 - 有些元数据键不是设置，而是你授予插件的**能力**，见[下文](#授予能力)。
 - 插件按声明的顺序运行。声明两次的模块会运行两次。
-- 每次加载账本时，张记账都从账本的存储中读取每个模块，不保留副本。本地磁盘上的模块发生变化时，`zhang serve` 会重新加载账本。
+- 每次加载账本时，张记账都从账本的存储中读取每个本地模块，不保留副本。本地磁盘上的模块发生变化时，`zhang serve` 会重新加载账本。
 - 写成 `zhang:<name>` 的模块是内置在张记账中的插件，无需复制文件：`plugin "zhang:mcp"` 就是 [MCP 服务器](/zh-cn/guides/mcp/)。见[内置插件](/zh-cn/reference/directives/plugin/#内置插件)。
 - 写成 `https://` URL 并附带 `sha256` 元数据时，张记账会安全下载锁哈希的 `.lua` 或 `.wasm` 插件并缓存到 `<cache_root>/remote/<sha256>.<ext>`，后续启动与重载可完全离线运行。见[远程 HTTPS 插件](/zh-cn/reference/directives/plugin/#远程-https-插件)。
 

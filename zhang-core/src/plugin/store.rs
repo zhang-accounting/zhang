@@ -82,7 +82,10 @@ impl PluginStore {
         &mut self, _plugin: &Plugin, module: PluginModule, declaration: PluginDeclaration, span: &SpanInfo, clock: &LoadClock, timezone: Tz, files: FileAccess,
         options: &[OptionDomain], policy: Arc<PluginPolicy>, shared: bool,
     ) -> ZhangResult<Option<String>> {
-        let plugin_name = _plugin.module.as_str().to_string();
+        let plugin_name = match super::remote::is_remote_module(_plugin.module.as_str()) {
+            true => super::remote::redact_raw_url(_plugin.module.as_str()),
+            false => _plugin.module.as_str().to_string(),
+        };
         let started = std::time::Instant::now();
 
         // the runtime builds every instance of the plugin, this registering one included, from the
@@ -116,7 +119,7 @@ impl PluginStore {
             None => {
                 // registering, the file functions deny every path and the router functions answer that they
                 // are unavailable
-                let host = PluginHost::registering(_plugin.module.as_str(), span.clone(), clock.clone(), timezone);
+                let host = PluginHost::registering(&plugin_name, span.clone(), clock.clone(), timezone);
                 let mut plugin = runtime
                     .instantiate(manifest, host.clone())
                     .map_err(|e| ZhangError::CustomError(format!("plugin {} cannot be loaded: {}", log_safe(&plugin_name), log_safe(&format!("{e:#}")))))?;

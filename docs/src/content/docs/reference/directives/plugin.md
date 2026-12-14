@@ -107,7 +107,8 @@ plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/z
   file refuses loading and names the path without deleting it. When the cache directory is read-only or disabled
   (`ZHANG_PLUGIN_CACHE_DIR=`), Zhang logs a warning and continues with the verified in-memory bytes.
 - **Reloading.** Updating the URL and `sha256` in your ledger triggers a reload and updates the ledger fingerprint.
-  `plugin_seed` and Lua script names keep the directive's URL as written.
+  `plugin_seed` keeps the directive's URL as written, while download errors, logs, and Lua script names strip
+  `?query` and `#fragment`.
 
 ## Capabilities
 

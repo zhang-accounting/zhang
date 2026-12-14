@@ -13,7 +13,7 @@
 //! restricted to mode `0o700` on Unix. If the cache directory is read-only or unavailable during a write, a warning is
 //! logged and loading continues from the verified in-memory bytes.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -308,8 +308,20 @@ fn check_overlap(remote_dir: &Path, ledger_root: Option<&Path>) -> Result<(), St
     Ok(())
 }
 
+/// Whether `name` matches `<64-lower-hex>.lua` or `<64-lower-hex>.wasm`, the exact filenames created by this cache.
+/// Any other file inside `remote/` is neither counted toward capacity limits nor deleted during eviction.
+fn is_cache_filename(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(ext, "lua" | "wasm") && stem.len() == 64 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Evict the oldest cached files by mtime until total bytes and file count fit within `limits`,
-/// never evicting `keep`.
+/// never evicting `keep` and never touching files whose names do not match [`is_cache_filename`].
 fn evict_oldest(remote_dir: &Path, keep: &Path, limits: CacheLimits) -> Result<(), String> {
     struct Entry {
         path: PathBuf,
@@ -326,7 +338,7 @@ fn evict_oldest(remote_dir: &Path, keep: &Path, limits: CacheLimits) -> Result<(
     for item in entries {
         let Ok(item) = item else { continue };
         let name = item.file_name();
-        if name.to_str().is_some_and(|s| s.starts_with('.')) {
+        if !is_cache_filename(&name) {
             continue;
         }
         let path = item.path();
