@@ -955,6 +955,11 @@ fn edge_cases_initial_host_denied_empty_dns_sni_mismatch_and_shared_redirect_tim
         let _guard = set_thread_hooks(hooks);
         let err = fetch_remote_plugin(&format!("https://wrong-host.example.test:{port}/good.lua"), &RemoteHostsPolicy::Any, Some(&sha)).unwrap_err();
         assert!(matches!(err, RemotePluginError::Network { .. }), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("certificate") && (msg.contains("not valid for name") || msg.contains("NotValidForName")),
+            "expected TLS certificate hostname mismatch error, got: {msg}"
+        );
     }
 
     // 4. Shared total timeout budget exhausted across multiple redirect hops (each hop 300ms < 500ms, total 900ms > 500ms)

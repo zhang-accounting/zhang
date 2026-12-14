@@ -299,6 +299,15 @@ pub fn is_remote_module(module: &str) -> bool {
     module.contains("://")
 }
 
+/// Display name for a plugin module in logs and error messages: strips query, fragment, and credentials from remote
+/// URIs while leaving local paths and `zhang:*` names unchanged.
+pub(crate) fn display_module(module: &str) -> String {
+    match is_remote_module(module) {
+        true => redact_raw_url(module),
+        false => module.to_owned(),
+    }
+}
+
 /// Redact query string, fragment, and any credentials from a parsed URL for safe logging and error messages.
 pub fn redact_url(url: &Url) -> String {
     let mut cleaned = url.clone();

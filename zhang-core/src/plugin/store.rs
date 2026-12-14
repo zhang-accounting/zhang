@@ -82,10 +82,7 @@ impl PluginStore {
         &mut self, _plugin: &Plugin, module: PluginModule, declaration: PluginDeclaration, span: &SpanInfo, clock: &LoadClock, timezone: Tz, files: FileAccess,
         options: &[OptionDomain], policy: Arc<PluginPolicy>, shared: bool,
     ) -> ZhangResult<Option<String>> {
-        let plugin_name = match super::remote::is_remote_module(_plugin.module.as_str()) {
-            true => super::remote::redact_raw_url(_plugin.module.as_str()),
-            false => _plugin.module.as_str().to_string(),
-        };
+        let plugin_name = super::remote::display_module(_plugin.module.as_str());
         let started = std::time::Instant::now();
 
         // the runtime builds every instance of the plugin, this registering one included, from the
