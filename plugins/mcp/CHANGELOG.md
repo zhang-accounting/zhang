@@ -8,7 +8,7 @@ released independently from Zhang core via `mcp-v<VERSION>` tags.
 
 ## [Unreleased]
 
-## [0.4.0]
+## [0.4.0] - 2026-12-14
 
 ### Added
 
