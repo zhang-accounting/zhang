@@ -129,9 +129,10 @@ zhang serve [OPTIONS] <PATH>
 | `ZHANG_S3_*`、`ZHANG_WEBDAV_*`、`ZHANG_GITHUB_*` | [S3](/zh-cn/deployment/data-sources/s3/)、[WebDAV](/zh-cn/deployment/data-sources/webdav/) 和 [GitHub](/zh-cn/deployment/data-sources/github/) 数据源的设置。 |
 | `ZHANG_QUERY_MAX_RESULT_VALUES` | 一条[查询](/zh-cn/reference/query-language/)的结果最多能包含多少个值，超出后查询会被中止。默认为 `1000000`。在内存较小的机器上可以调低。 |
 | `ZHANG_PLUGIN_ALLOWED_HOSTS` | [插件](/zh-cn/guides/plugins/#服务器允许的范围)最多能访问的主机，用逗号分隔，例如 `api.frankfurter.dev`；`*` 允许任何主机。默认为无：插件不能访问网络。 |
+| `ZHANG_PLUGIN_REMOTE_HOSTS` | 缓存未命中时允许下载锁哈希（`sha256`）[远程插件](/zh-cn/reference/directives/plugin/#远程-https-插件)的公网 HTTPS 主机：`*`（默认）允许任意公网 HTTPS 主机，`none`（或空字符串）强制纯离线仅使用缓存，逗号分隔的主机白名单同时约束每一跳重定向。 |
 | `ZHANG_PLUGIN_MAX_TIMEOUT` | 对插件的一次调用最长能运行多久，例如 `90s` 或 `2m`。默认为 `30s`。 |
 | `ZHANG_PLUGIN_MAX_MEMORY` | 一个[插件](/zh-cn/guides/plugins/)实例最多能使用的内存，例如 `512MiB`。默认为 `256MiB`。 |
-| `ZHANG_PLUGIN_CACHE_DIR` | [插件](/zh-cn/guides/plugins/#编译后的代码)在两次启动之间保存编译后代码的目录，代码放在其中的子目录 `zhang-wasmtime-cache` 里，最多约 128 MiB。默认为 `$XDG_CACHE_HOME/zhang`，否则为 `~/.cache/zhang`。设为空值会关闭缓存。它保存服务器会运行的代码：它必须属于运行张记账的用户、只有该用户能写入，并且位于账本文件夹之外，否则张记账不使用缓存。 |
+| `ZHANG_PLUGIN_CACHE_DIR` | [插件](/zh-cn/guides/plugins/#编译后的代码)在两次启动之间保存编译后代码（`zhang-wasmtime-cache`，最多约 128 MiB）与锁哈希远程插件（`remote`，上限 128 MiB / 64 文件）的目录。默认为 `$XDG_CACHE_HOME/zhang`，否则为 `~/.cache/zhang`。设为空值会关闭磁盘缓存。 |
 | `ZHANG_PLUGIN_MAX_BODY`、`ZHANG_PLUGIN_MAX_CONCURRENCY` | [Router 插件](/zh-cn/guides/router-plugins/#限制)能收到的最大请求体（默认为 `4MiB`），以及一个 Router 插件能同时处理的请求数（默认为 `4`）。 |
 | `TZ` | 没有 [`timezone` 选项](/zh-cn/reference/directives/options/#timezone)的账本所用的时区，即 IANA 名称，例如 `Asia/Shanghai` 或 `UTC`。默认为系统的时区，否则为 `UTC`（Docker 镜像中没有系统时区，所以是 `UTC`）。不是 IANA 名称的值（例如 POSIX 规则 `UTC0`）会被忽略，并留下一条警告。张记账只在启动时读取一次 `TZ`：重新加载账本时仍使用已读取的时区，所以修改 `TZ` 后请重新启动张记账。 |
 | `ZHANG_LOG` | 日志过滤器，例如 `info`、`debug` 或 `zhang_core=trace`（[env_logger 语法](https://docs.rs/env_logger/latest/env_logger/#enabling-logging)）。不设置时使用 `RUST_LOG`；两者都不设置时级别为 `info`。Docker 镜像设置了 `RUST_LOG=info`。部分依赖的内部日志（`wasmtime_wasi`、`gotcha`、`tracing::span`）只显示警告和错误，除非过滤器写明了它们，例如 `info,wasmtime_wasi=trace`。只有输出是终端时日志才带颜色；`RUST_LOG_STYLE=always` 或 `never` 可以覆盖这一行为。 |

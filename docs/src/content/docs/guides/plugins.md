@@ -36,6 +36,7 @@ plugin "plugins/large_expense.wasm"
 - Plugins run in the order they are declared. A module declared twice runs twice.
 - Zhang reads each module from the ledger's storage every time the ledger loads, and keeps no copy of it. When a module on the local disk changes, `zhang serve` reloads the ledger.
 - A module written `zhang:<name>` is a plugin built into Zhang, with no file to copy: `plugin "zhang:mcp"` is the [MCP Server](/guides/mcp/). See [Bundled plugins](/reference/directives/plugin/#bundled-plugins).
+- A module written as an `https://` URL with a `sha256` metadata entry downloads a pinned `.lua` or `.wasm` plugin over HTTPS and caches it under `<cache_root>/remote/<sha256>.<ext>` so subsequent starts and reloads work offline. See [Remote HTTPS plugins](/reference/directives/plugin/#remote-https-plugins).
 
 ## What plugins do
 
@@ -95,6 +96,7 @@ Whoever can change your ledger files, through the web UI's file editor, a Git re
 |---|---|---|
 | `--plugins` / `ZHANG_PLUGINS` | `read` | `off` loads no plugin, the official `zhang:budget` included (see below); `read` runs plugins, which change nothing; `write` also lets a plugin write to the ledger where its directive grants it. |
 | `ZHANG_PLUGIN_ALLOWED_HOSTS` | none | The hosts plugins may reach, separated by commas, such as `api.frankfurter.dev,*.example.com`; `*` allows any host. A plugin reaches a host only if its `allowed_hosts` and this setting both allow it. |
+| `ZHANG_PLUGIN_REMOTE_HOSTS` | `*` | The public HTTPS hosts Zhang may fetch pinned (`sha256`) remote plugins from on cache miss: `*` allows any public HTTPS host, `none` (or empty) disables downloads so only cached plugins load offline, or a comma-separated host allowlist checked on every redirect hop. Separate from `ZHANG_PLUGIN_ALLOWED_HOSTS`. |
 | `ZHANG_PLUGIN_MAX_TIMEOUT` | `30s` | The longest one call into a plugin may run. |
 | `ZHANG_PLUGIN_MAX_MEMORY` | `256MiB` | The most memory one plugin instance may use. |
 
@@ -119,6 +121,10 @@ A plugin with both `allowed_paths` and `allowed_hosts` can send what it reads of
 Zhang compiles a plugin to native code before it first runs it, a few hundred milliseconds for a [Lua plugin](/guides/lua-plugins/), and keeps the code in a cache, so the next start or reload reads it back instead of compiling again. It compiles on one thread, so the memory a compilation takes, about 60 MiB for a Lua plugin, is the same on any machine, and it is given back once the plugin is compiled. The cache directory is `ZHANG_PLUGIN_CACHE_DIR`, by default `$XDG_CACHE_HOME/zhang`, else `~/.cache/zhang`. Zhang keeps the code in a subdirectory of it, `zhang-wasmtime-cache`, which it creates and which holds nothing else: whatever is in that subdirectory and is not part of the cache is deleted, and nothing outside it is touched. The cache keeps about 128 MiB at most: past that, the least recently used code is deleted, at most once an hour. Set `ZHANG_PLUGIN_CACHE_DIR` to nothing (`ZHANG_PLUGIN_CACHE_DIR=`) to turn the cache off.
 
 The cache holds native code the server runs, without checking it, so whoever can write to it can run code as the server. Zhang therefore uses it only when, on Linux and macOS, the cache directory and `zhang-wasmtime-cache` belong to the user running Zhang and neither is writable by its group or by others, and `zhang-wasmtime-cache` is not a symbolic link; what Zhang creates is readable and writable by that user only. It also refuses a cache directory in the folder of the ledger `zhang serve` serves, where the file watcher would see every compilation. When the cache is refused, or its directory cannot be created or written to (on a read-only file system, say), plugins still load, compiled again at every start, and `zhang serve` logs a warning saying why when it starts. Either way a running server compiles a module once: a reload, and so every write, reuses the code it compiled, for the ledger's own plugins as for the built-in ones. It keeps a ledger's own module's code only while it serves a ledger running it, so the code of an edited module's old version is freed at the next reload, and it keeps one copy of each module's code in memory between runs, a few more of the Lua interpreter's for requests running at the same time.
+
+### Remote plugin cache
+
+Downloaded `https://` plugins are stored separately in the sibling directory `<cache_root>/remote/<sha256>.<ext>` (never inside `zhang-wasmtime-cache/`), keeping at most 128 MiB and 64 files (oldest entries evicted by modification time). Every read from `remote/` re-computes and verifies the file's SHA-256 against the directive's `sha256`: cache hits load completely offline with zero network traffic, while any mismatch refuses loading and names the cache path without deleting the file. Because every read is verified by SHA-256, an explicitly configured `ZHANG_PLUGIN_CACHE_DIR` (such as a pre-baked read-only container volume) does not require `0o700` ownership checks for reading; if writing fails on a cache miss, Zhang warns and continues using the verified in-memory bytes.
 
 ## Decide which plugins to trust
 

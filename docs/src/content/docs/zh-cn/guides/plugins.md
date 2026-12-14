@@ -36,6 +36,7 @@ plugin "plugins/large_expense.wasm"
 - 插件按声明的顺序运行。声明两次的模块会运行两次。
 - 每次加载账本时，张记账都从账本的存储中读取每个模块，不保留副本。本地磁盘上的模块发生变化时，`zhang serve` 会重新加载账本。
 - 写成 `zhang:<name>` 的模块是内置在张记账中的插件，无需复制文件：`plugin "zhang:mcp"` 就是 [MCP 服务器](/zh-cn/guides/mcp/)。见[内置插件](/zh-cn/reference/directives/plugin/#内置插件)。
+- 写成 `https://` URL 并附带 `sha256` 元数据时，张记账会安全下载锁哈希的 `.lua` 或 `.wasm` 插件并缓存到 `<cache_root>/remote/<sha256>.<ext>`，后续启动与重载可完全离线运行。见[远程 HTTPS 插件](/zh-cn/reference/directives/plugin/#远程-https-插件)。
 
 ## 插件能做什么
 
@@ -95,6 +96,7 @@ plugin "plugins/receipts.wasm"
 |---|---|---|
 | `--plugins` / `ZHANG_PLUGINS` | `read` | `off` 不加载任何插件，包括官方插件 `zhang:budget`（见下文）；`read` 运行插件，插件不修改任何东西；`write` 还允许插件在其指令授予时写入账本。 |
 | `ZHANG_PLUGIN_ALLOWED_HOSTS` | 无 | 插件可以访问的主机，用逗号分隔，例如 `api.frankfurter.dev,*.example.com`；`*` 允许任何主机。只有插件的 `allowed_hosts` 和这个设置都允许时，插件才能访问一个主机。 |
+| `ZHANG_PLUGIN_REMOTE_HOSTS` | `*` | 缓存未命中时允许下载锁哈希（`sha256`）远程插件的公网 HTTPS 主机：`*` 允许任意公网 HTTPS 主机，`none`（或空字符串）禁止联网下载、仅离线加载已缓存插件，逗号分隔的域名白名单会约束初始 URL 及每一跳重定向。与 `ZHANG_PLUGIN_ALLOWED_HOSTS` 彼此独立。 |
 | `ZHANG_PLUGIN_MAX_TIMEOUT` | `30s` | 对插件的一次调用最长能运行多久。 |
 | `ZHANG_PLUGIN_MAX_MEMORY` | `256MiB` | 一个插件实例最多能使用的内存。 |
 
@@ -119,6 +121,10 @@ ZHANG_PLUGIN_ALLOWED_HOSTS=api.frankfurter.dev zhang serve /path/to/ledger
 张记账在第一次运行插件前会把它编译成原生代码，[Lua 插件](/zh-cn/guides/lua-plugins/)需要几百毫秒；编译后的代码保存在缓存里，下次启动或重新加载时直接读回，不必再编译。编译只用一个线程，因此一次编译占用的内存（Lua 插件约 60 MiB）在任何机器上都一样，插件编译完后即归还。缓存目录是 `ZHANG_PLUGIN_CACHE_DIR`，默认为 `$XDG_CACHE_HOME/zhang`，否则为 `~/.cache/zhang`。张记账把代码保存在其中的子目录 `zhang-wasmtime-cache` 里，这个子目录由张记账创建，不放其他任何东西：其中不属于缓存的内容会被删除，子目录之外的东西不会被动到。缓存最多保留约 128 MiB：超出后，最久未用的代码会被删除，最多每小时一次。把 `ZHANG_PLUGIN_CACHE_DIR` 设为空值（`ZHANG_PLUGIN_CACHE_DIR=`）会关闭缓存。
 
 缓存保存服务器会运行的原生代码，运行前不做校验，能写入它的人就能以服务器的身份运行代码。因此在 Linux 和 macOS 上，只有缓存目录和 `zhang-wasmtime-cache` 都属于运行张记账的用户、都不能被其所属组或其他用户写入，并且 `zhang-wasmtime-cache` 不是符号链接时，张记账才会使用缓存；张记账创建的目录只有该用户能读写。位于 `zhang serve` 所服务账本的文件夹中的缓存目录也会被拒绝，否则文件监视器会看到每一次编译。缓存被拒绝，或者目录无法创建或写入时（例如在只读文件系统上），插件仍会加载，只是每次启动都重新编译，`zhang serve` 会在启动时记录一条说明原因的警告。无论哪种情况，运行中的服务器对一个模块只编译一次：重新加载，也就是每次写入，都复用已经编译好的代码，账本自己的插件和内置插件都是如此。账本自己的模块，其代码只在服务器所服务的账本运行它时保留，因此模块修改后，旧版本的代码在下一次重新加载时即被释放；两次运行之间，每个模块的代码在内存中保留一份，Lua 解释器多保留几份，供同时进行的请求使用。
+
+### 远程插件缓存
+
+通过 `https://` 下载的远程插件单独保存在平级子目录 `<cache_root>/remote/<sha256>.<ext>`（不会放进 `zhang-wasmtime-cache/`），上限 128 MiB 且最多 64 个文件（超出后按修改时间从旧到新淘汰）。每次读取 `remote/` 都会重新计算并核验文件的 SHA-256：命中缓存时零联网、完全离线加载；若校验不匹配则直接拒绝加载并提示路径，绝不静默删除文件。由于读取阶段强制核验 SHA-256，显式配置 `ZHANG_PLUGIN_CACHE_DIR`（如容器内预烘焙的只读挂载卷）不会因目录权限非 `0o700` 或 UID 不一致而拒绝读取；若缓存未命中且目录只读无法落盘，张记账会打印告警并继续使用内存中已验签的字节加载插件。
 
 ## 决定信任哪些插件
 

@@ -19,7 +19,7 @@ plugin "<Module>" ["<Argument>" …]
 
 | Part | Required | Description |
 |---|---|---|
-| `"<Module>"` | yes | The path of the module, relative to the ledger root: a `.wasm` module, a `.wat` module (WebAssembly text) or a `.lua` script (see [Lua Plugins](/guides/lua-plugins/)), by its extension in any letter case. A path without an extension is a wasm module, as before; any other extension is refused by name. An absolute path is accepted only under the ledger root; a module outside it is refused, and the ledger does not load. `zhang:<name>` names a plugin built into Zhang instead of a file: see [Bundled plugins](#bundled-plugins). |
+| `"<Module>"` | yes | The path of the module, relative to the ledger root: a `.wasm` module, a `.wat` module (WebAssembly text) or a `.lua` script (see [Lua Plugins](/guides/lua-plugins/)), by its extension in any letter case. A path without an extension is a wasm module, as before; any other extension is refused by name. An absolute path is accepted only under the ledger root; a module outside it is refused, and the ledger does not load. `zhang:<name>` names a plugin built into Zhang instead of a file: see [Bundled plugins](#bundled-plugins). An `https://` URL loads a pinned remote `.lua` or `.wasm` module verified by `sha256`: see [Remote HTTPS plugins](#remote-https-plugins). |
 | `"<Argument>"` | no | Positional arguments, passed to the plugin as written. |
 | `<key>: "<value>"` | no | Metadata lines: the [capabilities](#capabilities) Zhang grants the plugin, and the plugin's own settings. |
 
@@ -78,6 +78,36 @@ by its path.
 
 The `zhang:` prefix is reserved: a module starting with it is never read as a file. A file of the ledger whose name
 starts with `zhang:` is declared as `./zhang:…`.
+
+## Remote HTTPS plugins
+
+A module written as an `https://` URL downloads a `.lua` script (at most 1 MiB, UTF-8) or `.wasm` module (at most
+16 MiB) over HTTPS, verifies its SHA-256 checksum, and caches it locally on disk:
+
+```zhang
+plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"
+  sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  timeout: "20s"
+```
+
+- **`sha256` is required.** Provide exactly one `sha256` metadata entry holding 64 hex characters (an optional
+  case-insensitive `sha256:` prefix and surrounding whitespace are accepted). Missing, duplicate, malformed, or
+  mismatched hashes stop the ledger from loading before any code runs.
+- **Strict URL rules.** Only `https://` URLs without embedded credentials (`user:pass@`) are accepted (`http://`,
+  `file://`, `s3://`, etc. are refused). The URL path (ignoring `?query` and `#fragment`) must end with `.lua` or
+  `.wasm` (`.wat` and extensionless URLs are refused).
+- **SSRF and redirect defense.** Zhang follows up to 5 HTTPS redirects (compatible with GitHub Releases `302`
+  redirects) within a shared 30-second budget, checking every hop for `https://`, `ZHANG_PLUGIN_REMOTE_HOSTS`, and
+  public-only DNS results (all resolved IPs must be public; private, loopback, link-local, CGNAT, ULA, NAT64, and
+  mixed DNS responses are refused). Query strings and fragments are stripped from logs and error messages.
+- **Persistent content-addressed cache.** Verified downloads are written atomically to
+  `<cache_root>/remote/<sha256>.<ext>` (a sibling of `zhang-wasmtime-cache/`, using `ZHANG_PLUGIN_CACHE_DIR`,
+  `$XDG_CACHE_HOME/zhang`, or `~/.cache/zhang`, up to 128 MiB / 64 files evicted oldest-first by modification time).
+  Cache hits re-verify `sha256` and load completely offline with zero network requests. A corrupted or tampered cache
+  file refuses loading and names the path without deleting it. When the cache directory is read-only or disabled
+  (`ZHANG_PLUGIN_CACHE_DIR=`), Zhang logs a warning and continues with the verified in-memory bytes.
+- **Reloading.** Updating the URL and `sha256` in your ledger triggers a reload and updates the ledger fingerprint.
+  `plugin_seed` and Lua script names keep the directive's URL as written.
 
 ## Capabilities
 
@@ -196,6 +226,7 @@ options of `zhang serve`:
 |---|---|---|
 | `--plugins <off\|read\|write>`, `ZHANG_PLUGINS` | `off`: no plugin is loaded. `read`: plugins run and change nothing. `write`: plugins may also write to the ledger where their directive grants it. | `read` |
 | `ZHANG_PLUGIN_ALLOWED_HOSTS` | The hosts any plugin may reach at most: patterns like those of `allowed_hosts`, separated by commas; `*` allows every host. | none: no plugin has network access |
+| `ZHANG_PLUGIN_REMOTE_HOSTS` | Which public HTTPS hosts Zhang may download pinned (`sha256`) remote plugins from on cache miss: `*` allows any public HTTPS host, `none` (or empty) enforces offline cache-only mode, or a comma-separated list of host patterns checked on the initial URL and every redirect hop. Independent of `ZHANG_PLUGIN_ALLOWED_HOSTS`. | `*` |
 | `ZHANG_PLUGIN_MAX_TIMEOUT` | The longest one call into a plugin may run, written like `timeout`. | `30s` |
 | `ZHANG_PLUGIN_MAX_MEMORY` | The most memory one plugin instance may use, such as `512MiB`. | `256MiB` |
 

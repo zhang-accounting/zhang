@@ -17,7 +17,7 @@ plugin "<Module>" ["<Argument>" …]
 
 | 部分 | 必填 | 说明 |
 |---|---|---|
-| `"<Module>"` | 是 | 模块的路径，相对于账本根目录：按扩展名（不区分大小写）区分 `.wasm` 模块、`.wat` 模块（WebAssembly 文本）或 `.lua` 脚本（见 [Lua 插件](/zh-cn/guides/lua-plugins/)）。没有扩展名的路径和以前一样是 wasm 模块；其他扩展名会被指名拒绝。绝对路径只有在账本根目录之下才被接受；根目录之外的模块会被拒绝，账本无法加载。`zhang:<name>` 指的不是文件，而是内置在张记账中的插件：见[内置插件](#内置插件)。 |
+| `"<Module>"` | 是 | 模块的路径，相对于账本根目录：按扩展名（不区分大小写）区分 `.wasm` 模块、`.wat` 模块（WebAssembly 文本）或 `.lua` 脚本（见 [Lua 插件](/zh-cn/guides/lua-plugins/)）。没有扩展名的路径和以前一样是 wasm 模块；其他扩展名会被指名拒绝。绝对路径只有在账本根目录之下才被接受；根目录之外的模块会被拒绝，账本无法加载。`zhang:<name>` 指的不是文件，而是内置在张记账中的插件：见[内置插件](#内置插件)。写成 `https://` URL 时则按 `sha256` 校验加载远程 `.lua` 或 `.wasm` 插件：见[远程 HTTPS 插件](#远程-https-插件)。 |
 | `"<Argument>"` | 否 | 位置参数，按原样传给插件。 |
 | `<key>: "<value>"` | 否 | 元数据行：张记账授予插件的[能力](#能力)，以及插件自己的设置。 |
 
@@ -64,6 +64,22 @@ plugin "zhang:mcp"
 内置插件的声明、授权和配置与其他插件完全相同：它的指令的元数据行授予它[能力](#能力)并传递设置，内置本身不授予任何权限，它的能力同样受[服务器允许的范围](#服务器允许的范围)限制，插件被关闭（`ZHANG_PLUGINS=off`）时它也不会加载。它的版本就是运行它的张记账所附带的版本，升级张记账即升级它；编辑账本永远不会改变它。未知的名字（例如 `zhang:nope`）会让加载失败，错误中会列出所有内置插件（插件被关闭时，它和其他模块一样只被报告）。想修改内置插件，就改为运行它的文件的一份副本，用路径来声明。
 
 `zhang:` 前缀是保留的：以它开头的模块永远不会被当作文件读取。账本中名字以 `zhang:` 开头的文件，请写成 `./zhang:…` 来声明。
+
+## 远程 HTTPS 插件
+
+模块写成 `https://` URL 时，张记账会通过 HTTPS 下载 `.lua` 脚本（最大 1 MiB、UTF-8）或 `.wasm` 模块（最大 16 MiB），校验其 SHA-256 摘要，并持久化缓存到本地磁盘：
+
+```zhang
+plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"
+  sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  timeout: "20s"
+```
+
+- **必须提供 `sha256`**：必须恰好声明一条 `sha256` 元数据，值为 64 位十六进制字符（允许首尾空白和可选的大小写不敏感 `sha256:` 前缀）。缺失、重复、格式非法或校验不匹配都会在任何代码运行前直接阻止账本加载。
+- **严格的 URL 规则**：仅允许不带凭据（无 `user:pass@`）的 `https://` URL（拒绝 `http://`、`file://`、`s3://` 等）。URL 路径（剥离 `?query` 和 `#fragment` 后）必须以 `.lua` 或 `.wasm` 结尾（拒绝 `.wat` 与无扩展名 URL）。
+- **逐跳防 SSRF 与安全重定向**：在 30 秒总超时内最多跟随 5 跳 HTTPS 重定向（兼容 GitHub Releases 302 跳转）；每一跳都会校验 `https://`、`ZHANG_PLUGIN_REMOTE_HOSTS` 与 DNS 解析结果（要求非空且全部 IP 均为公网地址，拦截私网、回环、链路本地、CGNAT、ULA、NAT64 及混合 DNS 解析结果）。日志与错误信息会自动剥离 `?query` 和 `#fragment`。
+- **内容寻址持久缓存**：校验通过的插件原子写入 `<cache_root>/remote/<sha256>.<ext>`（与 `zhang-wasmtime-cache/` 平级，沿用 `ZHANG_PLUGIN_CACHE_DIR`、`$XDG_CACHE_HOME/zhang` 或 `~/.cache/zhang`，上限 128 MiB / 64 个文件，超出按修改时间从旧到新淘汰）。命中缓存时重新核验 `sha256`，完全离线、零联网加载；若缓存文件损坏或被篡改，直接报错并指明路径，不会静默删除。若缓存目录只读或已关闭（`ZHANG_PLUGIN_CACHE_DIR=`），张记账会输出告警并用内存中已验签的字节继续加载。
+- **热重载**：更新账本中的 URL 和 `sha256` 会触发重新加载并推进账本指纹。`plugin_seed` 与 Lua 脚本名仍保持指令中的原始 URL。
 
 ## 能力
 
@@ -132,6 +148,7 @@ plugin "zhang:mcp"
 |---|---|---|
 | `--plugins <off\|read\|write>`、`ZHANG_PLUGINS` | `off`：不加载任何插件。`read`：插件运行，但不修改任何东西。`write`：插件还可以在指令授予时写入账本。 | `read` |
 | `ZHANG_PLUGIN_ALLOWED_HOSTS` | 任何插件最多能访问的主机：与 `allowed_hosts` 相同的模式，用逗号分隔；`*` 允许所有主机。 | 无：没有插件能访问网络 |
+| `ZHANG_PLUGIN_REMOTE_HOSTS` | 缓存未命中时允许下载锁哈希（`sha256`）远程插件的公网 HTTPS 主机：`*` 允许任意公网 HTTPS 主机，`none`（或空字符串）强制纯离线仅使用本地缓存，逗号分隔的域名模式列表则同时约束初始 URL 与每一跳重定向。与 `ZHANG_PLUGIN_ALLOWED_HOSTS` 相互独立。 | `*` |
 | `ZHANG_PLUGIN_MAX_TIMEOUT` | 对插件的一次调用最长能运行多久，写法与 `timeout` 相同。 | `30s` |
 | `ZHANG_PLUGIN_MAX_MEMORY` | 一个插件实例最多能使用的内存，例如 `512MiB`。 | `256MiB` |
 

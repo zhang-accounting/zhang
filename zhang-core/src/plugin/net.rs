@@ -132,7 +132,7 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 
 /// the resolver of one request: the addresses zhang checked, whatever ureq asks for, so it connects to them only
 #[derive(Debug)]
-struct Checked(Vec<SocketAddr>);
+pub(crate) struct Checked(pub(crate) Vec<SocketAddr>);
 
 impl Resolver for Checked {
     fn resolve(&self, _uri: &ureq::http::Uri, _config: &Config, _timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
@@ -204,7 +204,7 @@ impl Drop for Lookup {
 /// call has left. At most [`MAX_LOOKUPS`] of them run at once, and at most [`MAX_LOOKUPS_PER_PLUGIN`] of one plugin: a
 /// resolver that never answers holds that many threads, not one per call, and a plugin whose host's name server hangs
 /// (its author may run it) blocks only its own lookups, not those of the other plugins.
-fn resolve(host: &str, port: u16, timeout: Option<Duration>, plugin: &str) -> Result<Vec<SocketAddr>, String> {
+pub(crate) fn resolve(host: &str, port: u16, timeout: Option<Duration>, plugin: &str) -> Result<Vec<SocketAddr>, String> {
     let target = (host.to_owned(), port);
     let lookup = move || target.to_socket_addrs().map(Iterator::collect::<Vec<_>>);
     let addresses = match timeout {

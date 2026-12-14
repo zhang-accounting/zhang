@@ -108,7 +108,7 @@ pub(super) fn set_up(cache_dir: Option<OsString>, xdg_cache_home: Option<OsStrin
 /// set to nothing (or only spaces), an error when it is not set and there is no home directory to put it in. A relative
 /// [`CACHE_DIR_ENV`] is taken from the current directory; a relative `XDG_CACHE_HOME` or `HOME` is ignored, as the XDG
 /// base directory specification says.
-fn directory(cache_dir: Option<OsString>, xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Result<Option<PathBuf>, String> {
+pub(crate) fn directory(cache_dir: Option<OsString>, xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Result<Option<PathBuf>, String> {
     if let Some(dir) = cache_dir {
         if dir.to_str().is_some_and(|it| it.trim().is_empty()) {
             return Ok(None);
@@ -182,7 +182,7 @@ fn open(dir: &Path, ledger_root: Option<&Path>) -> Result<Cache, String> {
 }
 
 /// An error when the cache directory `code` lies in the ledger's folder `ledger`, or holds it.
-fn overlapping(code: &Path, ledger: &Path) -> Result<(), String> {
+pub(crate) fn overlapping(code: &Path, ledger: &Path) -> Result<(), String> {
     if code.starts_with(ledger) {
         return Err(format!(
             "{} is inside the folder of the ledger, {}: wasmtime's clean-up and the file watcher would act on it",
