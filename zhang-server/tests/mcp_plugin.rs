@@ -263,7 +263,13 @@ async fn legacy_session(dir: TempDir) {
     // the plugin's own page
     let info = call(&router, Method::GET, "/api/plugins/zhang-mcp", &[], None).await;
     assert_eq!(info.status, 200, "{}", info.text());
-    assert_eq!(info.json()["mcp_endpoint"], ENDPOINT);
+    let info_json = info.json();
+    assert_eq!(info_json["name"], "zhang-mcp");
+    assert_eq!(info_json["version"], "0.3.1");
+    assert_eq!(info_json["minHostVersion"], "0.3.1");
+    assert_eq!(info_json["apiVersion"], 1);
+    assert_eq!(info_json["hostVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(info_json["mcp_endpoint"], ENDPOINT);
 
     // initialize: the requested legacy version is echoed, no session is minted
     let reply = post(
@@ -1004,20 +1010,32 @@ async fn without_a_grant_the_write_tools_are_hidden_and_with_one_the_others_name
     assert_eq!(tool_names(&router).await, expected);
     let denied = error_text(&router, "preview_transaction", coffee(None)).await;
     assert!(denied.contains("allowed_writes: \"transaction\""), "{denied}");
+    assert!(denied.contains("Zhang >= 0.3.0"), "{denied}");
     // the directive named as the ledger writes it, the copy's path here (`zhang:mcp` for the bundled plugin)
     let module = dir.path().canonicalize().unwrap().join("plugins").join("mcp.lua");
     assert!(denied.contains(&format!("under the `plugin \"{}\"` directive", module.display())), "{denied}");
     let denied = error_text(&router, "add_transaction", coffee(Some("x"))).await;
     assert!(denied.contains("allowed_writes: \"transaction\""), "{denied}");
+    assert!(denied.contains("Zhang >= 0.3.0"), "{denied}");
     let denied = error_text(&router, "add_price", json!({"date": "2024-03-15", "currency": "USD", "amount": "7.2"})).await;
     assert!(denied.contains("allowed_writes: \"price\""), "{denied}");
+    assert!(denied.contains("Zhang >= 0.3.1"), "{denied}");
     assert!(denied.contains(&format!("under the `plugin \"{}\"` directive", module.display())), "{denied}");
 
-    // bundled plugin without `price` grant names `plugin "zhang:mcp"`
+    // bundled plugin without `price` grant names `plugin "zhang:mcp"` and minimum host version
     let bundled = bundled_ledger_dir("  allowed_writes: \"transaction\"\n  allowed_writes: \"open\"\n");
     let router = server(&bundled, &writable()).await;
     let denied = error_text(&router, "add_price", json!({"date": "2024-03-15", "currency": "USD", "amount": "7.2"})).await;
     assert!(denied.contains("allowed_writes: \"price\""), "{denied}");
+    assert!(denied.contains("Zhang >= 0.3.1"), "{denied}");
+    assert!(denied.contains("under the `plugin \"zhang:mcp\"` directive"), "{denied}");
+
+    // missing `open` grant names `allowed_writes: "open"` and minimum host version
+    let only_tx = bundled_ledger_dir("  allowed_writes: \"transaction\"\n");
+    let router = server(&only_tx, &writable()).await;
+    let denied = error_text(&router, "open_account", json!({"date": "2024-03-01", "account": "Expenses:Food:Coffee"})).await;
+    assert!(denied.contains("allowed_writes: \"open\""), "{denied}");
+    assert!(denied.contains("Zhang >= 0.3.0"), "{denied}");
     assert!(denied.contains("under the `plugin \"zhang:mcp\"` directive"), "{denied}");
 }
 
@@ -1373,6 +1391,161 @@ async fn add_price_records_reads_back_and_rejects_invalid_or_undeclared_commodit
             "data file unchanged"
         );
     }
+}
+
+/// Loading `plugins/mcp/mcp.lua` via the relative ledger path `plugin "plugins/mcp.lua"` serves the exact same route,
+/// info payload, read tools, and write tools as the bundled `plugin "zhang:mcp"`.
+#[tokio::test]
+async fn external_relative_mcp_lua_matches_bundled_route_reads_and_writes() {
+    let external = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(external.path().join("plugins")).unwrap();
+    std::fs::copy(script(), external.path().join("plugins/mcp.lua")).unwrap();
+    let external_ledger = LEDGER.replace("{module}", "plugins/mcp.lua").replace("{metas}\n", GRANTED);
+    std::fs::write(external.path().join("main.zhang"), external_ledger).unwrap();
+
+    let bundled = bundled_ledger_dir(GRANTED);
+
+    let (ext_router, ext_reload) = serving(&external, &writable()).await;
+    let (bun_router, _) = serving(&bundled, &writable()).await;
+
+    // Info endpoint and tool catalogue are identical
+    let ext_info = call(&ext_router, Method::GET, "/api/plugins/zhang-mcp", &[], None).await;
+    let bun_info = call(&bun_router, Method::GET, "/api/plugins/zhang-mcp", &[], None).await;
+    assert_eq!(ext_info.status, 200, "{}", ext_info.text());
+    assert_eq!(ext_info.json(), bun_info.json());
+    assert_eq!(tool_names(&ext_router).await, tool_names(&bun_router).await);
+
+    // Read tools produce identical results
+    for (name, args) in [
+        ("net_worth", json!({"date": "2024-03-15"})),
+        ("balances", json!({})),
+        ("prices", json!({})),
+        ("spending", json!({"from": "2024-02-01", "to": "2024-03-31"})),
+    ] {
+        assert_eq!(
+            structured(&ext_router, name, args.clone()).await,
+            structured(&bun_router, name, args).await,
+            "tool {name} should match between external plugins/mcp.lua and bundled zhang:mcp"
+        );
+    }
+
+    // Authorized writes work on the external script at the exact same endpoint
+    let opened = structured(
+        &ext_router,
+        "open_account",
+        json!({"date": "2024-03-01", "account": "Expenses:Food:Coffee", "commodities": ["CNY"]}),
+    )
+    .await;
+    assert_eq!(opened["recorded"], true, "{opened}");
+    ext_reload.reload_and_wait().await.unwrap();
+
+    let preview = structured(&ext_router, "preview_transaction", coffee(None)).await;
+    assert_eq!(preview["ok"], true, "{preview}");
+    let token = preview["token"].as_str().expect("preview token").to_owned();
+    let added = structured(&ext_router, "add_transaction", coffee(Some(&token))).await;
+    assert_eq!(added["recorded"], true, "{added}");
+    ext_reload.reload_and_wait().await.unwrap();
+
+    let priced = structured(&ext_router, "add_price", json!({"date": "2024-03-15", "currency": "USD", "amount": "7.25"})).await;
+    assert_eq!(priced["recorded"], true, "{priced}");
+}
+
+/// Builds a temp ledger loading `plugins/mcp/mcp.lua` prefixed with a small Lua prelude that simulates older host
+/// environments (missing or narrower `zhang.supported_writes` / `zhang.host_version`, or lower `zhang.api_version`).
+fn shimmed_mcp_ledger(prelude: &str, metas: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("plugins")).unwrap();
+    let script_source = std::fs::read_to_string(script()).unwrap();
+    let wrapped = format!("{prelude}\n{script_source}");
+    std::fs::write(dir.path().join("plugins/mcp.lua"), wrapped).unwrap();
+    let ledger = LEDGER.replace("{module}", "plugins/mcp.lua").replace("{metas}\n", metas);
+    std::fs::write(dir.path().join("main.zhang"), ledger).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn host_capability_injection_hides_unsupported_writes_and_falls_back_on_legacy_hosts() {
+    // 1. Older host advertising only `transaction` and `open` in `zhang.supported_writes`:
+    //    `add_price` is hidden from `tools/list`, rejected as unknown by `tools/call`, and omitted from `instructions`.
+    let older_host_prelude = r#"
+local _orig_config = zhang.config
+function zhang.config(key)
+  if key == "zhang.host_version" then return "0.3.0" end
+  if key == "zhang.supported_writes" then return '["transaction","open"]' end
+  return _orig_config(key)
+end
+"#;
+    let dir = shimmed_mcp_ledger(older_host_prelude, "  allowed_writes: \"transaction\"\n  allowed_writes: \"open\"\n");
+    let router = server(&dir, &writable()).await;
+
+    let info = call(&router, Method::GET, "/api/plugins/zhang-mcp", &[], None).await;
+    assert_eq!(info.status, 200, "{}", info.text());
+    let info_json = info.json();
+    assert_eq!(info_json["hostVersion"], "0.3.0");
+    assert_eq!(info_json["minHostVersion"], "0.3.1");
+    assert_eq!(info_json["apiVersion"], 1);
+
+    let mut expected_older: Vec<&str> = READ_TOOLS.to_vec();
+    expected_older.extend(["preview_transaction", "add_transaction", "open_account"]);
+    assert_eq!(tool_names(&router).await, expected_older);
+
+    let call_price = post(
+        &router,
+        &[("mcp-protocol-version", "2025-11-25")],
+        &request(
+            7,
+            "tools/call",
+            json!({"name": "add_price", "arguments": {"date": "2024-03-15", "currency": "USD", "amount": "7.2"}}),
+        ),
+    )
+    .await;
+    assert_eq!(call_price.json()["error"]["code"], -32602);
+    assert_eq!(call_price.json()["error"]["message"], "Unknown tool: add_price");
+
+    let init = post(&router, &[], &request(1, "initialize", json!({"protocolVersion": "2025-11-25"}))).await;
+    let instructions = init.json()["result"]["instructions"].as_str().unwrap().to_owned();
+    assert!(instructions.contains("`preview_transaction`"), "{instructions}");
+    assert!(instructions.contains("`open_account`"), "{instructions}");
+    assert!(!instructions.contains("`add_price`"), "{instructions}");
+
+    // 2. Legacy v0.3.1 host that injects neither `zhang.supported_writes` nor `zhang.host_version`:
+    //    falls back seamlessly to exposing all write tools and omits `hostVersion` on `/api/plugins/zhang-mcp`.
+    let legacy_v031_prelude = r#"
+local _orig_config = zhang.config
+function zhang.config(key)
+  if key == "zhang.host_version" or key == "zhang.supported_writes" then return nil end
+  return _orig_config(key)
+end
+"#;
+    let dir = shimmed_mcp_ledger(legacy_v031_prelude, GRANTED);
+    let (router, _) = serving(&dir, &writable()).await;
+
+    let info = call(&router, Method::GET, "/api/plugins/zhang-mcp", &[], None).await;
+    assert_eq!(info.status, 200, "{}", info.text());
+    let info_json = info.json();
+    assert_eq!(info_json["version"], "0.3.1");
+    assert_eq!(info_json["minHostVersion"], "0.3.1");
+    assert_eq!(info_json["apiVersion"], 1);
+    assert!(info_json.get("hostVersion").is_none(), "{info_json}");
+
+    let mut expected_all: Vec<&str> = READ_TOOLS.to_vec();
+    expected_all.extend(WRITE_TOOLS);
+    assert_eq!(tool_names(&router).await, expected_all);
+
+    let priced = structured(&router, "add_price", json!({"date": "2024-03-15", "currency": "USD", "amount": "7.30"})).await;
+    assert_eq!(priced["recorded"], true, "{priced}");
+
+    // 3. Host with `zhang.api_version < MIN_API_VERSION`: fails cleanly with HTTP 501.
+    let old_api_prelude = "zhang.api_version = 0";
+    let dir = shimmed_mcp_ledger(old_api_prelude, "");
+    let router = server(&dir, &Settings::default()).await;
+    let reply = call(&router, Method::GET, "/api/plugins/zhang-mcp", &[], None).await;
+    assert_eq!(reply.status, 501, "{}", reply.text());
+    assert!(
+        reply.json()["message"].as_str().unwrap().contains("Zhang >= 0.3.1") && reply.json()["message"].as_str().unwrap().contains("Lua API version 1"),
+        "{}",
+        reply.text()
+    );
 }
 
 // ---- the latency of the Lua runtime's JSON path (#698's codec gate): a benchmark, not a test -------------------------

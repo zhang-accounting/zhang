@@ -32,8 +32,41 @@ plugin "zhang:mcp"
 
 The bundled copy is this file as it was when your zhang was built (`include_bytes!` in
 `zhang-core/src/plugin/bundled.rs`), so updating zhang updates it, and it is granted only what its directive grants.
-To customise the plugin, copy `mcp.lua` into your ledger instead (a release ships it as `zhang-mcp-<version>.lua`),
-edit it, and declare it by its path, `plugin "plugins/mcp.lua"`, with the same metadata lines.
+
+## Standalone Releases & Upgrading
+
+`zhang-mcp` is versioned and released independently from Zhang core using `mcp-v<version>` tags (see
+[`CHANGELOG.md`](./CHANGELOG.md)). Each standalone GitHub Release publishes `zhang-mcp-<version>.lua` and
+`SHA256SUMS` without changing Zhang core's `latest` release.
+
+To upgrade `zhang-mcp` independently (without rebuilding or restarting Zhang) or to customise the script:
+
+1. Download `zhang-mcp-<version>.lua` and `SHA256SUMS` from a `mcp-v<version>` release and verify integrity:
+
+   ```shell
+   sha256sum -c SHA256SUMS
+   ```
+
+2. Place the verified file in your ledger as `plugins/mcp.lua` and switch your directive from `plugin "zhang:mcp"` to
+   `plugin "plugins/mcp.lua"`, keeping all existing metadata lines. The HTTP endpoint stays
+   `POST /api/plugins/zhang-mcp/mcp` (do not declare both side by side: they share the router name `zhang-mcp`).
+
+3. Reloading and rolling back:
+   - **Local disk (`fs`)**: atomically replace `plugins/mcp.lua` (e.g. `mv` within the same directory); `zhang serve`
+     detects the change and hot-reloads the script automatically without recompiling WebAssembly.
+   - **Remote storage (`s3`/R2, WebDAV, GitHub)**: upload `plugins/mcp.lua` and call `POST /api/reload`, or save it
+     through `PUT /api/files/...` (which reloads synchronously).
+   - **Verify & roll back**: check `GET /api/plugins/zhang-mcp` for `version`, `minHostVersion`, `apiVersion` (and
+     `hostVersion` when reported by the host) and confirm `/api/errors` reports no plugin errors. To roll back, restore
+     the previous `plugins/mcp.lua` or switch the directive back to `plugin "zhang:mcp"`.
+
+### Compatibility Boundary
+
+- **`.lua`-only upgrade**: new or updated read tools, BQL queries, argument validation, output shaping, tool
+  descriptions/instructions, MCP protocol revisions, and new write tools reusing existing write kinds (`transaction`,
+  `open`, `price`).
+- **Requires upgrading Zhang core**: new `WriteKind` directive types, new built-in queries or BQL functions, new
+  `zhang.*` host functions, or HTTP header forwarding changes.
 
 The guide, with the client setup, every tool and the write flow: https://zhang-accounting.kilerd.me/guides/mcp/
 (the docs source is `docs/src/content/docs/guides/mcp.md`). The design, the specification rules and the deviations:

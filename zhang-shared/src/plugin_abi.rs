@@ -130,6 +130,12 @@ pub mod config {
     /// `allowed_writes` within what the server allows (none unless the operator runs it with `ZHANG_PLUGINS=write`).
     /// [`PLUGIN`] holds what the directive asked for. A plugin reads this, not the directive, to tell what it may do
     pub const ALLOWED_WRITES: &str = "zhang.allowed_writes";
+    /// config key holding the host Zhang version, e.g. `"0.3.1"`; absent on hosts released before it was added
+    pub const HOST_VERSION: &str = "zhang.host_version";
+    /// config key holding every write kind this host supports, a JSON array of [`WriteKind`](super::WriteKind) names
+    /// such as `["transaction","open","price"]`; absent on hosts released before it was added. A plugin reads this to
+    /// hide write tools whose kind an older host does not support
+    pub const SUPPORTED_WRITES: &str = "zhang.supported_writes";
     /// config key holding the most memory one instance of the plugin may use, in bytes, a decimal `u64`: the server's
     /// limit (`ZHANG_PLUGIN_MAX_MEMORY`) in whole WebAssembly pages of 64 KiB, which counts every linear memory of the
     /// instance, Extism's own included. The Lua interpreter takes its Lua memory from it

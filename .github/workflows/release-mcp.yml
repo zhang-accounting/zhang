@@ -1,0 +1,192 @@
+name: Release MCP Plugin
+
+on:
+  push:
+    tags:
+      - "mcp-v*"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+# read-only by default; only publish-release requests contents: write
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    name: Validate, test, and package zhang-mcp
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate version and tag
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          script_version="$(sed -nE 's/^local NAME, VERSION = "zhang-mcp", "([^"]+)"/\1/p' plugins/mcp/mcp.lua)"
+          semver_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "$script_version" =~ $semver_re ]]; then
+            echo "::error::Invalid or missing VERSION in plugins/mcp/mcp.lua: '${script_version}'"
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag_re='^mcp-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+            if [[ ! "${GITHUB_REF_NAME}" =~ $tag_re ]]; then
+              echo "::error::Tag '${GITHUB_REF_NAME}' must strictly match ${tag_re} (never use v* or v*-mcp)"
+              exit 1
+            fi
+            tag_version="${GITHUB_REF_NAME#mcp-v}"
+            if [[ "$tag_version" != "$script_version" ]]; then
+              echo "::error::Tag version (${tag_version}) does not match plugins/mcp/mcp.lua VERSION (${script_version})"
+              exit 1
+            fi
+          fi
+
+          echo "version=${script_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache month
+        id: month
+        shell: bash
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Install stable Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          cache-key: ${{ steps.month.outputs.month }}
+          cache-save-if: false
+
+      - name: Fake frontend build
+        run: mkdir -p dist
+        working-directory: ./frontend
+
+      - name: Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Run MCP and Lua plugin tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Unified workspace invocation so zhang-server enables zhang-core's `plugin_runtime` feature once and reuses
+          # the workspace dependency cache (matching build-latest.yml).
+          cargo nextest run -E '(package(zhang-server) & (binary(mcp_plugin) | binary(self_update))) | (package(zhang-core) & binary(core) & test(wasm_plugins::))'
+
+      - name: Package zhang-mcp and SHA256SUMS
+        shell: bash
+        env:
+          MCP_VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-mcp
+          cp plugins/mcp/mcp.lua "dist-mcp/zhang-mcp-${MCP_VERSION}.lua"
+          (
+            cd dist-mcp
+            sha256sum "zhang-mcp-${MCP_VERSION}.lua" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Upload MCP plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zhang-mcp-release
+          if-no-files-found: error
+          path: |
+            dist-mcp/zhang-mcp-${{ steps.validate.outputs.version }}.lua
+            dist-mcp/SHA256SUMS
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: test-and-package
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'mcp-v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download MCP plugin artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zhang-mcp-release
+          path: dist-mcp
+
+      - name: Verify checksums before publishing
+        shell: bash
+        working-directory: dist-mcp
+        run: sha256sum -c SHA256SUMS
+
+      - name: Extract changelog notes
+        id: notes
+        shell: bash
+        env:
+          MCP_VERSION: ${{ needs.test-and-package.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          version = os.environ["MCP_VERSION"]
+          changelog = pathlib.Path("plugins/mcp/CHANGELOG.md")
+          notes = ""
+          if changelog.exists():
+              lines = changelog.read_text(encoding="utf-8").splitlines()
+              header_re = re.compile(r"^## \[" + re.escape(version) + r"\](?:\s|$)")
+              capture = False
+              buf = []
+              for line in lines:
+                  if not capture:
+                      if header_re.match(line):
+                          capture = True
+                      continue
+                  if line.startswith("## [") or re.match(r"^\[[^\]]+\]:\s+https?://", line):
+                      break
+                  buf.append(line)
+              notes = "\n".join(buf).strip()
+
+          out = pathlib.Path("dist-mcp/release-notes.md")
+          if notes:
+              out.write_text(notes + "\n", encoding="utf-8")
+              has_notes = "true"
+          else:
+              has_notes = "false"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"has_notes={has_notes}\n")
+          PY
+
+      - name: Publish GitHub Release (from changelog)
+        if: steps.notes.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: zhang-mcp v${{ needs.test-and-package.outputs.version }}
+          body_path: dist-mcp/release-notes.md
+          generate_release_notes: false
+          make_latest: false
+          prerelease: ${{ contains(needs.test-and-package.outputs.version, '-') }}
+          files: |
+            dist-mcp/zhang-mcp-${{ needs.test-and-package.outputs.version }}.lua
+            dist-mcp/SHA256SUMS
+
+      - name: Publish GitHub Release (auto-generated notes fallback)
+        if: steps.notes.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: zhang-mcp v${{ needs.test-and-package.outputs.version }}
+          generate_release_notes: true
+          make_latest: false
+          prerelease: ${{ contains(needs.test-and-package.outputs.version, '-') }}
+          files: |
+            dist-mcp/zhang-mcp-${{ needs.test-and-package.outputs.version }}.lua
+            dist-mcp/SHA256SUMS

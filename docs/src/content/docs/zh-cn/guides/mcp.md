@@ -22,7 +22,7 @@ plugin "zhang:mcp"
 
 重新加载。**设置**页面会列出 `zhang-mcp` 并附有**打开**链接；`GET /api/plugins/zhang-mcp/` 会描述这个服务器及其端点所在。
 
-`zhang:mcp` 指的是内置在张记账程序里的那份插件。它不从账本的存储读取任何内容，所以放在本地目录的账本，和放在 S3 或 R2、WebDAV、GitHub 上的账本（往里面复制文件很麻烦）用起来完全一样。它的版本就是随你的张记账发布的版本，升级张记账即升级它。内置不会给它任何额外权限：它能读写的只有它的 `plugin` 指令所允许的内容，和一份脚本文件副本完全相同。想修改脚本，请[运行你自己的副本](#运行你自己的副本)。
+`zhang:mcp` 指的是内置在张记账程序里的那份插件。它不从账本的存储读取任何内容，所以放在本地目录的账本，和放在 S3 或 R2、WebDAV、GitHub 上的账本（往里面复制文件很麻烦）用起来完全一样。它的版本就是构建该版张记账时内嵌的版本，升级张记账即升级它。内置不会给它任何额外权限：它能读写的只有它的 `plugin` 指令所允许的内容，和一份脚本文件副本完全相同。想脱离张记账独立升级 `zhang-mcp` 或修改脚本，请[运行你自己的副本](#运行你自己的副本)。
 
 MCP 端点是 `POST <你的张记账地址>/api/plugins/zhang-mcp/mcp`，例如 `http://localhost:8000/api/plugins/zhang-mcp/mcp`。
 
@@ -38,17 +38,45 @@ MCP 端点是 `POST <你的张记账地址>/api/plugins/zhang-mcp/mcp`，例如 
 
 ### 运行你自己的副本
 
-想改变插件的行为（它给模型的指令、某个工具、某条查询），就改为运行脚本的一份副本，而不是内置的那份：
+`zhang-mcp` 拥有独立于张记账本体（`v*`）的发布周期（GitHub Releases 上的 `mcp-v<version>` 标签，变更记录见 `plugins/mcp/CHANGELOG.md`）。张记账本体仍内置最新 `mcp.lua`（`plugin "zhang:mcp"`）以保证开箱即用；若改用账本目录内的脚本副本，既可以自定义脚本，也可以在只改 MCP 时免构建镜像、免重启张记账直接热更新。
 
-1. 获取 `mcp.lua`：从你所运行的张记账版本的 [release](https://github.com/zhang-accounting/zhang/releases) 下载 `zhang-mcp-<version>.lua`，或取该版本仓库中的 `plugins/mcp/mcp.lua`。把它放进账本目录，例如 `plugins/mcp.lua`；脚本通过账本的存储读取，所以存放在 S3、WebDAV 或 GitHub 上的账本也要把它上传到那里。
-2. 用它的路径代替 `zhang:mcp` 来声明，设置保持不变（不要与它并存：两者都叫 `zhang-mcp`，所以先声明的那个提供路由，另一个会被报告为错误，不提供任何路由）：
+#### 1. 从 `zhang:mcp` 无感切换到 `plugins/mcp.lua`
+
+1. 从 `mcp-v<version>` [release](https://github.com/zhang-accounting/zhang/releases) 下载 `zhang-mcp-<version>.lua` 与 `SHA256SUMS`（或从仓库获取 `plugins/mcp/mcp.lua`），并先做完整性校验：
+
+   ```shell
+   sha256sum -c SHA256SUMS
+   ```
+
+2. 将校验通过的文件放到账本目录中，例如 `plugins/mcp.lua`（若账本存放在 S3/R2、WebDAV 或 GitHub，请上传到账本存储对应的同一路径）。
+3. 把指令中的 `plugin "zhang:mcp"` 直接替换为 `plugin "plugins/mcp.lua"`，原有全部元数据行原样保留（**不要**与 `zhang:mcp` 并存：两者路由名均为 `zhang-mcp`，先声明的生效，后声明的会报 `PluginError` 并被忽略）：
 
    ```zhang
    plugin "plugins/mcp.lua"
      timeout: "20s"
    ```
 
-对于本地磁盘上的账本，在 `zhang serve` 下编辑这个文件会重新加载账本。副本需要随它一起发布的张记账或更新的版本：它是一个 Lua 脚本，写入时还依赖该版本的插件写入能力。在更老的张记账上，账本会加载失败，错误中会指出脚本或缺失的宿主函数。在插件内置之前发布的张记账会对 `plugin "zhang:mcp"` 回答 "plugin module not found: zhang:mcp"；在那样的版本上请运行副本。
+对外端点依然是 `POST /api/plugins/zhang-mcp/mcp`，MCP 客户端无需任何改动。
+
+#### 2. 热更新、验收与回滚
+
+- **本地磁盘（`ZHANG_DATA_SOURCE=fs`）**：备份旧文件（`cp plugins/mcp.lua plugins/mcp.lua.bak`），校验新版 `SHA256SUMS` 后，在账本目录内使用 `mv` 原子覆盖 `plugins/mcp.lua`（不要使用指向账本目录外的软链接）。`zhang serve` 会自动监听变更并热重载脚本，期间无需重编 WebAssembly。
+- **远端存储（`s3`/R2、WebDAV、GitHub）**：本地校验 `SHA256SUMS` 后，上传 `plugins/mcp.lua` 并调用 `POST /api/reload`，或通过 `PUT /api/files/cGx1Z2lucy9tY3AubHVh` 保存并同步重载（若新脚本报错，服务端返回 `409` 并继续服务旧版本，不会中断）。
+- **验收**：请求 `GET /api/plugins/zhang-mcp` 检查 `version`、`minHostVersion`、`apiVersion`（以及宿主上报时的 `hostVersion`），并确认 `/api/errors` 无新增插件错误。
+- **回滚**：将 `plugins/mcp.lua.bak` 移回 `plugins/mcp.lua`（或上传旧版后重载），或直接把指令改回 `plugin "zhang:mcp"`。
+
+#### 3. 哪些变更可只升 `.lua`，哪些仍须升张记账宿主
+
+| 变更类型 | 仅升级 `.lua` | 需升级张记账宿主 |
+|---|---|---|
+| 新增或改进只读工具、BQL 查询、输出裁剪、参数校验、工具说明与指令 | 可以 | 不需要 |
+| MCP 协议修订版升级或传输层修复 | 可以 | 不需要 |
+| 基于既有写入能力（`transaction`、`open`、`price`）的新写入工具 | 可以 | 不需要 |
+| 新增 `WriteKind` 写入指令类型（例如未来的 `balance`、`note` 写入） | 不可以 | 需要 |
+| 新增内置查询（`zhang.query_builtin`）、新 BQL 函数或新 `zhang.*` Lua 宿主 API | 不可以 | 需要 |
+| 修改 HTTP 请求头转发白名单或宿主能力边界 | 不可以 | 需要 |
+
+当宿主通过 `zhang.supported_writes` 上报支持的写入类型时，新版 `mcp.lua` 会自动隐藏老宿主不支持的写入工具（优雅降级）；对于更早不提供 `zhang.query_builtin`（Lua API version 1）的张记账，请求会返回 HTTP `501` 并提示所需最低宿主版本。在插件内置之前发布的张记账会对 `plugin "zhang:mcp"` 回答 `"plugin module not found: zhang:mcp"`，在该类版本上请直接运行脚本副本。
 
 ## 连接客户端
 

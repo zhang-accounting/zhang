@@ -664,6 +664,8 @@ mod test {
             ("zhang.allowed_hosts", r#"["api.frankfurter.dev","api.example.com"]"#),
             ("zhang.timeout_ms", "60000"),
             ("zhang.allowed_writes", "[]"),
+            ("zhang.host_version", env!("CARGO_PKG_VERSION")),
+            ("zhang.supported_writes", r#"["transaction","open","price"]"#),
             ("zhang.max_memory", "268435456"),
         ]
         .into_iter()
