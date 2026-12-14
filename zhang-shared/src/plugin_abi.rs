@@ -130,7 +130,8 @@ pub mod config {
     /// `allowed_writes` within what the server allows (none unless the operator runs it with `ZHANG_PLUGINS=write`).
     /// [`PLUGIN`] holds what the directive asked for. A plugin reads this, not the directive, to tell what it may do
     pub const ALLOWED_WRITES: &str = "zhang.allowed_writes";
-    /// config key holding the host Zhang version, e.g. `"0.3.1"`; absent on hosts released before it was added
+    /// config key holding the host Zhang version from `zhang-core`'s crate version (`CARGO_PKG_VERSION`), e.g.
+    /// `"0.3.1"`; absent on hosts released before it was added
     pub const HOST_VERSION: &str = "zhang.host_version";
     /// config key holding every write kind this host supports, a JSON array of [`WriteKind`](super::WriteKind) names
     /// such as `["transaction","open","price"]`; absent on hosts released before it was added. A plugin reads this to

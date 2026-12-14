@@ -32,10 +32,26 @@ impl MockGitHubApi {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // On macOS/BSD an accepted socket inherits O_NONBLOCK from a non-blocking listener; switch it
+                        // back to blocking before reading so an immediate `WouldBlock` cannot turn into a spurious 404.
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = [0u8; 4096];
-                        let read = stream.read(&mut buf).unwrap_or(0);
-                        let request = String::from_utf8_lossy(&buf[..read]);
+                        let mut request_bytes = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while request_bytes.len() < 8192 {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    request_bytes.extend_from_slice(&chunk[..n]);
+                                    if request_bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        let request = String::from_utf8_lossy(&request_bytes);
                         let path = request.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or("");
                         let (status, body) = if path.starts_with("/repos/zhang-accounting/zhang/releases/latest") {
                             ("200 OK", latest_body.as_str())

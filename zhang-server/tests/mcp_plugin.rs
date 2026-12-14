@@ -57,6 +57,17 @@ fn script() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../plugins/mcp/mcp.lua"))
 }
 
+/// the SemVer `VERSION` declared at the top of `plugins/mcp/mcp.lua`
+fn script_version() -> String {
+    let source = std::fs::read_to_string(script()).expect("read plugins/mcp/mcp.lua");
+    let prefix = r#"local NAME, VERSION = "zhang-mcp", ""#;
+    source
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix).and_then(|rest| rest.strip_suffix('"')))
+        .expect("plugins/mcp/mcp.lua declares VERSION")
+        .to_owned()
+}
+
 /// Known figures: net worth 7610 CNY (Assets 7750 CNY, Liabilities -20 USD at 7 CNY), Expenses:Food 250 CNY + 20 USD
 /// and Expenses:Rent 3000 CNY from February to March, one failing balance assertion, one closed account.
 const LEDGER: &str = r#"option "features.plugin" "true"
@@ -265,7 +276,7 @@ async fn legacy_session(dir: TempDir) {
     assert_eq!(info.status, 200, "{}", info.text());
     let info_json = info.json();
     assert_eq!(info_json["name"], "zhang-mcp");
-    assert_eq!(info_json["version"], "0.3.1");
+    assert_eq!(info_json["version"], script_version());
     assert_eq!(info_json["minHostVersion"], "0.3.1");
     assert_eq!(info_json["apiVersion"], 1);
     assert_eq!(info_json["hostVersion"], env!("CARGO_PKG_VERSION"));
@@ -1523,7 +1534,7 @@ end
     let info = call(&router, Method::GET, "/api/plugins/zhang-mcp", &[], None).await;
     assert_eq!(info.status, 200, "{}", info.text());
     let info_json = info.json();
-    assert_eq!(info_json["version"], "0.3.1");
+    assert_eq!(info_json["version"], script_version());
     assert_eq!(info_json["minHostVersion"], "0.3.1");
     assert_eq!(info_json["apiVersion"], 1);
     assert!(info_json.get("hostVersion").is_none(), "{info_json}");

@@ -36,15 +36,17 @@ The bundled copy is this file as it was when your zhang was built (`include_byte
 ## Standalone Releases & Upgrading
 
 `zhang-mcp` is versioned and released independently from Zhang core using `mcp-v<version>` tags (see
-[`CHANGELOG.md`](./CHANGELOG.md)). Each standalone GitHub Release publishes `zhang-mcp-<version>.lua` and
-`SHA256SUMS` without changing Zhang core's `latest` release.
+[`CHANGELOG.md`](./CHANGELOG.md)). Standalone `zhang-mcp-<version>.lua` scripts and `SHA256SUMS` are distributed
+exclusively through `mcp-v<version>` GitHub Releases (without changing Zhang core's `latest` release), while Zhang core
+`v*` releases continue to bundle `plugins/mcp/mcp.lua` inside the binary as `plugin "zhang:mcp"`.
 
 To upgrade `zhang-mcp` independently (without rebuilding or restarting Zhang) or to customise the script:
 
 1. Download `zhang-mcp-<version>.lua` and `SHA256SUMS` from a `mcp-v<version>` release and verify integrity:
 
    ```shell
-   sha256sum -c SHA256SUMS
+   sha256sum -c SHA256SUMS          # Linux
+   shasum -a 256 -c SHA256SUMS      # macOS
    ```
 
 2. Place the verified file in your ledger as `plugins/mcp.lua` and switch your directive from `plugin "zhang:mcp"` to

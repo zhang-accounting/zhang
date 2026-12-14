@@ -20,7 +20,7 @@
 -- write tools, info and the router entry.
 
 -- VERSION is zhang-mcp's own SemVer (released independently via `mcp-v<VERSION>` tags; see plugins/mcp/CHANGELOG.md)
-local NAME, VERSION = "zhang-mcp", "0.3.1"
+local NAME, VERSION = "zhang-mcp", "0.4.0"
 local MIN_API_VERSION = 1
 local MIN_HOST_VERSION = "0.3.1"
 local WRITE_MIN_HOST_VERSION = {

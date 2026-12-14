@@ -42,10 +42,11 @@ MCP 端点是 `POST <你的张记账地址>/api/plugins/zhang-mcp/mcp`，例如 
 
 #### 1. 从 `zhang:mcp` 无感切换到 `plugins/mcp.lua`
 
-1. 从 `mcp-v<version>` [release](https://github.com/zhang-accounting/zhang/releases) 下载 `zhang-mcp-<version>.lua` 与 `SHA256SUMS`（或从仓库获取 `plugins/mcp/mcp.lua`），并先做完整性校验：
+1. 从 `mcp-v<version>` [release](https://github.com/zhang-accounting/zhang/releases) 下载 `zhang-mcp-<version>.lua` 与 `SHA256SUMS`（独立 MCP 脚本由 `mcp-v*` Releases 统一分发；也可直接从仓库获取 `plugins/mcp/mcp.lua`），并先做完整性校验：
 
    ```shell
-   sha256sum -c SHA256SUMS
+   sha256sum -c SHA256SUMS          # Linux
+   shasum -a 256 -c SHA256SUMS      # macOS
    ```
 
 2. 将校验通过的文件放到账本目录中，例如 `plugins/mcp.lua`（若账本存放在 S3/R2、WebDAV 或 GitHub，请上传到账本存储对应的同一路径）。
@@ -76,7 +77,7 @@ MCP 端点是 `POST <你的张记账地址>/api/plugins/zhang-mcp/mcp`，例如 
 | 新增内置查询（`zhang.query_builtin`）、新 BQL 函数或新 `zhang.*` Lua 宿主 API | 不可以 | 需要 |
 | 修改 HTTP 请求头转发白名单或宿主能力边界 | 不可以 | 需要 |
 
-当宿主通过 `zhang.supported_writes` 上报支持的写入类型时，新版 `mcp.lua` 会自动隐藏老宿主不支持的写入工具（优雅降级）；对于更早不提供 `zhang.query_builtin`（Lua API version 1）的张记账，请求会返回 HTTP `501` 并提示所需最低宿主版本。在插件内置之前发布的张记账会对 `plugin "zhang:mcp"` 回答 `"plugin module not found: zhang:mcp"`，在该类版本上请直接运行脚本副本。
+在早于 Lua 插件运行时的旧版张记账（例如 0.2.x）上，账本会直接加载失败并在错误中指出脚本或缺失的宿主函数；在带有 Lua 运行时但缺少 `zhang.query_builtin`（Lua API version 1）的张记账上，请求会返回 HTTP `501` 并提示所需最低宿主版本；当新宿主通过 `zhang.supported_writes` 上报支持的写入类型时，新版 `mcp.lua` 会自动隐藏老宿主不支持的写入工具（优雅降级，在张记账 `0.3.1` 及更早版本上则无缝回退为列出全部写入工具）。在插件内置之前发布的张记账会对 `plugin "zhang:mcp"` 回答 `"plugin module not found: zhang:mcp"`，在该类版本上请直接运行脚本副本。
 
 ## 连接客户端
 

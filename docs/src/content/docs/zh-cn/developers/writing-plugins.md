@@ -572,6 +572,8 @@ fn route(request: Request) -> Result<Response, Error> {
 | `zhang.allowed_hosts` | 插件能访问的主机，一个 JSON 数组：它的 `allowed_hosts` 中服务器允许的部分。`zhang.plugin` 保留指令请求的内容 |
 | `zhang.timeout_ms` | 一次调用最长能运行多久，单位为毫秒：它的 `timeout`（或默认值）在服务器允许的范围内的值。扁平的 `timeout` 键保留指令请求的内容 |
 | `zhang.allowed_writes` | 插件能写入的指令种类，一个 JSON 数组，例如 `["transaction"]`：它的 `allowed_writes` 中服务器允许的部分，所以除非服务器以 `--plugins write` 运行，否则为 `[]`。要判断写入能否成功，读这个键，而不是 `zhang.plugin` |
+| `zhang.host_version` | 宿主张记账版本（来自 `zhang-core` 的 crate 版本，例如 `"0.3.1"`）；在张记账 0.3.1 及更早版本上不存在 |
+| `zhang.supported_writes` | 当前宿主支持的所有写入指令种类，一个 `WriteKind` 名称的 JSON 数组，例如 `["transaction","open","price"]`；在张记账 0.3.1 及更早版本上不存在。插件可读取它以自动隐藏老宿主不支持的写入工具 |
 | `zhang.max_memory` | 插件的一个实例最多能使用的内存，单位为字节，一个十进制 `u64`：以 64 KiB 的整页计的 `ZHANG_PLUGIN_MAX_MEMORY`（默认 `268435456`）。它计入实例的所有线性内存，包括 Extism 自己的内存，其中存放输入、输出和宿主函数的回答；超过它会让调用失败 |
 
 没有设置 `zhang.abi` 的张记账早于 ABI v1：它不设置任何 `zhang.*` 键，也不链接下面的任何宿主函数。
@@ -631,3 +633,4 @@ fn route(request: Request) -> Result<Response, Error> {
 | `zhang_write_preview`、`zhang_write_commit`、`capabilities` 导出函数、`allowed_writes`、`zhang.allowed_writes` | 0.3.0 |
 | `Analyzer` 类型（`manifest`、`analyze`）、`zhang_convert`、Lua 分析器、`zhang.max_memory` | 0.3.0 |
 | `WriteKind::Price`（`allowed_writes: "price"`、`PriceWrite`） | 0.3.1 |
+| `zhang.host_version`、`zhang.supported_writes` | 0.3.1 之后的新版本（待发布） |

@@ -44,10 +44,11 @@ but switching to a file copy lets you customize the script or upgrade `zhang-mcp
 
 #### 1. Switch from `zhang:mcp` to `plugins/mcp.lua`
 
-1. Download `zhang-mcp-<version>.lua` and `SHA256SUMS` from a `mcp-v<version>` [release](https://github.com/zhang-accounting/zhang/releases) (or `plugins/mcp/mcp.lua` from the repository), and verify the checksum:
+1. Download `zhang-mcp-<version>.lua` and `SHA256SUMS` from a `mcp-v<version>` [release](https://github.com/zhang-accounting/zhang/releases) (standalone MCP scripts are distributed exclusively through `mcp-v*` releases; you can also take `plugins/mcp/mcp.lua` from the repository), and verify the checksum:
 
    ```shell
-   sha256sum -c SHA256SUMS
+   sha256sum -c SHA256SUMS          # Linux
+   shasum -a 256 -c SHA256SUMS      # macOS
    ```
 
 2. Place the verified script in your ledger directory as `plugins/mcp.lua` (for a ledger on S3/R2, WebDAV or GitHub, upload it to the same path inside your ledger storage).
@@ -78,7 +79,7 @@ The MCP endpoint URL stays `POST /api/plugins/zhang-mcp/mcp` — clients do not 
 | New built-in queries (`zhang.query_builtin`), new BQL functions, or new `zhang.*` Lua host APIs | No | Yes |
 | Changes to forwarded HTTP headers or host capability enforcement | No | Yes |
 
-On hosts that report `zhang.supported_writes`, a newer `mcp.lua` automatically hides write tools whose kind the host does not support yet instead of failing on tool calls. On older hosts without `zhang.query_builtin` (Lua API version 1), requests return HTTP `501` naming the minimum Zhang version required. A Zhang released before `zhang:mcp` was built in answers `plugin "zhang:mcp"` with `"plugin module not found: zhang:mcp"`; run a file copy there.
+On a Zhang older than the Lua plugin runtime (such as 0.2.x), loading the ledger fails outright with an error naming the script or a missing host function. On a Zhang with the Lua runtime that lacks `zhang.query_builtin` (Lua API version 1), requests return HTTP `501` naming the minimum Zhang version required. On newer hosts that report `zhang.supported_writes`, a newer `mcp.lua` automatically hides write tools whose kind the host does not support yet instead of failing on tool calls (while Zhang `0.3.1` and earlier seamlessly fall back to listing all write tools). A Zhang released before `zhang:mcp` was built in answers `plugin "zhang:mcp"` with `"plugin module not found: zhang:mcp"`; run a file copy there.
 
 ## Connect a client
 

@@ -203,22 +203,24 @@ Standalone releases (`mcp-v<SemVer>`): `mcp.lua`'s `VERSION` is decoupled from `
 `Cargo.toml`. Tagging `mcp-v<SemVer>` triggers `.github/workflows/release-mcp.yml`, which validates the tag against
 `VERSION`, runs the MCP and Lua plugin test suites, packages `zhang-mcp-<version>.lua` with `SHA256SUMS`, and publishes
 a GitHub Release with `make_latest: false` so `self_update` (`zhang update` and the server update checker) never treats
-a plugin release as a Zhang core update. Core `v*` releases still bundle the current `plugins/mcp/mcp.lua` via
-`include_bytes!` and extract its declared `VERSION` (with a `.sha256` checksum) rather than renaming it after the core
-tag. Switching a ledger from `plugin "zhang:mcp"` to `plugin "plugins/mcp.lua"` keeps `/api/plugins/zhang-mcp/mcp`
-unchanged; on local storage replacing the file hot-reloads without recompiling WebAssembly, and on remote storage
-uploading the file followed by `POST /api/reload` (or `PUT /api/files/...`) reloads synchronously.
+a plugin release as a Zhang core update. Core `v*` releases do not duplicate standalone `.lua` uploads onto `v*` GitHub
+Releases (keeping `mcp-v*` as the single source of truth for downloadable script assets and checksums, while
+`release.yml` still packages a workflow artifact and core binaries continue embedding `plugins/mcp/mcp.lua` via
+`include_bytes!`). Switching a ledger from `plugin "zhang:mcp"` to `plugin "plugins/mcp.lua"` keeps
+`/api/plugins/zhang-mcp/mcp` unchanged; on local storage replacing the file hot-reloads without recompiling WebAssembly,
+and on remote storage uploading the file followed by `POST /api/reload` (or `PUT /api/files/...`) reloads synchronously.
 
 Cross-version compatibility: `mcp.lua` declares `MIN_API_VERSION`, `MIN_HOST_VERSION`, and per-write-kind minimum host
-versions (`WRITE_MIN_HOST_VERSION`), checks `zhang.api_version >= MIN_API_VERSION` on entry (`501` otherwise), exposes
+versions (`WRITE_MIN_HOST_VERSION`), checks `zhang.api_version >= MIN_API_VERSION` on entry (`501` otherwise; hosts
+older than the Lua plugin runtime fail ledger loading before the script runs), exposes
 `minHostVersion` and `apiVersion` (plus `hostVersion` when reported) on `GET /api/plugins/zhang-mcp`, and includes the
 required Zhang version in missing `allowed_writes` errors. Under plugin ABI v1 (additive config keys, no
-`lua-runtime.wasm` change), the host injects `zhang.host_version` and `zhang.supported_writes` (a JSON array of
-`WriteKind::ALL`); when `zhang.supported_writes` is present, `mcp.lua` hides write tools whose kind the host does not
-support (graceful degradation), and when absent (Zhang 0.3.1 and earlier) it seamlessly falls back to listing all write
-tools. Pure Lua read tools, BQL queries, schema/description/instruction updates, MCP protocol updates, and tools
-reusing existing `WriteKind`s ship as `.lua`-only updates; adding a new `WriteKind`, built-in query, BQL function, or
-`zhang.*` host function requires upgrading Zhang core.
+`lua-runtime.wasm` change), the host injects `zhang.host_version` (from `zhang-core`'s crate version) and
+`zhang.supported_writes` (a JSON array of `WriteKind::ALL`); when `zhang.supported_writes` is present, `mcp.lua` hides
+write tools whose kind the host does not support (graceful degradation), and when absent (Zhang 0.3.1 and earlier) it
+seamlessly falls back to listing all write tools. Pure Lua read tools, BQL queries, schema/description/instruction
+updates, MCP protocol updates, and tools reusing existing `WriteKind`s ship as `.lua`-only updates; adding a new
+`WriteKind`, built-in query, BQL function, or `zhang.*` host function requires upgrading Zhang core.
 
 Repeated keys are read from `zhang.plugin` (the directive as JSON), so `allowed_origins` may be repeated; the flat
 config is the fallback. The write grant is the host's `zhang.allowed_writes`, as above. Bounds: the plugin `timeout`;
