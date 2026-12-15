@@ -8,5 +8,7 @@ mod open_commodities;
 mod operating_currency_precision;
 mod posting_metadata;
 mod read_cleanup;
+mod remote_plugins;
+mod remote_policy;
 mod string_escaping;
 mod wasm_plugins;

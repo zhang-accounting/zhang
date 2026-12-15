@@ -40,9 +40,27 @@ The settings of the `plugin` directive:
 
 `zhang-mcp` has its own release cycle (`mcp-v<version>` tags on GitHub Releases, tracked in `plugins/mcp/CHANGELOG.md`),
 independent of Zhang core (`v*`). Zhang still bundles the latest `mcp.lua` as `plugin "zhang:mcp"` for zero-setup use,
-but switching to a file copy lets you customize the script or upgrade `zhang-mcp` in seconds without rebuilding images or restarting Zhang.
+and you can also pin a standalone release directly via an `https://` URL with `sha256` (no file upload required, works
+identically on local disk, S3/R2, WebDAV, and GitHub ledgers) or run a file copy inside your ledger directory to
+customize the script.
 
-#### 1. Switch from `zhang:mcp` to `plugins/mcp.lua`
+#### Option A: Pin a standalone release over HTTPS
+
+Declare the release asset URL together with its SHA-256 checksum from the `mcp-v<version>` release's `SHA256SUMS` (do
+**not** keep `plugin "zhang:mcp"` alongside it: both register the `zhang-mcp` route):
+
+```zhang
+plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"
+  sha256: "<64-hex-sha256-from-SHA256SUMS>"
+  timeout: "20s"
+```
+
+Zhang verifies the SHA-256 on download and caches the script under `<cache_root>/remote/<sha256>.lua` so restarts and
+reloads work offline. Upgrading or rolling back is a single edit to the URL and `sha256` in your ledger. Control
+allowed download hosts or enforce offline cache-only mode with `ZHANG_PLUGIN_REMOTE_HOSTS` (see
+[Remote HTTPS plugins](/reference/directives/plugin/#remote-https-plugins)).
+
+#### Option B: Switch from `zhang:mcp` to `plugins/mcp.lua`
 
 1. Download `zhang-mcp-<version>.lua` and `SHA256SUMS` from a `mcp-v<version>` [release](https://github.com/zhang-accounting/zhang/releases) (standalone MCP scripts are distributed exclusively through `mcp-v*` releases; you can also take `plugins/mcp/mcp.lua` from the repository), and verify the checksum:
 

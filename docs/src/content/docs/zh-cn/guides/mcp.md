@@ -38,9 +38,21 @@ MCP 端点是 `POST <你的张记账地址>/api/plugins/zhang-mcp/mcp`，例如 
 
 ### 运行你自己的副本
 
-`zhang-mcp` 拥有独立于张记账本体（`v*`）的发布周期（GitHub Releases 上的 `mcp-v<version>` 标签，变更记录见 `plugins/mcp/CHANGELOG.md`）。张记账本体仍内置最新 `mcp.lua`（`plugin "zhang:mcp"`）以保证开箱即用；若改用账本目录内的脚本副本，既可以自定义脚本，也可以在只改 MCP 时免构建镜像、免重启张记账直接热更新。
+`zhang-mcp` 拥有独立于张记账本体（`v*`）的发布周期（GitHub Releases 上的 `mcp-v<version>` 标签，变更记录见 `plugins/mcp/CHANGELOG.md`）。张记账本体仍内置最新 `mcp.lua`（`plugin "zhang:mcp"`）以保证开箱即用；你既可以直接通过锁 `sha256` 的 `https://` URL 引用独立发布版（无需上传文件，本地磁盘、S3/R2、WebDAV 和 GitHub 账本均可直接使用），也可以在账本目录内放置脚本副本以自定义脚本。
 
-#### 1. 从 `zhang:mcp` 无感切换到 `plugins/mcp.lua`
+#### 方式 A：通过 HTTPS URL 锁哈希直接引用独立发布版
+
+填写 `mcp-v<version>` Release 中的脚本 URL 与 `SHA256SUMS` 里的 SHA-256 摘要（**不要**与 `plugin "zhang:mcp"` 并存：两者路由名均为 `zhang-mcp`）：
+
+```zhang
+plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"
+  sha256: "<来自 SHA256SUMS 的 64 位十六进制摘要>"
+  timeout: "20s"
+```
+
+张记账会在下载时核验 SHA-256，并将脚本持久化缓存到 `<cache_root>/remote/<sha256>.lua`，后续重启和重载均可离线生效。升级或回滚只需修改账本中的 URL 与 `sha256`。可通过 `ZHANG_PLUGIN_REMOTE_HOSTS` 约束下载主机或开启纯离线模式（见[远程 HTTPS 插件](/zh-cn/reference/directives/plugin/#远程-https-插件)）。
+
+#### 方式 B：从 `zhang:mcp` 切换到账本内的 `plugins/mcp.lua`
 
 1. 从 `mcp-v<version>` [release](https://github.com/zhang-accounting/zhang/releases) 下载 `zhang-mcp-<version>.lua` 与 `SHA256SUMS`（独立 MCP 脚本由 `mcp-v*` Releases 统一分发；也可直接从仓库获取 `plugins/mcp/mcp.lua`），并先做完整性校验：
 

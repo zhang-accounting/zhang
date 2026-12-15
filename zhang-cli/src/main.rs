@@ -9,7 +9,9 @@ use clap::{Args, Parser};
 use log::{info, LevelFilter};
 use self_update::{UpdateStrategy, VersionStatus};
 use tokio::task::spawn_blocking;
-use zhang_core::plugin_policy::{parse_hosts, parse_size, parse_timeout, PluginLevel, ALLOWED_HOSTS_ENV, LEVEL_ENV, MAX_MEMORY_ENV, MAX_TIMEOUT_ENV};
+use zhang_core::plugin_policy::{
+    parse_hosts, parse_remote_hosts, parse_size, parse_timeout, PluginLevel, ALLOWED_HOSTS_ENV, LEVEL_ENV, MAX_MEMORY_ENV, MAX_TIMEOUT_ENV, REMOTE_HOSTS_ENV,
+};
 use zhang_server::routes::plugin_router::{PluginSettings, MAX_BODY_ENV, MAX_CONCURRENCY_ENV};
 use zhang_server::ServeConfig;
 
@@ -91,8 +93,10 @@ pub struct ServerOpts {
 
     /// what plugins may do: `off` (none is loaded), `read` (they run and change nothing, the default) or `write` (they
     /// may write to the ledger where their `plugin` directive grants it), or set it via env ZHANG_PLUGINS.
-    /// ZHANG_PLUGIN_ALLOWED_HOSTS (host patterns, comma separated, `*` for any; none by default), ZHANG_PLUGIN_MAX_TIMEOUT
-    /// (`30s` by default) and ZHANG_PLUGIN_MAX_MEMORY bound what a `plugin` directive can grant
+    /// ZHANG_PLUGIN_ALLOWED_HOSTS (host patterns, comma separated, `*` for any; none by default),
+    /// ZHANG_PLUGIN_REMOTE_HOSTS (host patterns for downloading pinned `https://` plugins on cache miss; `*` by
+    /// default, `none` or empty for offline cache-only mode), ZHANG_PLUGIN_MAX_TIMEOUT (`30s` by default) and
+    /// ZHANG_PLUGIN_MAX_MEMORY bound what a `plugin` directive can grant
     #[clap(long, value_name = "off|read|write")]
     pub plugins: Option<PluginLevel>,
 }
@@ -110,7 +114,7 @@ impl Opts {
                 let auth_credential = opts.auth.or(std::env::var("ZHANG_AUTH").ok()).filter(|it| it.contains(':'));
                 let passkey_secret = opts.passkey.or_else(|| env_value("ZHANG_PASSKEY")).filter(|it| !it.is_empty());
                 // a limit the operator set but mistyped stops the server, rather than running without it
-                let plugins = plugin_settings(opts.plugins, env_value)?;
+                let plugins = plugin_settings(opts.plugins, |name| std::env::var(name).ok())?;
                 let result = zhang_server::serve(
                     ServeConfig {
                         path: opts.path,
@@ -181,11 +185,14 @@ fn env_value(name: &str) -> Option<String> {
 }
 
 /// What plugins may use: the level `level` the `--plugins` flag gives, else `ZHANG_PLUGINS`, and the rest from the
-/// environment `env` reads. `ZHANG_PLUGIN_ALLOWED_HOSTS` is host patterns separated by commas,
-/// `ZHANG_PLUGIN_MAX_TIMEOUT` a timeout as the `timeout` meta writes it (`30s`), `ZHANG_PLUGIN_MAX_MEMORY` and
-/// `ZHANG_PLUGIN_MAX_BODY` sizes (`256MiB`), `ZHANG_PLUGIN_MAX_CONCURRENCY` a whole number above zero. A variable that is
-/// not set keeps the default; one that is set to something else is an error naming it.
-fn plugin_settings(level: Option<PluginLevel>, env: impl Fn(&str) -> Option<String>) -> Result<PluginSettings, String> {
+/// environment `raw_env` reads. `ZHANG_PLUGIN_ALLOWED_HOSTS` is host patterns separated by commas,
+/// `ZHANG_PLUGIN_REMOTE_HOSTS` controls which public HTTPS hosts may serve pinned remote plugins on cache miss (`*`
+/// by default, `none` or empty for offline cache-only mode), `ZHANG_PLUGIN_MAX_TIMEOUT` is a timeout as the `timeout`
+/// meta writes it (`30s`), `ZHANG_PLUGIN_MAX_MEMORY` and `ZHANG_PLUGIN_MAX_BODY` are sizes (`256MiB`), and
+/// `ZHANG_PLUGIN_MAX_CONCURRENCY` is a whole number above zero. A variable that is not set keeps the default; one that
+/// is set to something invalid is an error naming it.
+fn plugin_settings(level: Option<PluginLevel>, raw_env: impl Fn(&str) -> Option<String>) -> Result<PluginSettings, String> {
+    let env = |name: &str| raw_env(name).filter(|it| !it.trim().is_empty());
     let size = |name: &str| env(name).map(|value| parse_size(&value).map_err(|e| format!("{name}: {e}"))).transpose();
     let mut settings = PluginSettings::default();
     match level {
@@ -198,6 +205,9 @@ fn plugin_settings(level: Option<PluginLevel>, env: impl Fn(&str) -> Option<Stri
     }
     if let Some(value) = env(ALLOWED_HOSTS_ENV) {
         settings.policy.allowed_hosts = parse_hosts(&value);
+    }
+    if let Some(value) = raw_env(REMOTE_HOSTS_ENV) {
+        settings.policy.remote_hosts = parse_remote_hosts(&value).map_err(|e| format!("{REMOTE_HOSTS_ENV}: {e}"))?;
     }
     if let Some(value) = env(MAX_TIMEOUT_ENV) {
         settings.policy.max_timeout = parse_timeout(&value).ok_or_else(|| {
@@ -484,6 +494,7 @@ mod test {
                 policy: PluginPolicy {
                     level: PluginLevel::Write,
                     allowed_hosts: vec!["api.example.com".to_owned(), "*.rates.example".to_owned()],
+                    remote_hosts: zhang_core::plugin_policy::RemoteHostsPolicy::Any,
                     max_timeout: std::time::Duration::from_secs(120),
                     max_memory: 64 * MIB,
                 },
@@ -975,3 +986,7 @@ mod test {
         assert!(cookie.is_some_and(|it| it.starts_with("zhang_session=")));
     }
 }
+
+#[cfg(test)]
+#[path = "remote_hosts_tests.rs"]
+mod remote_hosts_tests;

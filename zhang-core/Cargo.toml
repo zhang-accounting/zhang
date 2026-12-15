@@ -12,6 +12,8 @@ default = ["iana-time-zone"]
 wasm = []
 plugin_runtime = ["extism", "dep:wasmtime", "dep:cap-std", "dep:libc", "dep:glob", "dep:ureq", "dep:url", "zhang-shared/http"]
 openapi = ["dep:gotcha_core", "zhang-ast/openapi"]
+# internal test-only hook feature for offline loopback TLS + redirect integration tests; disabled in production builds
+test_remote_hooks = ["plugin_runtime"]
 
 [dependencies]
 zhang-ast = { version = "0.3", path = "../zhang-ast" }

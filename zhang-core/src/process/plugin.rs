@@ -77,6 +77,10 @@ pub(crate) fn register(plugin: &Plugin, ledger: &mut Ledger, span: &SpanInfo) ->
             let bundled = crate::plugin::bundled::BundledPlugin::lookup(module).transpose()?;
             let parsed = match bundled {
                 Some(bundled) => bundled.module(module)?,
+                None if crate::plugin::remote::is_remote_module(module) => {
+                    let local_root = ledger.data_source.local_root(&ledger.entry.0);
+                    crate::plugin::remote::load_directive_module(plugin, &ledger.plugin_policy, local_root.as_deref())?
+                }
                 None => {
                     let path = module_path(&ledger.entry.0, module)?;
                     crate::plugin::lua::PluginModule::parse(module, || ledger.data_source.get(path).map_err(|error| module_error(module, error)))?

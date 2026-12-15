@@ -41,6 +41,11 @@ pub const LEVEL_ENV: &str = "ZHANG_PLUGINS";
 /// the environment variable setting [`PluginPolicy::allowed_hosts`], host patterns separated by commas
 pub const ALLOWED_HOSTS_ENV: &str = "ZHANG_PLUGIN_ALLOWED_HOSTS";
 
+/// the environment variable setting [`PluginPolicy::remote_hosts`]: `*` (default) allows any public HTTPS host for
+/// pinned remote plugins, `none` (or empty) enforces offline cache-only loading, or a comma-separated list of host
+/// patterns allowed on the initial URL and every redirect hop
+pub const REMOTE_HOSTS_ENV: &str = "ZHANG_PLUGIN_REMOTE_HOSTS";
+
 /// the environment variable setting [`PluginPolicy::max_timeout`]
 pub const MAX_TIMEOUT_ENV: &str = "ZHANG_PLUGIN_MAX_TIMEOUT";
 
@@ -88,6 +93,47 @@ impl Display for PluginLevel {
     }
 }
 
+/// Which remote HTTPS hosts zhang may fetch pinned (`sha256`) plugin modules from on a cache miss,
+/// configured by [`REMOTE_HOSTS_ENV`]. Independent of [`PluginPolicy::allowed_hosts`], which bounds HTTP requests
+/// made by plugins at runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RemoteHostsPolicy {
+    /// Any public HTTPS host (default, or `*`).
+    #[default]
+    Any,
+    /// Never connect to the network on a cache miss (`none` or empty): cached plugins still load offline.
+    None,
+    /// Only hosts matching at least one of these lower-case host patterns (initial URL and every redirect hop).
+    AllowList(Vec<String>),
+}
+
+impl RemoteHostsPolicy {
+    /// Whether network fetches for remote plugins are completely disabled (cache hits still load offline).
+    pub fn is_offline(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Whether `host` is permitted by this remote download policy.
+    #[cfg(feature = "plugin_runtime")]
+    pub fn allows_host(&self, host: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::None => false,
+            Self::AllowList(patterns) => patterns.iter().any(|pattern| crate::plugin::capabilities::host_allowed(pattern, host)),
+        }
+    }
+}
+
+impl Display for RemoteHostsPolicy {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Any => f.write_str("any public HTTPS host"),
+            Self::None => f.write_str("no remote host (offline)"),
+            Self::AllowList(patterns) => f.write_str(&patterns.join(", ")),
+        }
+    }
+}
+
 /// What the operator lets every plugin use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginPolicy {
@@ -98,6 +144,9 @@ pub struct PluginPolicy {
     /// `allowed_hosts` and these allow it. Empty, the default, means no plugin has any network. Whatever they allow,
     /// a request never goes to a private, loopback, link-local or otherwise non-public address
     pub allowed_hosts: Vec<String>,
+    /// Which public HTTPS hosts zhang may download pinned (`sha256`) remote plugins from when the local cache misses.
+    /// Separate from [`PluginPolicy::allowed_hosts`].
+    pub remote_hosts: RemoteHostsPolicy,
     /// the longest one call into a plugin may run, whatever its `timeout` meta asks for; a shorter `timeout` counts
     pub max_timeout: Duration,
     /// the most memory, in bytes, one instance of a plugin may use; an allocation beyond it fails the call, as an
@@ -106,11 +155,12 @@ pub struct PluginPolicy {
 }
 
 impl Default for PluginPolicy {
-    /// read-only, no network, 30 seconds and 256 MiB
+    /// read-only, no plugin runtime network, any public HTTPS host for pinned remote plugins, 30 seconds and 256 MiB
     fn default() -> Self {
         PluginPolicy {
             level: PluginLevel::default(),
             allowed_hosts: vec![],
+            remote_hosts: RemoteHostsPolicy::default(),
             max_timeout: DEFAULT_MAX_TIMEOUT,
             max_memory: DEFAULT_MAX_MEMORY,
         }
@@ -125,6 +175,7 @@ impl PluginPolicy {
         PluginPolicy {
             level: PluginLevel::Write,
             allowed_hosts: vec!["*".to_owned()],
+            remote_hosts: RemoteHostsPolicy::Any,
             max_timeout: LONGEST_TIMEOUT,
             max_memory: DEFAULT_MAX_MEMORY,
         }
@@ -164,12 +215,13 @@ impl Display for PluginPolicy {
         };
         write!(
             f,
-            "plugins {} ({LEVEL_ENV}), may reach {hosts} ({ALLOWED_HOSTS_ENV}), run for at most {:?} a call ({MAX_TIMEOUT_ENV}) and use at most {} of memory per instance ({MAX_MEMORY_ENV})",
+            "plugins {} ({LEVEL_ENV}), may reach {hosts} ({ALLOWED_HOSTS_ENV}), may fetch remote plugins from {} ({REMOTE_HOSTS_ENV}), run for at most {:?} a call ({MAX_TIMEOUT_ENV}) and use at most {} of memory per instance ({MAX_MEMORY_ENV})",
             match self.level {
                 PluginLevel::Off => "are off",
                 PluginLevel::Read => "run read-only",
                 PluginLevel::Write => "run and may write where their directive allows it",
             },
+            self.remote_hosts,
             self.max_timeout,
             Size(self.max_memory)
         )
@@ -179,6 +231,26 @@ impl Display for PluginPolicy {
 /// The host patterns of [`ALLOWED_HOSTS_ENV`]: separated by commas, each trimmed and lower-cased, empty ones left out
 pub fn parse_hosts(text: &str) -> Vec<String> {
     text.split(',').map(|it| it.trim().to_ascii_lowercase()).filter(|it| !it.is_empty()).collect()
+}
+
+/// Parse [`REMOTE_HOSTS_ENV`] into a [`RemoteHostsPolicy`]: empty or `"none"` (case-insensitive) means offline
+/// (`RemoteHostsPolicy::None`), `"*"` allows any public HTTPS host (`RemoteHostsPolicy::Any`), and any other
+/// comma-separated list restricts remote downloads (and redirect hops) to those host patterns.
+pub fn parse_remote_hosts(text: &str) -> Result<RemoteHostsPolicy, String> {
+    let items = parse_hosts(text);
+    if items.is_empty() {
+        return Ok(RemoteHostsPolicy::None);
+    }
+    if items.iter().any(|it| it == "none") {
+        return match items.len() {
+            1 => Ok(RemoteHostsPolicy::None),
+            _ => Err(format!("{text:?} cannot combine `none` with other hosts")),
+        };
+    }
+    if items.iter().any(|it| it == "*") {
+        return Ok(RemoteHostsPolicy::Any);
+    }
+    Ok(RemoteHostsPolicy::AllowList(items))
 }
 
 /// A timeout, as a `timeout` meta and [`MAX_TIMEOUT_ENV`] write it: whole seconds, or a whole number with a unit `ms`,
