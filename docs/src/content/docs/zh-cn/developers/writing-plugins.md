@@ -633,4 +633,4 @@ fn route(request: Request) -> Result<Response, Error> {
 | `zhang_write_preview`、`zhang_write_commit`、`capabilities` 导出函数、`allowed_writes`、`zhang.allowed_writes` | 0.3.0 |
 | `Analyzer` 类型（`manifest`、`analyze`）、`zhang_convert`、Lua 分析器、`zhang.max_memory` | 0.3.0 |
 | `WriteKind::Price`（`allowed_writes: "price"`、`PriceWrite`） | 0.3.1 |
-| `zhang.host_version`、`zhang.supported_writes` | 0.3.1 之后的新版本（待发布） |
+| `zhang.host_version`、`zhang.supported_writes` | 0.3.2 |

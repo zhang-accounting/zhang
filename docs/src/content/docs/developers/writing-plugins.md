@@ -778,4 +778,4 @@ Where they work:
 | `zhang_write_preview`, `zhang_write_commit`, the `capabilities` export, `allowed_writes`, `zhang.allowed_writes` | 0.3.0 |
 | the `Analyzer` type (`manifest`, `analyze`), `zhang_convert`, analyzers in Lua, `zhang.max_memory` | 0.3.0 |
 | `WriteKind::Price` (`allowed_writes: "price"`, `PriceWrite`) | 0.3.1 |
-| `zhang.host_version`, `zhang.supported_writes` | unreleased (after 0.3.1) |
+| `zhang.host_version`, `zhang.supported_writes` | 0.3.2 |

@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-15
+
+> **Note on release tracks:** Zhang core (`v0.3.2`, binaries and `docker.io/kilerd/zhang` images) and the official
+> `zhang-mcp` plugin (released independently via `mcp-v*` tags such as `mcp-v0.4.0`; see `plugins/mcp/CHANGELOG.md`)
+> now follow separate release tracks and version numbers. Zhang binaries still bundle `plugins/mcp/mcp.lua` for the
+> built-in `plugin "zhang:mcp"` directive.
+
+### Added
+
+- **SHA-256-pinned HTTPS remote plugins with persistent cache**: `plugin` directives can now load remote `.lua` and
+  `.wasm` modules over `https://` when pinned with a `sha256` digest, using hop-by-hop SSRF-hardened redirect downloads,
+  a content-addressed persistent cache (`<cache_root>/remote/`) with fail-closed integrity re-verification and bounded
+  eviction (128 MiB / 64 files), and an operator download allowlist via `ZHANG_PLUGIN_REMOTE_HOSTS` (#934)
+- **CLI plugin management (`zhang plugin install` & `zhang plugin fetch`)**: new subcommands to install, upgrade
+  in-place, and pre-fetch SHA-256-pinned remote plugins across local and OpenDAL-backed ledgers (`fs`, `s3`, `web-dav`,
+  `github`), with `--sha256` / `--checksums` verification, span-preserving directive updates across included files, and
+  `--offline` / `--force` cache controls (#935)
+- **Host compatibility config keys for plugins**: Zhang now injects `zhang.host_version` and `zhang.supported_writes`
+  into plugin configuration so standalone plugins can check host version and write capability support (#933)
+
+### Changed
+
+- **Decoupled `zhang-mcp` release track**: `plugins/mcp/mcp.lua` is now versioned and released independently under
+  `mcp-v*` tags (with `SHA256SUMS` and `plugins/mcp/CHANGELOG.md`) instead of sharing Zhang's core version number
+  (#933)
+- **Remote plugin download policy (`ZHANG_PLUGIN_REMOTE_HOSTS`)**: leaving `ZHANG_PLUGIN_REMOTE_HOSTS` unset or setting
+  it to `*` allows downloading SHA-256-pinned plugins from public HTTPS hosts by default; setting
+  `ZHANG_PLUGIN_REMOTE_HOSTS=""` (empty string) or `none` explicitly enforces fail-closed offline mode (no remote
+  downloads; cached plugins still load) (#934)
+- **Rust API (`zhang-core`)**: `PluginPolicy` adds a new public field `pub remote_hosts: RemoteHostsPolicy`. External
+  Rust code that constructs `PluginPolicy` using a struct literal will fail to compile and must supply `remote_hosts` or
+  use `PluginPolicy::default()` / `PluginPolicy::unrestricted()` (#934)
+
 ## [0.3.1] - 2026-12-14
 
 ### Added
@@ -2108,6 +2141,7 @@ The other commits since 0.2.0 are refactors, tests, CI and dependency updates wi
 - Remove filter condition
 - Remove useless in-memory options and configs store
 
+[0.3.2]: https://github.com/zhang-accounting/zhang/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/zhang-accounting/zhang/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/zhang-accounting/zhang/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/zhang-accounting/zhang/compare/v0.1.10...v0.2.0
