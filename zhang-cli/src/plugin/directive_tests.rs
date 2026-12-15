@@ -183,6 +183,88 @@ fn in_place_upgrade_inserts_missing_sha256_and_deduplicates_duplicate_sha256() {
 }
 
 #[test]
+fn matches_remote_plugin_requires_same_origin_and_non_version_path_segments() {
+    // Positive: same host (case-insensitive / default :443), matching path segments with versioned release segment
+    assert!(matches_remote_plugin(
+        "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua",
+        "https://GITHUB.COM:443/zhang-accounting/zhang/releases/download/mcp-v0.4.1/zhang-mcp-0.4.1.lua"
+    ));
+    assert!(matches_remote_plugin(
+        "https://example.com/releases/0.4.0/zhang-mcp-0.4.0.lua",
+        "https://example.com/releases/0.4.1/zhang-mcp-0.4.1.lua"
+    ));
+    assert!(matches_remote_plugin("https://example.com/v1/mcp.lua", "https://example.com/v2/mcp.lua"));
+
+    // Negative: different host must never upgrade in place
+    assert!(!matches_remote_plugin(
+        "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua",
+        "https://evil.example.com/zhang-accounting/zhang/releases/download/mcp-v0.4.1/zhang-mcp-0.4.1.lua"
+    ));
+    // Negative: different port must never upgrade in place
+    assert!(!matches_remote_plugin("https://example.com/v1/mcp.lua", "https://example.com:8443/v2/mcp.lua"));
+    // Negative: same host, different owner
+    assert!(!matches_remote_plugin(
+        "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua",
+        "https://github.com/other-org/zhang/releases/download/mcp-v0.4.1/zhang-mcp-0.4.1.lua"
+    ));
+    // Negative: same host and owner, different repository
+    assert!(!matches_remote_plugin(
+        "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua",
+        "https://github.com/zhang-accounting/other-repo/releases/download/mcp-v0.4.1/zhang-mcp-0.4.1.lua"
+    ));
+    // Negative: different non-version prefix on versioned path segment
+    assert!(!matches_remote_plugin(
+        "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua",
+        "https://github.com/zhang-accounting/zhang/releases/download/other-v0.4.1/zhang-mcp-0.4.1.lua"
+    ));
+    // Negative: different path depth
+    assert!(!matches_remote_plugin(
+        "https://example.com/v0.4.0/zhang-mcp-0.4.0.lua",
+        "https://example.com/releases/v0.4.1/zhang-mcp-0.4.1.lua"
+    ));
+}
+
+#[test]
+fn in_place_upgrade_works_in_beancount_dialect_preserving_comments_and_meta() {
+    let old_sha = Sha256Digest::from_bytes(b"bean-old");
+    let new_sha = Sha256Digest::from_bytes(b"bean-new");
+    let old_url = "https://example.com/releases/v0.4.0/zhang-mcp-0.4.0.lua";
+    let new_url = "https://example.com/releases/v0.4.1/zhang-mcp-0.4.1.lua";
+
+    let raw = format!(
+        "; beancount ledger\noption \"features.plugin\" \"true\"\n\n\
+         plugin \"{}\" ; remote mcp\n\
+         \x20\x20timeout: \"15s\"\n\
+         \x20\x20sha256: \"{}\"\n\
+         \x20\x20allowed_writes: \"transaction\"\n\n\
+         1970-01-01 open Assets:Cash CNY\n",
+        old_url, old_sha
+    );
+    let ft = FileText::new(raw);
+    let directives = parse_beancount(&ft.text);
+    let (updated, outcome) = apply_plugin_install(&ft, &directives, "main.bean", new_url, &new_sha, Dialect::Beancount).unwrap();
+    assert_eq!(
+        outcome,
+        EditOutcome::Updated {
+            previous_url: old_url.to_owned()
+        }
+    );
+    assert_eq!(
+        updated.text,
+        format!(
+            "; beancount ledger\noption \"features.plugin\" \"true\"\n\n\
+             plugin \"{}\" ; remote mcp\n\
+             \x20\x20timeout: \"15s\"\n\
+             \x20\x20sha256: \"{}\"\n\
+             \x20\x20allowed_writes: \"transaction\"\n\n\
+             1970-01-01 open Assets:Cash CNY\n",
+            new_url, new_sha
+        )
+    );
+    parse_beancount(&updated.text);
+}
+
+#[test]
 fn ambiguous_matching_directives_are_rejected_without_editing() {
     let sha = Sha256Digest::from_bytes(b"v2");
     let content = format!(

@@ -160,7 +160,8 @@ impl RemoteCache {
         let CacheRoot::Ready { root, .. } = &self.root else {
             return Ok(None);
         };
-        let remote_dir = root.join(REMOTE_CACHE_SUBDIR);
+        let resolved_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let remote_dir = resolved_root.join(REMOTE_CACHE_SUBDIR);
         let dir_meta = match std::fs::symlink_metadata(&remote_dir) {
             Ok(meta) => meta,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),

@@ -62,7 +62,9 @@ ZHANG_DATA_SOURCE=s3 zhang plugin install \
   .
 ```
 
-Or write the directive by hand (do **not** keep `plugin "zhang:mcp"` alongside it: both register the `zhang-mcp` route):
+If your ledger previously declared `plugin "zhang:mcp"`, remove that directive after switching to the remote release so both do not conflict on the `zhang-mcp` router name.
+
+Or write the directive by hand (again, do **not** keep `plugin "zhang:mcp"` alongside it):
 
 ```zhang
 plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"

@@ -150,7 +150,7 @@ Manage SHA-256 pinned remote HTTPS plugins and their local disk cache across loc
 # Download, verify, warm the local cache, and print a ready-to-paste directive snippet
 zhang plugin install <HTTPS-URL> [--sha256 <HEX>] [--checksums <HTTPS-URL>]
 
-# Download, verify, warm the cache, and append or idempotently upgrade the directive in a ledger
+# Download, verify, warm the cache, and upgrade a unique matching directive in place (across `include`d files) or append to the entry file
 zhang plugin install <HTTPS-URL> <PATH> [-e <FILE>] [--source <SOURCE>] [--sha256 <HEX>] [--checksums <HTTPS-URL>]
 
 # Pre-warm, verify offline, or force-repair cached remote plugins declared across a ledger (including `include`d files)
@@ -164,7 +164,7 @@ zhang plugin fetch [PATH] [-e <FILE>] [--source <SOURCE>] [--offline | --force]
 | `--source <SOURCE>` | `ZHANG_DATA_SOURCE` | `fs` | Data source backend: `fs`, `s3`, `web-dav`, or `github`. Uses the same `ZHANG_S3_*`, `ZHANG_WEBDAV_*`, and `ZHANG_GITHUB_*` variables as `zhang serve`. |
 | `--sha256 <HEX>` | | none | Expected 64-character hex SHA-256 digest (`install` only); fails without writing cache or editing the ledger on mismatch. |
 | `--checksums <HTTPS-URL>` | | none | HTTPS URL of a `SHA256SUMS` file (`install` only), fetched through the same SSRF and `ZHANG_PLUGIN_REMOTE_HOSTS` checks and matched by plugin filename. |
-| `--offline` | | off | (`fetch` only) Make zero network requests and exit non-zero if any declared remote plugin is missing or corrupted in cache. |
+| `--offline` | | off | (`fetch` only) Do not download remote plugins (remote storage backends still read ledger files), and exit non-zero if any declared remote plugin is missing or corrupted in cache. |
 | `--force` | | off | (`fetch` only) Re-download all declared remote plugins, verify each against its pinned `sha256`, and atomically overwrite the local cache (use to repair a corrupted entry). |
 
 Both subcommands honor `ZHANG_PLUGIN_CACHE_DIR` and `ZHANG_PLUGIN_REMOTE_HOSTS`.

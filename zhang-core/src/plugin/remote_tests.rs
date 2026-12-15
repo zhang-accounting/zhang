@@ -350,6 +350,19 @@ fn directive_validation_enforces_https_no_credentials_extension_and_single_sha25
     let parsed = Url::parse("https://user:pass@example.com/a.lua?sig=secret#part").unwrap();
     assert_eq!(redact_url(&parsed), "https://example.com/a.lua");
     assert_eq!(redact_raw_url("https://user:pass@bad host/a.lua?sig=secret"), "https://bad host/a.lua");
+
+    for bad_ws in [
+        " https://example.com/a.lua",
+        "https://example.com/a.lua ",
+        "https://example.com/a\tb.lua",
+        "https://example.com/a\nb.lua",
+        "https://example.com/a\x00b.lua",
+    ] {
+        assert!(
+            matches!(RemotePluginSpec::validate_url(bad_ws), Err(RemotePluginError::InvalidUrl { .. })),
+            "URL with whitespace or control chars must be rejected: {bad_ws:?}"
+        );
+    }
 }
 
 #[test]
@@ -1077,8 +1090,14 @@ fn validate_module_bytes_fetch_remote_bytes_and_strict_cache_persistence() {
     assert!(matches!(verify_cached_plugin(&spec, None), Err(RemotePluginError::CacheCorrupted { .. })));
 
     let written = persist_remote_plugin(&digest, RemoteModuleKind::Lua, content, None).expect("atomic overwrite repairs cache");
-    assert_eq!(written, entry);
-    assert_eq!(verify_cached_plugin(&spec, None).unwrap(), Some(entry));
+    let canonical_entry = entry.canonicalize().expect("canonicalize cache entry");
+    assert_eq!(written.canonicalize().expect("canonicalize written"), canonical_entry);
+    assert_eq!(
+        verify_cached_plugin(&spec, None)
+            .unwrap()
+            .map(|p| p.canonicalize().expect("canonicalize verified")),
+        Some(canonical_entry)
+    );
 
     // Disabled cache fails persist_remote_plugin explicitly
     let _disabled = set_thread_hooks(RemoteTestHooks {

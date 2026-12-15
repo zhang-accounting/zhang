@@ -67,7 +67,7 @@ pub struct FetchOpts {
     #[clap(long)]
     pub source: Option<FileSystem>,
 
-    /// Verify that every remote plugin is already cached with a matching SHA-256 without network access
+    /// Verify that every remote plugin is already cached with a matching SHA-256 without downloading remote plugins
     #[clap(long, conflicts_with = "force")]
     pub offline: bool,
 
@@ -108,14 +108,17 @@ pub enum PluginCliError {
         filename: String,
     },
 
-    #[error("entry file `{endpoint}` contains {count} matching remote plugin directives ({matches}); refusing to edit ambiguously")]
-    AmbiguousPluginDirective { endpoint: String, count: usize, matches: String },
+    #[error("ledger contains {count} matching remote plugin directives ({matches}); refusing to edit ambiguously")]
+    AmbiguousPluginDirective { count: usize, matches: String },
 
     #[error("cannot safely edit plugin directive in `{endpoint}`: {detail}")]
     DirectiveEditFailed { endpoint: String, detail: String },
 
     #[error("ledger entry file `{endpoint}` was not found")]
     EntryFileNotFound { endpoint: String },
+
+    #[error("failed to write output: {0}")]
+    Io(#[from] std::io::Error),
 
     #[error("cannot specify both --offline and --force")]
     ConflictingFetchFlags,

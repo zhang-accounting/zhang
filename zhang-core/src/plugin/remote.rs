@@ -182,8 +182,14 @@ pub struct RemotePluginSpec {
     pub sha256: Sha256Digest,
 }
 
-/// Validate that `raw` is a credential-free `https://` URL with a host.
+/// Validate that `raw` is a credential-free `https://` URL with a host and no whitespace or control characters.
 pub fn validate_https_url(raw: &str) -> Result<Url, RemotePluginError> {
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(RemotePluginError::InvalidUrl {
+            url: redact_raw_url(raw),
+            detail: "URL must not contain whitespace or control characters".to_owned(),
+        });
+    }
     let url = Url::parse(raw).map_err(|e| RemotePluginError::InvalidUrl {
         url: redact_raw_url(raw),
         detail: e.to_string(),

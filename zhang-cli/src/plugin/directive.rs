@@ -1,13 +1,20 @@
 //! Span-preserving remote `plugin` directive formatting, matching, and idempotent in-place editing.
 
 use zhang_ast::{Directive, Spanned};
-use zhang_core::data_source::FileText;
+use zhang_core::data_source::{slashed, FileText};
 use zhang_core::data_type::Dialect;
-use zhang_core::plugin::remote::{is_remote_module, redact_raw_url, Sha256Digest, SHA256_META_KEY};
+use zhang_core::plugin::remote::{is_remote_module, redact_raw_url, Sha256Digest, Url, SHA256_META_KEY};
 use zhang_core::utils::string_::{quote_as, QuoteStyle};
 
 use crate::plugin::checksums::url_filename;
 use crate::plugin::PluginCliError;
+
+/// A remote `plugin` directive located in a loaded ledger file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedPluginDirective {
+    pub file: String,
+    pub module: String,
+}
 
 /// Result of editing a ledger entry file for `zhang plugin install`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,14 +47,75 @@ pub fn canonical_plugin_stem(raw_url: &str) -> Option<(String, String)> {
 }
 
 /// Whether an existing remote plugin URL matches `target_url` for safe in-place upgrades.
+///
+/// Exact URLs always match. Otherwise, both URLs must share the same scheme, host, port, and path depth,
+/// every non-final path segment must either match verbatim or be a version-like segment with the same prefix
+/// (such as `v0.4.0` -> `v0.4.1` or `mcp-v0.4.0` -> `mcp-v0.4.1`), and the final filename must resolve to
+/// the same canonical `(plugin_stem, extension)`. This prevents cross-host or cross-repository plugins from
+/// overwriting an existing directive and inheriting its granted capabilities.
 pub fn matches_remote_plugin(existing_url: &str, target_url: &str) -> bool {
     if existing_url == target_url {
         return true;
+    }
+    let (Ok(existing), Ok(target)) = (Url::parse(existing_url), Url::parse(target_url)) else {
+        return false;
+    };
+    if !existing.scheme().eq_ignore_ascii_case(target.scheme()) {
+        return false;
+    }
+    let (Some(existing_host), Some(target_host)) = (existing.host_str(), target.host_str()) else {
+        return false;
+    };
+    if !existing_host.eq_ignore_ascii_case(target_host) {
+        return false;
+    }
+    if existing.port_or_known_default() != target.port_or_known_default() {
+        return false;
+    }
+    let existing_segs: Vec<&str> = existing.path().trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let target_segs: Vec<&str> = target.path().trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    if existing_segs.is_empty() || existing_segs.len() != target_segs.len() {
+        return false;
+    }
+    let parent_count = existing_segs.len() - 1;
+    if !existing_segs[..parent_count]
+        .iter()
+        .zip(&target_segs[..parent_count])
+        .all(|(a, b)| path_segments_match(a, b))
+    {
+        return false;
     }
     match (canonical_plugin_stem(existing_url), canonical_plugin_stem(target_url)) {
         (Some(existing_key), Some(target_key)) => existing_key == target_key,
         _ => false,
     }
+}
+
+/// Find all remote `plugin` directives across `directives` (entry and included files) matching `target_url`.
+pub fn find_matching_plugins(directives: &[Spanned<Directive>], default_file: &str, target_url: &str) -> Vec<MatchedPluginDirective> {
+    directives
+        .iter()
+        .filter_map(|spanned| match &spanned.data {
+            Directive::Plugin(plugin) => {
+                let module = plugin.module.as_str();
+                if is_remote_module(module) && matches_remote_plugin(module, target_url) {
+                    let file = spanned
+                        .span
+                        .filename
+                        .as_ref()
+                        .map(|path| slashed(path))
+                        .unwrap_or_else(|| default_file.to_owned());
+                    Some(MatchedPluginDirective {
+                        file,
+                        module: module.to_owned(),
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Update an existing unique matching remote `plugin` directive in place (preserving comments, indentation,
@@ -104,9 +172,12 @@ pub fn apply_plugin_install(
             ))
         }
         many => {
-            let urls = many.iter().map(|(_, url)| redact_raw_url(url)).collect::<Vec<_>>().join(", ");
+            let urls = many
+                .iter()
+                .map(|(_, url)| format!("{}: {}", endpoint, redact_raw_url(url)))
+                .collect::<Vec<_>>()
+                .join(", ");
             Err(PluginCliError::AmbiguousPluginDirective {
-                endpoint: endpoint.to_owned(),
                 count: many.len(),
                 matches: urls,
             })
@@ -147,13 +218,30 @@ fn append_directive_text(existing: &str, directive_text: &str, eol: &str) -> Str
     out
 }
 
-fn strip_version_suffix(stem: &str) -> &str {
-    for (idx, byte) in stem.bytes().enumerate() {
-        if idx > 0 && matches!(byte, b'-' | b'_') && is_version_suffix(&stem[idx + 1..]) {
-            return &stem[..idx];
+fn path_segments_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if is_version_suffix(a) && is_version_suffix(b) {
+        return true;
+    }
+    match (split_versioned_segment(a), split_versioned_segment(b)) {
+        (Some(prefix_a), Some(prefix_b)) => prefix_a.eq_ignore_ascii_case(prefix_b),
+        _ => false,
+    }
+}
+
+fn split_versioned_segment(segment: &str) -> Option<&str> {
+    for (idx, byte) in segment.bytes().enumerate() {
+        if idx > 0 && matches!(byte, b'-' | b'_') && is_version_suffix(&segment[idx + 1..]) {
+            return Some(&segment[..idx]);
         }
     }
-    stem
+    None
+}
+
+fn strip_version_suffix(stem: &str) -> &str {
+    split_versioned_segment(stem).unwrap_or(stem)
 }
 
 fn is_version_suffix(suffix: &str) -> bool {

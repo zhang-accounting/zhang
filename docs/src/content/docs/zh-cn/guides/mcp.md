@@ -58,7 +58,9 @@ ZHANG_DATA_SOURCE=s3 zhang plugin install \
   .
 ```
 
-也可以手动填写指令（**不要**与 `plugin "zhang:mcp"` 并存：两者路由名均为 `zhang-mcp`）：
+如果账本中原先声明了 `plugin "zhang:mcp"`，安装远程发布版后请将其移除，避免两者因同为 `zhang-mcp` 路由名而冲突。
+
+也可以手动填写指令（同样**不要**与 `plugin "zhang:mcp"` 并存）：
 
 ```zhang
 plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"
