@@ -42,7 +42,25 @@ MCP 端点是 `POST <你的张记账地址>/api/plugins/zhang-mcp/mcp`，例如 
 
 #### 方式 A：通过 HTTPS URL 锁哈希直接引用独立发布版
 
-填写 `mcp-v<version>` Release 中的脚本 URL 与 `SHA256SUMS` 里的 SHA-256 摘要（**不要**与 `plugin "zhang:mcp"` 并存：两者路由名均为 `zhang-mcp`）：
+直接用 `zhang plugin install` 安装或原地升级 `mcp-v<version>` 独立发布版（自动按该 Release 的 `SHA256SUMS` 校验、预热本地缓存，并在原地升级时完整保留原有的 `timeout`、`allowed_origins`、`allowed_writes` 等元数据）：
+
+```shell
+# 本地账本（省略 /path/to/ledger 时只向标准输出打印可直接粘贴的指令片段）
+zhang plugin install \
+  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua \
+  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/SHA256SUMS \
+  /path/to/ledger
+
+# 远端存储账本（S3/R2、WebDAV 或 GitHub），复用与 `zhang serve` 相同的 ZHANG_DATA_SOURCE / ZHANG_* 环境变量
+ZHANG_DATA_SOURCE=s3 zhang plugin install \
+  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua \
+  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/SHA256SUMS \
+  .
+```
+
+如果账本中原先声明了 `plugin "zhang:mcp"`，安装远程发布版后请将其移除，避免两者因同为 `zhang-mcp` 路由名而冲突。
+
+也可以手动填写指令（同样**不要**与 `plugin "zhang:mcp"` 并存）：
 
 ```zhang
 plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"
@@ -50,7 +68,7 @@ plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/z
   timeout: "20s"
 ```
 
-张记账会在下载时核验 SHA-256，并将脚本持久化缓存到 `<cache_root>/remote/<sha256>.lua`，后续重启和重载均可离线生效。升级或回滚只需修改账本中的 URL 与 `sha256`。可通过 `ZHANG_PLUGIN_REMOTE_HOSTS` 约束下载主机或开启纯离线模式（见[远程 HTTPS 插件](/zh-cn/reference/directives/plugin/#远程-https-插件)）。
+张记账会在下载时核验 SHA-256，并将脚本持久化缓存到 `<cache_root>/remote/<sha256>.lua`，后续重启和重载均可离线生效。后续升级可再次运行 `zhang plugin install <新URL> --checksums <新SHA256SUMS> <账本路径>` 原地替换；也可用 `zhang plugin fetch [--offline | --force] [账本路径]` 预热、离线验收或修复缓存。可通过 `ZHANG_PLUGIN_REMOTE_HOSTS` 约束下载主机或开启纯离线模式（见[远程 HTTPS 插件](/zh-cn/reference/directives/plugin/#远程-https-插件)）。
 
 #### 方式 B：从 `zhang:mcp` 切换到账本内的 `plugins/mcp.lua`
 

@@ -13,9 +13,11 @@ build = "build.rs"
 default = ["mimalloc"]
 # the allocator of the binary (`src/allocator.rs`); without it, the system's
 mimalloc = ["dep:mimalloc"]
+# internal test-only hook feature for offline loopback TLS + redirect CLI tests; disabled in production builds
+test_remote_hooks = ["zhang-core/test_remote_hooks"]
 
 [dependencies]
-zhang-core = { version = "0.3", path = "../zhang-core" }
+zhang-core = { version = "0.3", path = "../zhang-core", features = ["plugin_runtime"] }
 zhang-ast = { version = "0.3", path = "../zhang-ast" }
 zhang-server = { version = "0.3", path = "../zhang-server" }
 beancount = { version = "0.3", path = "../extensions/beancount" }
@@ -27,6 +29,7 @@ log = { workspace = true }
 http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 openssl = { workspace = true }
 
 env_logger = "0.11"

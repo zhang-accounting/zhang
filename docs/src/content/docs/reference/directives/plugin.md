@@ -109,6 +109,11 @@ plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/z
 - **Reloading.** Updating the URL and `sha256` in your ledger triggers a reload and updates the ledger fingerprint.
   `plugin_seed` keeps the directive's URL as written, while download errors, logs, and Lua script names strip
   `?query` and `#fragment`.
+- **CLI helpers (`zhang plugin`).** Use `zhang plugin install <URL> [PATH]` (with optional `--sha256`, `--checksums`,
+  `-e/--endpoint`, and `--source` / `ZHANG_DATA_SOURCE`) to verify, cache, and print or idempotently update a remote
+  plugin directive across local (`fs`) and remote (`s3`, `web-dav`, `github`) ledgers. Use
+  `zhang plugin fetch [--offline | --force] [PATH]` to scan the ledger and all `include`d files to pre-warm, verify
+  offline, or force-repair corrupted cache entries (see [`zhang plugin`](/getting-started/installation/#zhang-plugin)).
 
 ## Capabilities
 

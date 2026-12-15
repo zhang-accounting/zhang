@@ -10,7 +10,8 @@ use log::{info, LevelFilter};
 use self_update::{UpdateStrategy, VersionStatus};
 use tokio::task::spawn_blocking;
 use zhang_core::plugin_policy::{
-    parse_hosts, parse_remote_hosts, parse_size, parse_timeout, PluginLevel, ALLOWED_HOSTS_ENV, LEVEL_ENV, MAX_MEMORY_ENV, MAX_TIMEOUT_ENV, REMOTE_HOSTS_ENV,
+    parse_hosts, parse_remote_hosts, parse_size, parse_timeout, PluginLevel, RemoteHostsPolicy, ALLOWED_HOSTS_ENV, LEVEL_ENV, MAX_MEMORY_ENV, MAX_TIMEOUT_ENV,
+    REMOTE_HOSTS_ENV,
 };
 use zhang_server::routes::plugin_router::{PluginSettings, MAX_BODY_ENV, MAX_CONCURRENCY_ENV};
 use zhang_server::ServeConfig;
@@ -19,6 +20,7 @@ use crate::opendal::OpendalDataSource;
 
 mod allocator;
 pub mod opendal;
+pub mod plugin;
 
 #[derive(Parser, Debug)]
 // the release version (`.build_version`, written by the release workflow; see build.rs), the one `zhang update` and
@@ -33,6 +35,9 @@ pub enum Opts {
         #[clap(short, long)]
         verbose: bool,
     },
+
+    /// install or fetch pinned HTTPS remote plugins
+    Plugin(plugin::PluginOpts),
 }
 
 #[derive(Debug, Clone, PartialEq, clap::ValueEnum)]
@@ -44,14 +49,22 @@ pub enum FileSystem {
 }
 
 impl FileSystem {
-    fn from_env() -> Option<FileSystem> {
-        match std::env::var("ZHANG_DATA_SOURCE").as_deref() {
-            Ok("fs") => Some(FileSystem::Fs),
-            Ok("web-dav") => Some(FileSystem::WebDav),
-            Ok("github") => Some(FileSystem::Github),
-            Ok("s3") => Some(FileSystem::S3),
+    fn from_env_with(env: impl Fn(&str) -> Option<String>) -> Option<FileSystem> {
+        match env("ZHANG_DATA_SOURCE").as_deref() {
+            Some("fs") => Some(FileSystem::Fs),
+            Some("web-dav") => Some(FileSystem::WebDav),
+            Some("github") => Some(FileSystem::Github),
+            Some("s3") => Some(FileSystem::S3),
             _ => None,
         }
+    }
+
+    pub(crate) fn resolve(explicit: Option<FileSystem>, env: impl Fn(&str) -> Option<String>) -> FileSystem {
+        explicit.or_else(|| Self::from_env_with(env)).unwrap_or(FileSystem::Fs)
+    }
+
+    fn from_env() -> Option<FileSystem> {
+        Self::from_env_with(|name| std::env::var(name).ok())
     }
 }
 
@@ -175,7 +188,16 @@ impl Opts {
                     Err(e) => Err(format!("fail to update: {e}").into()),
                 }
             }
+            Opts::Plugin(opts) => plugin::run(opts).await.map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
         }
+    }
+}
+
+/// Resolve `ZHANG_PLUGIN_REMOTE_HOSTS` from `raw_env`, distinguishing unset (`*`) from empty string (`none`).
+pub(crate) fn resolve_remote_hosts(raw_env: impl Fn(&str) -> Option<String>) -> Result<RemoteHostsPolicy, String> {
+    match raw_env(REMOTE_HOSTS_ENV) {
+        Some(value) => parse_remote_hosts(&value).map_err(|e| format!("{}: {}", REMOTE_HOSTS_ENV, e)),
+        None => Ok(RemoteHostsPolicy::Any),
     }
 }
 
@@ -206,9 +228,7 @@ fn plugin_settings(level: Option<PluginLevel>, raw_env: impl Fn(&str) -> Option<
     if let Some(value) = env(ALLOWED_HOSTS_ENV) {
         settings.policy.allowed_hosts = parse_hosts(&value);
     }
-    if let Some(value) = raw_env(REMOTE_HOSTS_ENV) {
-        settings.policy.remote_hosts = parse_remote_hosts(&value).map_err(|e| format!("{REMOTE_HOSTS_ENV}: {e}"))?;
-    }
+    settings.policy.remote_hosts = resolve_remote_hosts(&raw_env)?;
     if let Some(value) = env(MAX_TIMEOUT_ENV) {
         settings.policy.max_timeout = parse_timeout(&value).ok_or_else(|| {
             format!("{MAX_TIMEOUT_ENV}: {value:?} is not a timeout: write whole seconds, or a whole number with a unit ms, s, m or h, at most 24h")
@@ -383,10 +403,13 @@ fn main() -> ExitCode {
     // the runtime `#[tokio::main]` builds, shut down with a deadline: dropped, it would wait for the blocking work still
     // running however long it takes, past the grace of a stop
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("the tokio runtime");
+    let print_completed = !matches!(opts, Opts::Plugin(_));
     let code = runtime.block_on(async {
         match opts.run(stop_signal()).await {
             Ok(()) => {
-                println!("operation completed");
+                if print_completed {
+                    println!("operation completed");
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => {

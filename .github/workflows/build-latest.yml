@@ -131,6 +131,10 @@ jobs:
             others) cargo nextest run -E 'not (package(zhang-query) | package(zhang-server))' ;;
             *) cargo nextest run -E "package($GROUP)" ;;
           esac
+      # Run offline loopback TLS + redirect integration tests gated behind `test_remote_hooks`.
+      - name: Run remote plugin integration tests (test_remote_hooks)
+        if: matrix.group == 'others' || matrix.group == 'all'
+        run: cargo nextest run --features zhang-core/test_remote_hooks,zhang/test_remote_hooks -E '(package(zhang-core) & test(remote)) | (package(zhang) & test(plugin))'
       # nextest does not run doctests
       - name: Run doctests
         if: matrix.group == 'others' || matrix.group == 'all'

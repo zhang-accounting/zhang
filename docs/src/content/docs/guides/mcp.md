@@ -46,8 +46,25 @@ customize the script.
 
 #### Option A: Pin a standalone release over HTTPS
 
-Declare the release asset URL together with its SHA-256 checksum from the `mcp-v<version>` release's `SHA256SUMS` (do
-**not** keep `plugin "zhang:mcp"` alongside it: both register the `zhang-mcp` route):
+Install and pin a standalone `mcp-v<version>` release directly with `zhang plugin install` (verify against the release's `SHA256SUMS` automatically, warm the local cache, and append or idempotently upgrade the directive while preserving `timeout`, `allowed_origins`, and `allowed_writes`):
+
+```shell
+# Local ledger (omit /path/to/ledger to print a ready-to-paste directive snippet instead)
+zhang plugin install \
+  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua \
+  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/SHA256SUMS \
+  /path/to/ledger
+
+# Remote storage (S3/R2, WebDAV, or GitHub) using the same ZHANG_DATA_SOURCE / ZHANG_* variables as `zhang serve`
+ZHANG_DATA_SOURCE=s3 zhang plugin install \
+  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua \
+  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/SHA256SUMS \
+  .
+```
+
+If your ledger previously declared `plugin "zhang:mcp"`, remove that directive after switching to the remote release so both do not conflict on the `zhang-mcp` router name.
+
+Or write the directive by hand (again, do **not** keep `plugin "zhang:mcp"` alongside it):
 
 ```zhang
 plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"
@@ -56,8 +73,9 @@ plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/z
 ```
 
 Zhang verifies the SHA-256 on download and caches the script under `<cache_root>/remote/<sha256>.lua` so restarts and
-reloads work offline. Upgrading or rolling back is a single edit to the URL and `sha256` in your ledger. Control
-allowed download hosts or enforce offline cache-only mode with `ZHANG_PLUGIN_REMOTE_HOSTS` (see
+reloads work offline. Run `zhang plugin install <new-url> --checksums <new-sums> <path>` to upgrade in place, or
+`zhang plugin fetch [--offline | --force] [path]` to pre-warm, verify offline, or repair the cache. Control allowed
+download hosts or enforce offline cache-only mode with `ZHANG_PLUGIN_REMOTE_HOSTS` (see
 [Remote HTTPS plugins](/reference/directives/plugin/#remote-https-plugins)).
 
 #### Option B: Switch from `zhang:mcp` to `plugins/mcp.lua`

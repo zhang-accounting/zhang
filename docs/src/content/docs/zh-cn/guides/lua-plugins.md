@@ -38,7 +38,7 @@ end
 return M
 ```
 
-`GET /api/plugins/food/` 返回 JSON，`GET /api/plugins/food/?format=text` 返回账户名列表。在 `zhang serve` 下编辑 `plugins/food.lua` 会重新加载账本，和编辑 wasm 模块一样。你也可以直接通过带 `sha256` 校验的 `https://` URL 加载远程 `.lua` 脚本（自动持久化缓存，支持离线重载）；见[远程 HTTPS 插件](/zh-cn/reference/directives/plugin/#远程-https-插件)。
+`GET /api/plugins/food/` 返回 JSON，`GET /api/plugins/food/?format=text` 返回账户名列表。在 `zhang serve` 下编辑 `plugins/food.lua` 会重新加载账本，和编辑 wasm 模块一样。你也可以直接通过带 `sha256` 校验的 `https://` URL 加载远程 `.lua` 脚本（自动持久化缓存，支持离线重载），并用 `zhang plugin install` 与 `zhang plugin fetch` 安装、升级或预热缓存；见[远程 HTTPS 插件](/zh-cn/reference/directives/plugin/#远程-https-插件)。
 
 ## 模块表
 

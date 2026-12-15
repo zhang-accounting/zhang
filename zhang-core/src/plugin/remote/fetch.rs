@@ -81,10 +81,11 @@ impl<'a> RemoteFetcher<'a> {
         let mut current = initial_url.clone();
 
         for hop in 0..=MAX_REDIRECTS {
-            let remaining = self.remaining_budget(deadline, &current)?;
-            let port = self.validate_hop(&current, hop)?;
-            let checked = self.resolve_and_check(&current, port, remaining)?;
-            let remaining = self.remaining_budget(deadline, &current)?;
+            let url_label = hop_url_label(initial_url, &current, hop);
+            let remaining = self.remaining_budget(deadline, &url_label)?;
+            let port = self.validate_hop(&current, hop, &url_label)?;
+            let checked = self.resolve_and_check(&current, port, remaining, &url_label)?;
+            let remaining = self.remaining_budget(deadline, &url_label)?;
             let agent = self.build_agent(checked, remaining);
 
             let request = ureq::http::Request::builder()
@@ -94,7 +95,7 @@ impl<'a> RemoteFetcher<'a> {
                 .header("User-Agent", concat!("zhang/", env!("CARGO_PKG_VERSION")))
                 .body(())
                 .map_err(|e| RemotePluginError::Network {
-                    url: redact_url(&current),
+                    url: url_label.clone(),
                     detail: sanitize_error_text(&e.to_string()),
                 })?;
 
@@ -102,13 +103,13 @@ impl<'a> RemoteFetcher<'a> {
                 Ok(response) => response,
                 Err(ureq::Error::Timeout(_)) => {
                     return Err(RemotePluginError::Timeout {
-                        url: redact_url(&current),
+                        url: url_label,
                         timeout_secs: self.timeout.as_secs_f64(),
                     });
                 }
                 Err(error) => {
                     return Err(RemotePluginError::Network {
-                        url: redact_url(&current),
+                        url: url_label,
                         detail: sanitize_error_text(&error.to_string()),
                     });
                 }
@@ -123,16 +124,13 @@ impl<'a> RemoteFetcher<'a> {
                             max_redirects: MAX_REDIRECTS,
                         });
                     }
-                    current = resolve_redirect_target(&current, &response)?;
+                    current = resolve_redirect_target(&current, &response, &url_label)?;
                 }
                 200 => {
-                    return self.read_and_hash(response, &current, max_bytes, deadline, expected);
+                    return self.read_and_hash(response, &url_label, max_bytes, deadline, expected);
                 }
                 _ => {
-                    return Err(RemotePluginError::HttpStatus {
-                        url: redact_url(&current),
-                        status,
-                    });
+                    return Err(RemotePluginError::HttpStatus { url: url_label, status });
                 }
             }
         }
@@ -143,56 +141,56 @@ impl<'a> RemoteFetcher<'a> {
         })
     }
 
-    fn remaining_budget(&self, deadline: Instant, url: &Url) -> Result<Duration, RemotePluginError> {
+    fn remaining_budget(&self, deadline: Instant, url_label: &str) -> Result<Duration, RemotePluginError> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(RemotePluginError::Timeout {
-                url: redact_url(url),
+                url: url_label.to_owned(),
                 timeout_secs: self.timeout.as_secs_f64(),
             });
         }
         Ok(remaining)
     }
 
-    fn validate_hop(&self, url: &Url, hop: usize) -> Result<u16, RemotePluginError> {
+    fn validate_hop(&self, url: &Url, hop: usize, url_label: &str) -> Result<u16, RemotePluginError> {
         if url.scheme() != "https" {
             return Err(RemotePluginError::UnsupportedScheme {
-                url: redact_url(url),
+                url: url_label.to_owned(),
                 scheme: url.scheme().to_owned(),
             });
         }
         if !url.username().is_empty() || url.password().is_some() {
-            return Err(RemotePluginError::CredentialsForbidden { url: redact_url(url) });
+            return Err(RemotePluginError::CredentialsForbidden { url: url_label.to_owned() });
         }
         let host = url.host_str().ok_or_else(|| RemotePluginError::InvalidUrl {
-            url: redact_url(url),
+            url: url_label.to_owned(),
             detail: "URL has no host".to_owned(),
         })?;
         if self.remote_hosts.is_offline() {
-            return Err(RemotePluginError::OfflineCacheMiss { url: redact_url(url) });
+            return Err(RemotePluginError::OfflineCacheMiss { url: url_label.to_owned() });
         }
         if !self.remote_hosts.allows_host(host) {
             return Err(RemotePluginError::RemoteHostDenied {
-                url: redact_url(url),
+                url: url_label.to_owned(),
                 host: host.to_owned(),
                 redirect_hop: (hop > 0).then_some(hop),
             });
         }
         url.port_or_known_default().ok_or_else(|| RemotePluginError::InvalidUrl {
-            url: redact_url(url),
+            url: url_label.to_owned(),
             detail: "URL has no port".to_owned(),
         })
     }
 
-    fn resolve_and_check(&self, url: &Url, port: u16, remaining: Duration) -> Result<Vec<SocketAddr>, RemotePluginError> {
+    fn resolve_and_check(&self, url: &Url, port: u16, remaining: Duration, url_label: &str) -> Result<Vec<SocketAddr>, RemotePluginError> {
         let host_str = url.host_str().unwrap_or_default();
         let (resolved, named) = match url.host() {
             Some(Host::Ipv4(ip)) => (vec![SocketAddr::new(IpAddr::V4(ip), port)], false),
             Some(Host::Ipv6(ip)) => (vec![SocketAddr::new(IpAddr::V6(ip), port)], false),
-            Some(Host::Domain(domain)) => (self.resolve_domain(domain, port, remaining, url)?, true),
+            Some(Host::Domain(domain)) => (self.resolve_domain(domain, port, remaining, url_label)?, true),
             None => {
                 return Err(RemotePluginError::InvalidUrl {
-                    url: redact_url(url),
+                    url: url_label.to_owned(),
                     detail: "URL has no host".to_owned(),
                 });
             }
@@ -200,7 +198,7 @@ impl<'a> RemoteFetcher<'a> {
 
         if resolved.is_empty() {
             return Err(RemotePluginError::DnsFailed {
-                url: redact_url(url),
+                url: url_label.to_owned(),
                 detail: format!("{host_str} resolved to no addresses"),
             });
         }
@@ -215,24 +213,33 @@ impl<'a> RemoteFetcher<'a> {
                 true => format!("{host_str} resolves to non-public address(es): {}", blocked.join(", ")),
                 false => format!("{host_str} is not a public address"),
             };
-            return Err(RemotePluginError::NonPublicAddress { url: redact_url(url), detail });
+            return Err(RemotePluginError::NonPublicAddress {
+                url: url_label.to_owned(),
+                detail,
+            });
         }
         Ok(resolved)
     }
 
-    fn resolve_domain(&self, domain: &str, port: u16, remaining: Duration, url: &Url) -> Result<Vec<SocketAddr>, RemotePluginError> {
+    fn resolve_domain(&self, domain: &str, port: u16, remaining: Duration, url_label: &str) -> Result<Vec<SocketAddr>, RemotePluginError> {
         #[cfg(any(test, feature = "test_remote_hooks"))]
         if let Some(resolver) = &self.test_resolver {
-            return resolver(domain, port).map_err(|detail| RemotePluginError::DnsFailed { url: redact_url(url), detail });
+            return resolver(domain, port).map_err(|detail| RemotePluginError::DnsFailed {
+                url: url_label.to_owned(),
+                detail,
+            });
         }
         net::resolve(domain, port, Some(remaining), &self.lookup_identity).map_err(|detail| {
             if detail == "timeout" {
                 RemotePluginError::Timeout {
-                    url: redact_url(url),
+                    url: url_label.to_owned(),
                     timeout_secs: self.timeout.as_secs_f64(),
                 }
             } else {
-                RemotePluginError::DnsFailed { url: redact_url(url), detail }
+                RemotePluginError::DnsFailed {
+                    url: url_label.to_owned(),
+                    detail,
+                }
             }
         })
     }
@@ -257,7 +264,7 @@ impl<'a> RemoteFetcher<'a> {
     }
 
     fn read_and_hash(
-        &self, response: ureq::http::Response<ureq::Body>, url: &Url, max_bytes: u64, deadline: Instant, expected: Option<&Sha256Digest>,
+        &self, response: ureq::http::Response<ureq::Body>, url_label: &str, max_bytes: u64, deadline: Instant, expected: Option<&Sha256Digest>,
     ) -> Result<(Vec<u8>, Sha256Digest), RemotePluginError> {
         if let Some(declared) = response
             .headers()
@@ -267,7 +274,7 @@ impl<'a> RemoteFetcher<'a> {
         {
             if declared > max_bytes {
                 return Err(RemotePluginError::TooLarge {
-                    url: redact_url(url),
+                    url: url_label.to_owned(),
                     max_bytes,
                 });
             }
@@ -281,7 +288,7 @@ impl<'a> RemoteFetcher<'a> {
         loop {
             if Instant::now() > deadline {
                 return Err(RemotePluginError::Timeout {
-                    url: redact_url(url),
+                    url: url_label.to_owned(),
                     timeout_secs: self.timeout.as_secs_f64(),
                 });
             }
@@ -290,20 +297,20 @@ impl<'a> RemoteFetcher<'a> {
                 Ok(n) => n,
                 Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                     return Err(RemotePluginError::Timeout {
-                        url: redact_url(url),
+                        url: url_label.to_owned(),
                         timeout_secs: self.timeout.as_secs_f64(),
                     });
                 }
                 Err(error) => {
                     return Err(RemotePluginError::Network {
-                        url: redact_url(url),
+                        url: url_label.to_owned(),
                         detail: sanitize_error_text(&error.to_string()),
                     });
                 }
             };
             if (bytes.len() as u64).saturating_add(read as u64) > max_bytes {
                 return Err(RemotePluginError::TooLarge {
-                    url: redact_url(url),
+                    url: url_label.to_owned(),
                     max_bytes,
                 });
             }
@@ -317,7 +324,7 @@ impl<'a> RemoteFetcher<'a> {
         if let Some(expected) = expected {
             if actual != *expected {
                 return Err(RemotePluginError::HashMismatch {
-                    url: redact_url(url),
+                    url: url_label.to_owned(),
                     expected: expected.to_hex(),
                     actual: actual.to_hex(),
                 });
@@ -327,30 +334,44 @@ impl<'a> RemoteFetcher<'a> {
     }
 }
 
-fn resolve_redirect_target(current: &Url, response: &ureq::http::Response<ureq::Body>) -> Result<Url, RemotePluginError> {
+/// Format a redacted URL label that preserves the original directive URL across redirects.
+fn hop_url_label(initial_url: &Url, current: &Url, hop: usize) -> String {
+    let initial = redact_url(initial_url);
+    if hop == 0 {
+        return initial;
+    }
+    let target = redact_url(current);
+    if initial == target {
+        initial
+    } else {
+        format!("{initial} (redirected to {target})")
+    }
+}
+
+fn resolve_redirect_target(current: &Url, response: &ureq::http::Response<ureq::Body>, url_label: &str) -> Result<Url, RemotePluginError> {
     let location = response
         .headers()
         .get(ureq::http::header::LOCATION)
         .ok_or_else(|| RemotePluginError::InvalidRedirect {
-            url: redact_url(current),
+            url: url_label.to_owned(),
             detail: "redirect response is missing a Location header".to_owned(),
         })?
         .to_str()
         .map_err(|_| RemotePluginError::InvalidRedirect {
-            url: redact_url(current),
+            url: url_label.to_owned(),
             detail: "Location header is not valid ASCII/UTF-8".to_owned(),
         })?
         .trim();
 
     if location.is_empty() {
         return Err(RemotePluginError::InvalidRedirect {
-            url: redact_url(current),
+            url: url_label.to_owned(),
             detail: "Location header is empty".to_owned(),
         });
     }
 
     current.join(location).map_err(|e| RemotePluginError::InvalidRedirect {
-        url: redact_url(current),
+        url: url_label.to_owned(),
         detail: format!("cannot resolve Location {}: {e}", redact_raw_url(location)),
     })
 }

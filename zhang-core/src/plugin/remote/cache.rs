@@ -152,10 +152,16 @@ impl RemoteCache {
     /// Returns `Ok(Some(bytes))` on a verified hit, `Ok(None)` on a miss (or disabled/unavailable cache), and
     /// `Err(RemotePluginError::CacheCorrupted)` if an entry exists on disk but fails integrity checks.
     pub(crate) fn read_verified(&self, digest: &Sha256Digest, kind: RemoteModuleKind) -> Result<Option<Vec<u8>>, RemotePluginError> {
+        Ok(self.read_verified_with_path(digest, kind)?.map(|(_, bytes)| bytes))
+    }
+
+    /// Read a cached module, verify its size and SHA-256 against `digest`, and return its path alongside the bytes.
+    pub(crate) fn read_verified_with_path(&self, digest: &Sha256Digest, kind: RemoteModuleKind) -> Result<Option<(PathBuf, Vec<u8>)>, RemotePluginError> {
         let CacheRoot::Ready { root, .. } = &self.root else {
             return Ok(None);
         };
-        let remote_dir = root.join(REMOTE_CACHE_SUBDIR);
+        let resolved_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let remote_dir = resolved_root.join(REMOTE_CACHE_SUBDIR);
         let dir_meta = match std::fs::symlink_metadata(&remote_dir) {
             Ok(meta) => meta,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -212,7 +218,7 @@ impl RemoteCache {
                 detail: format!("SHA-256 mismatch (expected {digest}, found {actual})"),
             });
         }
-        Ok(Some(bytes))
+        Ok(Some((path, bytes)))
     }
 
     /// Atomically persist verified bytes into `<cache_root>/remote/<sha256>.<ext>` and enforce capacity limits.
@@ -235,7 +241,23 @@ impl RemoteCache {
         }
     }
 
-    fn write_entry(&self, root: &Path, explicit_env: bool, digest: &Sha256Digest, kind: RemoteModuleKind, bytes: &[u8]) -> Result<(), String> {
+    /// Atomically persist verified bytes into `<cache_root>/remote/<sha256>.<ext>` and fail if the cache is
+    /// disabled, unavailable, or unwritable (for explicit CLI install/fetch commands).
+    pub(crate) fn write_and_evict_strict(&self, digest: &Sha256Digest, kind: RemoteModuleKind, bytes: &[u8]) -> Result<PathBuf, RemotePluginError> {
+        match &self.root {
+            CacheRoot::Disabled => Err(RemotePluginError::CacheWriteFailed {
+                detail: format!("remote plugin cache is disabled ({CACHE_DIR_ENV} is empty)"),
+            }),
+            CacheRoot::Unavailable(reason) => Err(RemotePluginError::CacheWriteFailed {
+                detail: format!("remote plugin cache is unavailable: {reason}"),
+            }),
+            CacheRoot::Ready { root, explicit_env } => self
+                .write_entry(root, *explicit_env, digest, kind, bytes)
+                .map_err(|detail| RemotePluginError::CacheWriteFailed { detail }),
+        }
+    }
+
+    fn write_entry(&self, root: &Path, explicit_env: bool, digest: &Sha256Digest, kind: RemoteModuleKind, bytes: &[u8]) -> Result<PathBuf, String> {
         let remote_dir = self.ensure_remote_dir(root, explicit_env)?;
         let final_path = remote_dir.join(format!("{digest}.{}", kind.extension()));
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -264,7 +286,7 @@ impl RemoteCache {
         if let Err(reason) = evict_oldest(&remote_dir, &final_path, self.limits) {
             warn!("remote plugin cache eviction in {} failed: {reason}", remote_dir.display());
         }
-        Ok(())
+        Ok(final_path)
     }
 
     fn ensure_remote_dir(&self, root: &Path, explicit_env: bool) -> Result<PathBuf, String> {

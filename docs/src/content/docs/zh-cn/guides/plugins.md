@@ -36,7 +36,7 @@ plugin "plugins/large_expense.wasm"
 - 插件按声明的顺序运行。声明两次的模块会运行两次。
 - 每次加载账本时，张记账都从账本的存储中读取每个本地模块，不保留副本。本地磁盘上的模块发生变化时，`zhang serve` 会重新加载账本。
 - 写成 `zhang:<name>` 的模块是内置在张记账中的插件，无需复制文件：`plugin "zhang:mcp"` 就是 [MCP 服务器](/zh-cn/guides/mcp/)。见[内置插件](/zh-cn/reference/directives/plugin/#内置插件)。
-- 写成 `https://` URL 并附带 `sha256` 元数据时，张记账会安全下载锁哈希的 `.lua` 或 `.wasm` 插件并缓存到 `<cache_root>/remote/<sha256>.<ext>`，后续启动与重载可完全离线运行。见[远程 HTTPS 插件](/zh-cn/reference/directives/plugin/#远程-https-插件)。
+- 写成 `https://` URL 并附带 `sha256` 元数据时，张记账会安全下载锁哈希的 `.lua` 或 `.wasm` 插件并缓存到 `<cache_root>/remote/<sha256>.<ext>`，后续启动与重载可完全离线运行。可使用 `zhang plugin install <URL> [PATH]` 下载校验（支持 `--sha256` / `--checksums`）、预热缓存并在本地或远端（`s3`、`web-dav`、`github`）账本中写入或原地升级指令，并使用 `zhang plugin fetch [--offline | --force] [PATH]` 批量预热、离线验收或修复缓存。见[远程 HTTPS 插件](/zh-cn/reference/directives/plugin/#远程-https-插件)。
 
 ## 插件能做什么
 

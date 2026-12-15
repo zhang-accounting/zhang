@@ -17,8 +17,8 @@ use zhang_ast::{Meta, Plugin, ZhangString};
 use super::cache::{CacheLimits, RemoteCache, MAX_CACHE_BYTES, MAX_CACHE_FILES, REMOTE_CACHE_SUBDIR};
 use super::hooks::{set_thread_hooks, CacheDirOverride, RemoteTestHooks};
 use super::{
-    fetch_remote_plugin, load_verified_bytes, redact_raw_url, redact_url, RemoteModuleKind, RemotePluginError, RemotePluginSpec, Sha256Digest,
-    MAX_REMOTE_LUA_BYTES, MAX_REMOTE_WASM_BYTES,
+    fetch_remote_bytes, fetch_remote_plugin, load_verified_bytes, persist_remote_plugin, redact_raw_url, redact_url, validate_module_bytes,
+    verify_cached_plugin, RemoteModuleKind, RemotePluginError, RemotePluginSpec, Sha256Digest, MAX_REMOTE_LUA_BYTES, MAX_REMOTE_WASM_BYTES,
 };
 use crate::clock::Clock;
 use crate::data_source::LocalFileSystemDataSource;
@@ -350,6 +350,19 @@ fn directive_validation_enforces_https_no_credentials_extension_and_single_sha25
     let parsed = Url::parse("https://user:pass@example.com/a.lua?sig=secret#part").unwrap();
     assert_eq!(redact_url(&parsed), "https://example.com/a.lua");
     assert_eq!(redact_raw_url("https://user:pass@bad host/a.lua?sig=secret"), "https://bad host/a.lua");
+
+    for bad_ws in [
+        " https://example.com/a.lua",
+        "https://example.com/a.lua ",
+        "https://example.com/a\tb.lua",
+        "https://example.com/a\nb.lua",
+        "https://example.com/a\x00b.lua",
+    ] {
+        assert!(
+            matches!(RemotePluginSpec::validate_url(bad_ws), Err(RemotePluginError::InvalidUrl { .. })),
+            "URL with whitespace or control chars must be rejected: {bad_ws:?}"
+        );
+    }
 }
 
 #[test]
@@ -975,4 +988,124 @@ fn edge_cases_initial_host_denied_empty_dns_sni_mismatch_and_shared_redirect_tim
         .unwrap_err();
         assert!(matches!(err, RemotePluginError::Timeout { .. }), "{err}");
     }
+}
+
+#[test]
+fn redirect_errors_and_hash_mismatch_preserve_original_redacted_directive_url() {
+    let body = minimal_lua("redir-err", "ok");
+    let wrong_sha = Sha256Digest::from_bytes(b"different");
+    let server = TestHttpsServer::start(json!({
+        "/orig-mismatch.lua": { "status": 302, "location": "https://cdn.example.test:{port}/asset.lua?sig=cdn-secret" },
+        "/asset.lua": { "status": 200, "body": body },
+        "/orig-denied.lua": { "status": 302, "location": "https://cdn.example.test:{port}/asset.lua?sig=cdn-secret" },
+        "/orig-http.lua": { "status": 302, "location": "http://cdn.example.test:{port}/asset.lua" },
+        "/orig-404.lua": { "status": 302, "location": "https://cdn.example.test:{port}/missing.lua?sig=cdn-secret" }
+    }));
+    let cache = tempdir().unwrap();
+    let _guard = set_thread_hooks(server.loopback_hooks(CacheDirOverride::Explicit(cache.path().to_path_buf())));
+    let port = server.port;
+
+    // Hash mismatch after 302 keeps original redacted directive URL and strips query secrets on both hops
+    let orig_mismatch = format!("https://origin.example.test:{port}/orig-mismatch.lua");
+    let err = fetch_remote_plugin(&format!("{orig_mismatch}?tok=orig-secret"), &RemoteHostsPolicy::Any, Some(&wrong_sha)).unwrap_err();
+    assert!(matches!(err, RemotePluginError::HashMismatch { .. }), "{err}");
+    let msg = err.to_string();
+    assert!(msg.contains(&orig_mismatch), "must keep original directive URL: {msg}");
+    assert!(msg.contains("cdn.example.test"), "must mention redirect target: {msg}");
+    assert!(!msg.contains("orig-secret") && !msg.contains("cdn-secret"), "query leaked: {msg}");
+
+    // RemoteHostDenied on redirect hop preserves original redacted directive URL
+    let orig_denied = format!("https://origin.example.test:{port}/orig-denied.lua");
+    let only_origin = RemoteHostsPolicy::AllowList(vec!["origin.example.test".to_owned()]);
+    let denied = fetch_remote_plugin(&format!("{orig_denied}?tok=orig-secret"), &only_origin, Some(&wrong_sha)).unwrap_err();
+    assert!(matches!(denied, RemotePluginError::RemoteHostDenied { redirect_hop: Some(1), .. }), "{denied}");
+    let denied_msg = denied.to_string();
+    assert!(denied_msg.contains(&orig_denied), "must keep original directive URL: {denied_msg}");
+    assert!(
+        !denied_msg.contains("orig-secret") && !denied_msg.contains("cdn-secret"),
+        "query leaked: {denied_msg}"
+    );
+
+    // Scheme downgrade on redirect hop preserves original redacted directive URL
+    let orig_http = format!("https://origin.example.test:{port}/orig-http.lua");
+    let downgrade = fetch_remote_plugin(&orig_http, &RemoteHostsPolicy::Any, Some(&wrong_sha)).unwrap_err();
+    assert!(matches!(downgrade, RemotePluginError::UnsupportedScheme { .. }), "{downgrade}");
+    assert!(downgrade.to_string().contains(&orig_http), "{downgrade}");
+
+    // Non-200 HTTP status on redirect hop preserves original redacted directive URL
+    let orig_404 = format!("https://origin.example.test:{port}/orig-404.lua");
+    let not_found = fetch_remote_plugin(&orig_404, &RemoteHostsPolicy::Any, Some(&wrong_sha)).unwrap_err();
+    assert!(matches!(not_found, RemotePluginError::HttpStatus { status: 404, .. }), "{not_found}");
+    assert!(not_found.to_string().contains(&orig_404), "{not_found}");
+}
+
+#[test]
+fn validate_module_bytes_fetch_remote_bytes_and_strict_cache_persistence() {
+    let lua_url = Url::parse("https://example.com/demo.lua").unwrap();
+    let wasm_url = Url::parse("https://example.com/demo.wasm").unwrap();
+
+    // Lua: valid UTF-8 accepted, invalid UTF-8 and oversized rejected
+    assert!(validate_module_bytes(RemoteModuleKind::Lua, &lua_url, b"return {}").is_ok());
+    let bad_utf8 = validate_module_bytes(RemoteModuleKind::Lua, &lua_url, &[0xff, 0xfe]).unwrap_err();
+    assert!(matches!(bad_utf8, RemotePluginError::InvalidModule { .. }), "{bad_utf8}");
+    let huge_lua = vec![b' '; MAX_REMOTE_LUA_BYTES as usize + 1];
+    assert!(matches!(
+        validate_module_bytes(RemoteModuleKind::Lua, &lua_url, &huge_lua),
+        Err(RemotePluginError::TooLarge { .. })
+    ));
+
+    // Wasm: `\0asm` magic accepted without instantiation, non-wasm bytes rejected
+    assert!(validate_module_bytes(RemoteModuleKind::Wasm, &wasm_url, b"\0asm\x01\0\0\0").is_ok());
+    let bad_wasm = validate_module_bytes(RemoteModuleKind::Wasm, &wasm_url, b"(module)").unwrap_err();
+    assert!(matches!(bad_wasm, RemotePluginError::InvalidModule { .. }), "{bad_wasm}");
+
+    // fetch_remote_bytes enforces HTTPS + SSRF for non-.lua/.wasm files such as SHA256SUMS
+    let server = TestHttpsServer::start(json!({
+        "/SHA256SUMS": { "status": 200, "body": "0123  demo.lua\n" }
+    }));
+    let cache = tempdir().unwrap();
+    let _guard = set_thread_hooks(server.loopback_hooks(CacheDirOverride::Explicit(cache.path().to_path_buf())));
+    let (bytes, _) = fetch_remote_bytes(
+        &format!("https://origin.example.test:{}/SHA256SUMS", server.port),
+        &RemoteHostsPolicy::Any,
+        1024,
+    )
+    .expect("fetch SHA256SUMS");
+    assert_eq!(bytes, b"0123  demo.lua\n");
+    assert!(matches!(
+        fetch_remote_bytes("http://origin.example.test/SHA256SUMS", &RemoteHostsPolicy::Any, 1024),
+        Err(RemotePluginError::UnsupportedScheme { .. })
+    ));
+
+    // verify_cached_plugin & persist_remote_plugin: repair corrupted cache entry atomically
+    let content = b"return { name = 'repaired' }";
+    let digest = Sha256Digest::from_bytes(content);
+    let spec = RemotePluginSpec::from_directive(&directive("https://origin.example.test/repaired.lua", &[&digest.to_hex()])).unwrap();
+    assert_eq!(verify_cached_plugin(&spec, None).unwrap(), None);
+
+    let remote_dir = cache.path().join(REMOTE_CACHE_SUBDIR);
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let entry = remote_dir.join(format!("{digest}.lua"));
+    std::fs::write(&entry, b"corrupted").unwrap();
+    assert!(matches!(verify_cached_plugin(&spec, None), Err(RemotePluginError::CacheCorrupted { .. })));
+
+    let written = persist_remote_plugin(&digest, RemoteModuleKind::Lua, content, None).expect("atomic overwrite repairs cache");
+    let canonical_entry = entry.canonicalize().expect("canonicalize cache entry");
+    assert_eq!(written.canonicalize().expect("canonicalize written"), canonical_entry);
+    assert_eq!(
+        verify_cached_plugin(&spec, None)
+            .unwrap()
+            .map(|p| p.canonicalize().expect("canonicalize verified")),
+        Some(canonical_entry)
+    );
+
+    // Disabled cache fails persist_remote_plugin explicitly
+    let _disabled = set_thread_hooks(RemoteTestHooks {
+        cache_dir: Some(CacheDirOverride::Disabled),
+        ..RemoteTestHooks::default()
+    });
+    assert!(matches!(
+        persist_remote_plugin(&digest, RemoteModuleKind::Lua, content, None),
+        Err(RemotePluginError::CacheWriteFailed { .. })
+    ));
 }
