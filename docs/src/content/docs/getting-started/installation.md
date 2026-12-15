@@ -142,6 +142,33 @@ Other environment variables:
 
 When the ledger cannot be loaded at startup, for example because of a syntax error, or the port is already in use, `zhang serve` prints the reason on stderr and exits with code 1, so systemd, Docker and hosting platforms see a failed start. Problems in the books themselves, such as an unbalanced transaction, do not stop the server: they are listed in the web UI.
 
+## `zhang plugin`
+
+Manage SHA-256 pinned remote HTTPS plugins and their local disk cache across local (`fs`) and remote (`s3`, `web-dav`, `github`) ledgers:
+
+```shell
+# Download, verify, warm the local cache, and print a ready-to-paste directive snippet
+zhang plugin install <HTTPS-URL> [--sha256 <HEX>] [--checksums <HTTPS-URL>]
+
+# Download, verify, warm the cache, and append or idempotently upgrade the directive in a ledger
+zhang plugin install <HTTPS-URL> <PATH> [-e <FILE>] [--source <SOURCE>] [--sha256 <HEX>] [--checksums <HTTPS-URL>]
+
+# Pre-warm, verify offline, or force-repair cached remote plugins declared across a ledger (including `include`d files)
+zhang plugin fetch [PATH] [-e <FILE>] [--source <SOURCE>] [--offline | --force]
+```
+
+| Option | Environment variable | Default | Description |
+| --- | --- | --- | --- |
+| `<PATH>` | | optional | Ledger directory (ignored by `s3`, `web-dav` and `github`, which use their own root settings; pass `.` to edit a remote ledger with `install`). Omitting `<PATH>` on `install` prints the directive snippet to stdout without editing any ledger. |
+| `-e`, `--endpoint <FILE>` | | `main.zhang` | Entry ledger file relative to `<PATH>`. |
+| `--source <SOURCE>` | `ZHANG_DATA_SOURCE` | `fs` | Data source backend: `fs`, `s3`, `web-dav`, or `github`. Uses the same `ZHANG_S3_*`, `ZHANG_WEBDAV_*`, and `ZHANG_GITHUB_*` variables as `zhang serve`. |
+| `--sha256 <HEX>` | | none | Expected 64-character hex SHA-256 digest (`install` only); fails without writing cache or editing the ledger on mismatch. |
+| `--checksums <HTTPS-URL>` | | none | HTTPS URL of a `SHA256SUMS` file (`install` only), fetched through the same SSRF and `ZHANG_PLUGIN_REMOTE_HOSTS` checks and matched by plugin filename. |
+| `--offline` | | off | (`fetch` only) Make zero network requests and exit non-zero if any declared remote plugin is missing or corrupted in cache. |
+| `--force` | | off | (`fetch` only) Re-download all declared remote plugins, verify each against its pinned `sha256`, and atomically overwrite the local cache (use to repair a corrupted entry). |
+
+Both subcommands honor `ZHANG_PLUGIN_CACHE_DIR` and `ZHANG_PLUGIN_REMOTE_HOSTS`.
+
 ## Other commands
 
 - `zhang update` replaces the binary with the latest release for your platform, see [Upgrading](/deployment/upgrading/#release-binaries).

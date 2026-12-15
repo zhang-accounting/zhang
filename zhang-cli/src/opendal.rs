@@ -24,6 +24,13 @@ use crate::{FileSystem, ServerOpts};
 /// otherwise stall the load
 const PLUGIN_FILE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Location and backend selection of a ledger accessed through [`OpendalDataSource`].
+pub struct LedgerSource {
+    pub path: PathBuf,
+    pub endpoint: String,
+    pub file_system: FileSystem,
+}
+
 pub struct OpendalDataSource {
     operator: Operator,
     data_type: Box<dyn DataType<Carrier = String> + 'static + Send + Sync>,
@@ -195,17 +202,7 @@ impl DataSource for OpendalDataSource {
     /// owner and permissions, renamed over it, so a crash or a full disk mid-write never truncates the file. A remote
     /// service (an object store, a repository, a WebDAV share) replaces the whole object per write already
     fn save(&self, _ledger: &Ledger, path: String, content: &[u8]) -> ZhangResult<()> {
-        info!("[opendal] save content path={}", path);
-        if let Some(root) = &self.local_root {
-            // the service reads the path relative to its root, a leading `/` dropped; a path climbing out of the
-            // root names no file of the ledger
-            let within = normalize_relative(Path::new(path.trim().trim_start_matches('/')))
-                .ok_or_else(|| ZhangError::CustomError(format!("{path} is not in the ledger's directory")))?;
-            return save_file(&root.join(within), &path, content);
-        }
-        let (file, content) = (&path, content.to_vec());
-        self.blocking(None, |operator| async move { operator.write(file, content).await.map(drop) })
-            .map_err(|e| e.into_zhang_error(&path, Access::Write))
+        self.write_file(&path, content)
     }
 }
 
@@ -287,65 +284,46 @@ impl OpendalDataSource {
         })
     }
 
+    /// Write `content` to `path` within the ledger storage (atomic temp-file rename on local `fs`,
+    /// whole-object write on remote OpenDAL backends).
+    pub fn write_file(&self, path: &str, content: &[u8]) -> ZhangResult<()> {
+        info!("[opendal] save content path={}", path);
+        if let Some(root) = &self.local_root {
+            // the service reads the path relative to its root, a leading `/` dropped; a path climbing out of the
+            // root names no file of the ledger
+            let within = normalize_relative(Path::new(path.trim().trim_start_matches('/')))
+                .ok_or_else(|| ZhangError::CustomError(format!("{} is not in the ledger's directory", path)))?;
+            return save_file(&root.join(within), path, content);
+        }
+        let content = content.to_vec();
+        self.blocking(None, |operator| async move { operator.write(path, content).await.map(drop) })
+            .map_err(|e| e.into_zhang_error(path, Access::Write))
+    }
+
     /// The source `zhang serve` reads the ledger of `server_opts` from, through `source`: its files are read in the
     /// format of the main file ([`Dialect::of`]), and a main file whose extension tells no format is an error
     pub async fn from_env(source: FileSystem, server_opts: &mut ServerOpts) -> ZhangResult<OpendalDataSource> {
-        let dialect = Dialect::of(&server_opts.endpoint)?;
-        info!("detected ledger type: {}", dialect.name());
-        let mut local_root = None;
-        let operator = match source {
-            FileSystem::Fs => {
-                let builder = Fs::default().root(server_opts.path.to_string_lossy().to_string().as_str());
-                let operator = Operator::new(builder).unwrap();
-                local_root = Some(server_opts.path.canonicalize().unwrap_or_else(|_| server_opts.path.clone()));
-                operator
-            }
-            FileSystem::WebDav => {
-                let webdav_builder = Webdav::default().endpoint(&std::env::var("ZHANG_WEBDAV_ENDPOINT").expect("ZHANG_WEBDAV_ENDPOINT must be set"));
-                let webdav_root = std::env::var("ZHANG_WEBDAV_ROOT").expect("ZHANG_WEBDAV_ROOT must be set");
-                let webdav_builder = webdav_builder
-                    .root(&webdav_root)
-                    .username(std::env::var("ZHANG_WEBDAV_USERNAME").ok().as_deref().unwrap_or_default())
-                    .password(std::env::var("ZHANG_WEBDAV_PASSWORD").ok().as_deref().unwrap_or_default());
-                server_opts.path = PathBuf::from(&webdav_root);
-                Operator::new(webdav_builder).unwrap()
-            }
-            FileSystem::Github => {
-                let builder = Github::default()
-                    .root("/")
-                    .token(&std::env::var("ZHANG_GITHUB_TOKEN").expect("ZHANG_GITHUB_TOKEN must be set"))
-                    .owner(&std::env::var("ZHANG_GITHUB_USER").expect("ZHANG_GITHUB_USER must be set"))
-                    .repo(&std::env::var("ZHANG_GITHUB_REPO").expect("ZHANG_GITHUB_REPO must be set"));
-
-                Operator::new(builder).unwrap()
-            }
-            FileSystem::S3 => {
-                let mut builder = S3::default().bucket(&std::env::var("ZHANG_S3_BUCKET").expect("ZHANG_S3_BUCKET must be set"));
-                let s3_root = std::env::var("ZHANG_S3_ROOT").unwrap_or_else(|_| "/".to_string());
-                builder = builder.root(&s3_root);
-                // optional settings, fallback to opendal defaults and the standard AWS env/profile config
-                if let Ok(endpoint) = std::env::var("ZHANG_S3_ENDPOINT") {
-                    builder = builder.endpoint(&endpoint);
-                }
-                if let Ok(region) = std::env::var("ZHANG_S3_REGION") {
-                    builder = builder.region(&region);
-                }
-                if let Ok(access_key_id) = std::env::var("ZHANG_S3_ACCESS_KEY_ID") {
-                    builder = builder.access_key_id(&access_key_id);
-                }
-                if let Ok(secret_access_key) = std::env::var("ZHANG_S3_SECRET_ACCESS_KEY") {
-                    builder = builder.secret_access_key(&secret_access_key);
-                }
-                if let Ok(session_token) = std::env::var("ZHANG_S3_SESSION_TOKEN") {
-                    builder = builder.session_token(&session_token);
-                }
-                if matches!(std::env::var("ZHANG_S3_VIRTUAL_HOST_STYLE").as_deref(), Ok("true") | Ok("1")) {
-                    builder = builder.enable_virtual_host_style();
-                }
-                server_opts.path = PathBuf::from(&s3_root);
-                Operator::new(builder).expect("cannot build s3 operator, check your s3 configuration")
-            }
+        let mut location = LedgerSource {
+            path: server_opts.path.clone(),
+            endpoint: server_opts.endpoint.clone(),
+            file_system: source,
         };
+        let data_source = Self::open(&mut location)?;
+        server_opts.path = location.path;
+        Ok(data_source)
+    }
+
+    /// Open a ledger data source from process environment variables matching `source.file_system`.
+    pub fn open(source: &mut LedgerSource) -> ZhangResult<OpendalDataSource> {
+        Self::open_with_env(source, |name| std::env::var(name).ok())
+    }
+
+    /// Open a ledger data source using `env` for backend configuration variables (`ZHANG_S3_*`,
+    /// `ZHANG_WEBDAV_*`, `ZHANG_GITHUB_*`). Updates `source.path` to the backend root when remote.
+    pub fn open_with_env(source: &mut LedgerSource, env: impl Fn(&str) -> Option<String>) -> ZhangResult<OpendalDataSource> {
+        let dialect = Dialect::of(&source.endpoint)?;
+        info!("detected ledger type: {}", dialect.name());
+        let (operator, local_root) = build_operator(source, &env)?;
         let data_type: Box<dyn DataType<Carrier = String> + Send + Sync> = match dialect {
             Dialect::Zhang => Box::new(ZhangDataType {}),
             Dialect::Beancount => Box::new(Beancount {}),
@@ -355,6 +333,73 @@ impl OpendalDataSource {
             data_type,
             local_root,
         })
+    }
+}
+
+fn require_env(env: &impl Fn(&str) -> Option<String>, name: &str) -> ZhangResult<String> {
+    env(name)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ZhangError::CustomError(format!("{} must be set", name)))
+}
+
+fn build_operator(source: &mut LedgerSource, env: &impl Fn(&str) -> Option<String>) -> ZhangResult<(Operator, Option<PathBuf>)> {
+    match source.file_system {
+        FileSystem::Fs => {
+            let root_str = source.path.to_string_lossy().into_owned();
+            let builder = Fs::default().root(&root_str);
+            let operator =
+                Operator::new(builder).map_err(|e| ZhangError::CustomError(format!("cannot build fs operator for {}: {}", source.path.display(), e)))?;
+            let local_root = Some(source.path.canonicalize().unwrap_or_else(|_| source.path.clone()));
+            Ok((operator, local_root))
+        }
+        FileSystem::WebDav => {
+            let endpoint = require_env(env, "ZHANG_WEBDAV_ENDPOINT")?;
+            let webdav_root = require_env(env, "ZHANG_WEBDAV_ROOT")?;
+            let username = env("ZHANG_WEBDAV_USERNAME").unwrap_or_default();
+            let password = env("ZHANG_WEBDAV_PASSWORD").unwrap_or_default();
+            let builder = Webdav::default().endpoint(&endpoint).root(&webdav_root).username(&username).password(&password);
+            source.path = PathBuf::from(&webdav_root);
+            let operator =
+                Operator::new(builder).map_err(|e| ZhangError::CustomError(format!("cannot build webdav operator, check your webdav configuration: {}", e)))?;
+            Ok((operator, None))
+        }
+        FileSystem::Github => {
+            let token = require_env(env, "ZHANG_GITHUB_TOKEN")?;
+            let owner = require_env(env, "ZHANG_GITHUB_USER")?;
+            let repo = require_env(env, "ZHANG_GITHUB_REPO")?;
+            let builder = Github::default().root("/").token(&token).owner(&owner).repo(&repo);
+            source.path = PathBuf::from("/");
+            let operator =
+                Operator::new(builder).map_err(|e| ZhangError::CustomError(format!("cannot build github operator, check your github configuration: {}", e)))?;
+            Ok((operator, None))
+        }
+        FileSystem::S3 => {
+            let bucket = require_env(env, "ZHANG_S3_BUCKET")?;
+            let s3_root = env("ZHANG_S3_ROOT").unwrap_or_else(|| "/".to_owned());
+            let mut builder = S3::default().bucket(&bucket).root(&s3_root);
+            if let Some(endpoint) = env("ZHANG_S3_ENDPOINT") {
+                builder = builder.endpoint(&endpoint);
+            }
+            if let Some(region) = env("ZHANG_S3_REGION") {
+                builder = builder.region(&region);
+            }
+            if let Some(access_key_id) = env("ZHANG_S3_ACCESS_KEY_ID") {
+                builder = builder.access_key_id(&access_key_id);
+            }
+            if let Some(secret_access_key) = env("ZHANG_S3_SECRET_ACCESS_KEY") {
+                builder = builder.secret_access_key(&secret_access_key);
+            }
+            if let Some(session_token) = env("ZHANG_S3_SESSION_TOKEN") {
+                builder = builder.session_token(&session_token);
+            }
+            if matches!(env("ZHANG_S3_VIRTUAL_HOST_STYLE").as_deref(), Some("true") | Some("1")) {
+                builder = builder.enable_virtual_host_style();
+            }
+            source.path = PathBuf::from(&s3_root);
+            let operator =
+                Operator::new(builder).map_err(|e| ZhangError::CustomError(format!("cannot build s3 operator, check your s3 configuration: {}", e)))?;
+            Ok((operator, None))
+        }
     }
 }
 

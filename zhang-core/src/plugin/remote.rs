@@ -16,9 +16,9 @@
 use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
 
+use log::info;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use url::Url;
 use zhang_ast::Plugin;
 
 use crate::plugin::log_safe;
@@ -40,6 +40,7 @@ pub mod test_hooks {
 
 pub use cache::{CacheLimits, MAX_CACHE_BYTES, MAX_CACHE_FILES, REMOTE_CACHE_SUBDIR};
 pub use fetch::{DEFAULT_FETCH_TIMEOUT, MAX_REDIRECTS};
+pub use url::Url;
 
 /// Metadata key pinning the expected SHA-256 digest of a remote plugin module.
 pub const SHA256_META_KEY: &str = "sha256";
@@ -181,28 +182,34 @@ pub struct RemotePluginSpec {
     pub sha256: Sha256Digest,
 }
 
+/// Validate that `raw` is a credential-free `https://` URL with a host.
+pub fn validate_https_url(raw: &str) -> Result<Url, RemotePluginError> {
+    let url = Url::parse(raw).map_err(|e| RemotePluginError::InvalidUrl {
+        url: redact_raw_url(raw),
+        detail: e.to_string(),
+    })?;
+    if url.scheme() != "https" {
+        return Err(RemotePluginError::UnsupportedScheme {
+            url: redact_url(&url),
+            scheme: url.scheme().to_owned(),
+        });
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(RemotePluginError::CredentialsForbidden { url: redact_url(&url) });
+    }
+    if url.host().is_none() {
+        return Err(RemotePluginError::InvalidUrl {
+            url: redact_url(&url),
+            detail: "URL has no host".to_owned(),
+        });
+    }
+    Ok(url)
+}
+
 impl RemotePluginSpec {
     /// Validate a remote HTTPS plugin URL without a pinned hash (e.g. for CLI tooling).
     pub fn validate_url(raw: &str) -> Result<(Url, RemoteModuleKind), RemotePluginError> {
-        let url = Url::parse(raw).map_err(|e| RemotePluginError::InvalidUrl {
-            url: redact_raw_url(raw),
-            detail: e.to_string(),
-        })?;
-        if url.scheme() != "https" {
-            return Err(RemotePluginError::UnsupportedScheme {
-                url: redact_url(&url),
-                scheme: url.scheme().to_owned(),
-            });
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return Err(RemotePluginError::CredentialsForbidden { url: redact_url(&url) });
-        }
-        if url.host().is_none() {
-            return Err(RemotePluginError::InvalidUrl {
-                url: redact_url(&url),
-                detail: "URL has no host".to_owned(),
-            });
-        }
+        let url = validate_https_url(raw)?;
         let kind = RemoteModuleKind::from_url(&url)?;
         Ok((url, kind))
     }
@@ -284,6 +291,12 @@ pub enum RemotePluginError {
     #[error("cached remote plugin at {} failed integrity check ({detail}); refusing to load without modifying the file", path.display())]
     CacheCorrupted { path: PathBuf, detail: String },
 
+    #[error("remote plugin {url} is not a valid module: {detail}")]
+    InvalidModule { url: String, detail: String },
+
+    #[error("cannot write remote plugin cache: {detail}")]
+    CacheWriteFailed { detail: String },
+
     #[error("remote plugin {url} download failed: {detail}")]
     Network { url: String, detail: String },
 }
@@ -346,17 +359,75 @@ pub fn load_directive_module(plugin: &Plugin, policy: &PluginPolicy, ledger_root
 /// Load verified raw bytes for `spec` from the persistent cache or over HTTPS, persisting newly downloaded bytes
 /// atomically into `<cache_root>/remote/`.
 pub fn load_verified_bytes(spec: &RemotePluginSpec, remote_hosts: &RemoteHostsPolicy, ledger_root: Option<&Path>) -> Result<Vec<u8>, RemotePluginError> {
+    let display_url = redact_url(&spec.url);
     let cache = cache::RemoteCache::from_env(ledger_root);
     if let Some(cached) = cache.read_verified(&spec.sha256, spec.kind)? {
+        info!("loaded remote plugin {display_url} from cache (sha256: {})", spec.sha256);
         return Ok(cached);
     }
     if remote_hosts.is_offline() {
-        return Err(RemotePluginError::OfflineCacheMiss { url: redact_url(&spec.url) });
+        return Err(RemotePluginError::OfflineCacheMiss { url: display_url });
     }
     let fetcher = fetch::RemoteFetcher::new(remote_hosts, &spec.url);
     let (bytes, _) = fetcher.fetch(&spec.url, spec.kind.max_bytes(), Some(&spec.sha256))?;
+    info!("downloaded remote plugin {display_url} (sha256: {}, {} bytes)", spec.sha256, bytes.len());
     cache.write_and_evict(&spec.sha256, spec.kind, &bytes);
     Ok(bytes)
+}
+
+/// Validate basic module format without instantiating any WebAssembly or Lua runtime:
+/// `.lua` must be at most 1 MiB and valid UTF-8; `.wasm` must be at most 16 MiB and start with `\0asm`.
+pub fn validate_module_bytes(kind: RemoteModuleKind, url: &Url, bytes: &[u8]) -> Result<(), RemotePluginError> {
+    let max_bytes = kind.max_bytes();
+    if bytes.len() as u64 > max_bytes {
+        return Err(RemotePluginError::TooLarge {
+            url: redact_url(url),
+            max_bytes,
+        });
+    }
+    match kind {
+        RemoteModuleKind::Lua => {
+            if let Err(err) = std::str::from_utf8(bytes) {
+                return Err(RemotePluginError::InvalidModule {
+                    url: redact_url(url),
+                    detail: format!("Lua script is not valid UTF-8 at byte offset {}", err.valid_up_to()),
+                });
+            }
+        }
+        RemoteModuleKind::Wasm => {
+            if !bytes.starts_with(b"\0asm") {
+                return Err(RemotePluginError::InvalidModule {
+                    url: redact_url(url),
+                    detail: "WebAssembly module is missing the `\\0asm` magic header".to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fetch an arbitrary HTTPS resource (such as a `SHA256SUMS` file) through the same per-hop SSRF, redirect,
+/// host-allowlist, timeout, and size-limit defenses used for remote plugins.
+pub fn fetch_remote_bytes(raw_url: &str, remote_hosts: &RemoteHostsPolicy, max_bytes: u64) -> Result<(Vec<u8>, Sha256Digest), RemotePluginError> {
+    let url = validate_https_url(raw_url)?;
+    let fetcher = fetch::RemoteFetcher::new(remote_hosts, &url);
+    fetcher.fetch(&url, max_bytes, None)
+}
+
+/// Verify whether `spec` is present and intact in the local persistent cache without touching the network.
+///
+/// Returns `Ok(Some(path))` on a verified cache hit, `Ok(None)` on a cache miss, and
+/// `Err(RemotePluginError::CacheCorrupted)` if an on-disk entry fails integrity verification.
+pub fn verify_cached_plugin(spec: &RemotePluginSpec, ledger_root: Option<&Path>) -> Result<Option<PathBuf>, RemotePluginError> {
+    let cache = cache::RemoteCache::from_env(ledger_root);
+    Ok(cache.read_verified_with_path(&spec.sha256, spec.kind)?.map(|(path, _)| path))
+}
+
+/// Atomically persist verified plugin bytes into `<cache_root>/remote/<sha256>.<ext>` and enforce capacity limits,
+/// returning an error if the cache is disabled, unavailable, or unwritable.
+pub fn persist_remote_plugin(digest: &Sha256Digest, kind: RemoteModuleKind, bytes: &[u8], ledger_root: Option<&Path>) -> Result<PathBuf, RemotePluginError> {
+    let cache = cache::RemoteCache::from_env(ledger_root);
+    cache.write_and_evict_strict(digest, kind, bytes)
 }
 
 /// Fetch a remote HTTPS plugin URL (validating scheme, credentials, extension, size, redirects, and SSRF) with an

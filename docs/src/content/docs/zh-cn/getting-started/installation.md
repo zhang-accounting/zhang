@@ -139,6 +139,33 @@ zhang serve [OPTIONS] <PATH>
 
 如果启动时账本无法加载（例如存在语法错误），或者端口已被占用，`zhang serve` 会在标准错误输出中打印原因并以退出码 1 退出，这样 systemd、Docker 和托管平台都能识别出启动失败。账目本身的问题，例如不平衡的交易，不会让服务器停止：它们会列在网页界面中。
 
+## `zhang plugin`
+
+用于管理锁 SHA-256 哈希的远程 HTTPS 插件及其本地磁盘缓存，同时支持本地（`fs`）和远端（`s3`、`web-dav`、`github`）账本存储：
+
+```shell
+# 下载、校验并预热本地缓存，向标准输出打印可直接粘贴的指令片段
+zhang plugin install <HTTPS-URL> [--sha256 <HEX>] [--checksums <HTTPS-URL>]
+
+# 下载、校验并预热缓存，同时在账本入口文件中追加或安全原地升级唯一匹配的插件指令
+zhang plugin install <HTTPS-URL> <PATH> [-e <FILE>] [--source <SOURCE>] [--sha256 <HEX>] [--checksums <HTTPS-URL>]
+
+# 扫描账本（含 include 引入的子文件）中声明的全部远程插件，预热缓存、离线核验或强制重拉修复
+zhang plugin fetch [PATH] [-e <FILE>] [--source <SOURCE>] [--offline | --force]
+```
+
+| 选项 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `<PATH>` | | 可选 | 账本目录（`s3`、`web-dav`、`github` 数据源会使用各自的根目录配置；向远端存储写入时传 `.` 即可）。`install` 省略 `<PATH>` 时只向 stdout 输出指令片段，不修改任何账本。 |
+| `-e`, `--endpoint <FILE>` | | `main.zhang` | 入口账本文件，相对于 `<PATH>`。 |
+| `--source <SOURCE>` | `ZHANG_DATA_SOURCE` | `fs` | 数据源类型：`fs`、`s3`、`web-dav` 或 `github`，与 `zhang serve` 共用 `ZHANG_S3_*`、`ZHANG_WEBDAV_*` 和 `ZHANG_GITHUB_*` 环境变量。 |
+| `--sha256 <HEX>` | | 无 | （仅 `install`）期望的 64 位十六进制 SHA-256 摘要；不匹配时直接报错，不写缓存也不改账本。 |
+| `--checksums <HTTPS-URL>` | | 无 | （仅 `install`）标准 `SHA256SUMS` 文件的 HTTPS URL，复用同一套防 SSRF 与 `ZHANG_PLUGIN_REMOTE_HOSTS` 策略下载并按文件名核验。 |
+| `--offline` | | 关闭 | （仅 `fetch`）零联网核验账本声明的全部远程插件是否均已缓存且哈希完整，任意缺失或损坏返回非零退出码。 |
+| `--force` | | 关闭 | （仅 `fetch`）强制重新安全下载并按账本锁定的 `sha256` 校验后原子覆盖缓存（用于修复损坏缓存）。 |
+
+两个子命令均遵守 `ZHANG_PLUGIN_CACHE_DIR` 与 `ZHANG_PLUGIN_REMOTE_HOSTS`。
+
 ## 其他命令
 
 - `zhang update` 把二进制文件替换为适用于你的平台的最新发布版，见[升级](/zh-cn/deployment/upgrading/#预编译二进制文件)。

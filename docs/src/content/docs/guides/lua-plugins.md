@@ -38,7 +38,7 @@ end
 return M
 ```
 
-`GET /api/plugins/food/` answers the JSON, `GET /api/plugins/food/?format=text` the account names. Editing `plugins/food.lua` reloads the ledger under `zhang serve`, as editing a wasm module does. You can also load a `.lua` script directly from an `https://` URL pinned with `sha256` (cached locally for offline reloads); see [Remote HTTPS plugins](/reference/directives/plugin/#remote-https-plugins).
+`GET /api/plugins/food/` answers the JSON, `GET /api/plugins/food/?format=text` the account names. Editing `plugins/food.lua` reloads the ledger under `zhang serve`, as editing a wasm module does. You can also load a `.lua` script directly from an `https://` URL pinned with `sha256` (cached locally for offline reloads), and install or pre-warm it with `zhang plugin install` and `zhang plugin fetch`; see [Remote HTTPS plugins](/reference/directives/plugin/#remote-https-plugins).
 
 ## The module table
 

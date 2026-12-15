@@ -36,7 +36,7 @@ plugin "plugins/large_expense.wasm"
 - Plugins run in the order they are declared. A module declared twice runs twice.
 - Zhang reads each local module from the ledger's storage every time the ledger loads, and keeps no copy of it. When a module on the local disk changes, `zhang serve` reloads the ledger.
 - A module written `zhang:<name>` is a plugin built into Zhang, with no file to copy: `plugin "zhang:mcp"` is the [MCP Server](/guides/mcp/). See [Bundled plugins](/reference/directives/plugin/#bundled-plugins).
-- A module written as an `https://` URL with a `sha256` metadata entry downloads a pinned `.lua` or `.wasm` plugin over HTTPS and caches it under `<cache_root>/remote/<sha256>.<ext>` so subsequent starts and reloads work offline. See [Remote HTTPS plugins](/reference/directives/plugin/#remote-https-plugins).
+- A module written as an `https://` URL with a `sha256` metadata entry downloads a pinned `.lua` or `.wasm` plugin over HTTPS and caches it under `<cache_root>/remote/<sha256>.<ext>` so subsequent starts and reloads work offline. Use `zhang plugin install <URL> [PATH]` to download, verify (`--sha256` / `--checksums`), cache, and write or upgrade the directive in local or remote (`s3`, `web-dav`, `github`) ledgers, and `zhang plugin fetch [--offline | --force] [PATH]` to pre-warm or verify the cache. See [Remote HTTPS plugins](/reference/directives/plugin/#remote-https-plugins).
 
 ## What plugins do
 
