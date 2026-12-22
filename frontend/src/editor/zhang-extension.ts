@@ -134,6 +134,8 @@ export interface ZhangLanguageOptions {
   syntaxSourceLabel: string;
   /** Called whenever the active syntax or server diagnostic counts change (including on deletion). */
   onDiagnosticCountsChange?: (counts: DiagnosticCounts) => void;
+  /** Called after an Undo/Redo document change so dropped server diagnostics can be restored if their directive reappeared. */
+  onHistoryChange?: (view: EditorView) => void;
   /** Called when the user triggers `Shift-Alt-F` inside the editor. */
   onFormatShortcut?: (view: EditorView) => void;
   /** Debounce delay in milliseconds after typing before sending an analysis request (initial load runs immediately). */
@@ -155,6 +157,7 @@ export function zhangEditorExtension({
   dialect,
   syntaxSourceLabel,
   onDiagnosticCountsChange,
+  onHistoryChange,
   onFormatShortcut,
   debounceMs = 40,
 }: ZhangLanguageOptions): Extension {
@@ -211,6 +214,13 @@ export function zhangEditorExtension({
         if (update.docChanged) {
           this.pendingResult = null;
           this.version = client.nextVersion();
+          if (onHistoryChange && update.transactions.some((tr) => tr.isUserEvent('undo') || tr.isUserEvent('redo'))) {
+            queueMicrotask(() => {
+              if (!this.destroyed && this.view.dom.isConnected) {
+                onHistoryChange(this.view);
+              }
+            });
+          }
           if (!this.composing) {
             this.scheduleAnalyze(debounceMs);
           } else {
@@ -337,6 +347,11 @@ export function zhangEditorExtension({
   }
 
   return extensions;
+}
+
+/** Reads the currently active server-side ledger diagnostics from the CM6 `StateField`. */
+export function getServerDiagnostics(state: EditorState): readonly Diagnostic[] {
+  return state.field(diagnosticsChannelField, false)?.server ?? [];
 }
 
 /** Dispatches fresh server-side ledger diagnostics into the CM6 `StateField` without disturbing syntax diagnostics. */

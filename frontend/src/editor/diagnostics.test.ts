@@ -10,6 +10,8 @@ import {
   mapWasmDiagnostics,
   mergeDiagnostics,
   normalizeLedgerFilePath,
+  normalizeLf,
+  restoreMissingServerDiagnostics,
   shouldRestoreServerDiagnosticsOnClean,
 } from './diagnostics.ts';
 
@@ -238,4 +240,116 @@ test('deleting an errored transaction and restoring the saved snapshot restores 
   const restored = mapServerErrorsToDiagnostics(serverErrors, saved, (e) => e.error_type, 'Ledger');
   assert.equal(restored.length, 1);
   assert.equal(saved.slice(restored[0].from, restored[0].to), '2026-04-11 * "Metro" "Unbalanced"');
+});
+
+test('deleting an errored transaction does not misattribute its warning onto a sibling transaction with an identical header line', () => {
+  const unbalancedMetro = '2026-04-11 * "Metro" "Commute"\n  Expenses:Transit 100.00 CNY\n  Assets:Bank -80.00 CNY';
+  const validMetro = '2026-04-11 * "Metro" "Commute"\n  Expenses:Transit 50.00 CNY\n  Assets:Bank -50.00 CNY';
+
+  const staleError: LedgerError = {
+    id: 'err-metro-1',
+    error_type: 'UnbalancedTransaction',
+    metas: {},
+    span: { start: 0, end: 0, content: unbalancedMetro, filename: 'main.zhang', line: 2, column: 1 },
+  };
+
+  // Flow B: user deleted the unbalanced Metro, left an unfinished syntax line, and saved (reload failed).
+  // The valid Metro shifted onto line 2 with the exact same header line.
+  const docAfterFailedReload = `; header\n${validMetro}\n\n2026-04-15 open ???\n`;
+  assert.equal(
+    mapServerErrorsToDiagnostics([staleError], docAfterFailedReload, (e) => e.error_type, 'Ledger', false).length,
+    0,
+    'failed reload must not mark valid sibling transaction sharing the same header line',
+  );
+
+  // Flow C: user deleted the unbalanced Metro (unsaved) and an external reload refreshed errors.
+  const docAfterDirtyDelete = `; header\n${validMetro}\n`;
+  assert.equal(
+    mapServerErrorsToDiagnostics([staleError], docAfterDirtyDelete, (e) => e.error_type, 'Ledger', true).length,
+    0,
+    'external reload while dirty must not mark valid sibling transaction sharing the same header line',
+  );
+
+  // Control: editing a posting of the unbalanced transaction (without deleting it) keeps the mapped diagnostic in place.
+  const originalDoc = `; header\n${unbalancedMetro}\n\n${validMetro}\n`;
+  const initial = mapServerErrorsToDiagnostics([staleError], originalDoc, (e) => e.error_type, 'Ledger');
+  assert.equal(initial.length, 1);
+  const amountPos = originalDoc.indexOf('100.00');
+  const postingEdit = ChangeSet.of({ from: amountPos, to: amountPos + 6, insert: '95.00' }, originalDoc.length);
+  const afterPostingEdit = mapDiagnosticsThroughChanges(initial, postingEdit, true);
+  assert.equal(afterPostingEdit.dropped, false);
+  assert.equal(afterPostingEdit.items.length, 1);
+});
+
+test('restoreMissingServerDiagnostics restores a deleted error after Undo even when other unsaved edits remain', () => {
+  const metroBlock = '2026-04-11 * "Metro" "Commute"\n  Expenses:Transit 100.00 CNY\n  Assets:Bank -80.00 CNY';
+  const validTwin = '2026-04-11 * "Metro" "Commute"\n  Expenses:Transit 50.00 CNY\n  Assets:Bank -50.00 CNY';
+  const otherErrorLine = '2026-04-01 open Assets:Duplicate CNY';
+  const errors: LedgerError[] = [
+    {
+      id: 'err-metro',
+      error_type: 'UnbalancedTransaction',
+      metas: {},
+      span: { start: 0, end: 0, content: metroBlock, filename: 'main.zhang', line: 3, column: 1 },
+    },
+  ];
+
+  // User added an unsaved comment at line 1, deleted Metro, then pressed Undo (so file is still dirty and Metro shifted to line 4).
+  const dirtyDocAfterUndo = `; unsaved edit\n${otherErrorLine}\n\n${metroBlock}\n\n${validTwin}\n`;
+  const existingOtherDiag = {
+    from: dirtyDocAfterUndo.indexOf(otherErrorLine),
+    to: dirtyDocAfterUndo.indexOf(otherErrorLine) + otherErrorLine.length,
+    severity: 'warning' as const,
+    source: 'Ledger',
+    message: 'AccountAlreadyOpen',
+    markClass: 'cm-zhang-diag-ledger',
+  };
+
+  const restored = restoreMissingServerDiagnostics([existingOtherDiag], errors, dirtyDocAfterUndo, (e) => e.error_type, 'Ledger');
+  assert.ok(restored, 'deleted server diagnostic must be restored after Undo on a dirty buffer');
+  assert.equal(restored.length, 2, 'existing diagnostics must be preserved alongside the restored diagnostic');
+  assert.equal(dirtyDocAfterUndo.slice(restored[1].from, restored[1].to), '2026-04-11 * "Metro" "Commute"');
+
+  // Calling again once restored returns null (no redundant dispatch).
+  assert.equal(
+    restoreMissingServerDiagnostics(restored, errors, dirtyDocAfterUndo, (e) => e.error_type, 'Ledger'),
+    null,
+  );
+
+  // If Metro is still deleted and only the valid twin remains, Undo of an unrelated edit must not falsely mark the twin.
+  const dirtyDocTwinOnly = `; unsaved edit\n${otherErrorLine}\n\n${validTwin}\n`;
+  assert.equal(
+    restoreMissingServerDiagnostics([existingOtherDiag], errors, dirtyDocTwinOnly, (e) => e.error_type, 'Ledger'),
+    null,
+  );
+});
+
+test('mapServerErrorsToDiagnostics matches and relocates multi-line directives cleanly on CRLF files', () => {
+  const metroCrlf = '2026-04-11 * "Metro" "Commute"\r\n  Expenses:Transit 100.00 CNY\r\n  Assets:Bank -80.00 CNY';
+  const crlfDoc = `; header\r\n${metroCrlf}\r\n`;
+  const serverErrors: LedgerError[] = [
+    {
+      id: 'err-crlf',
+      error_type: 'UnbalancedTransaction',
+      metas: {},
+      span: { start: 0, end: 0, content: metroCrlf, filename: 'main.zhang', line: 2, column: 1 },
+    },
+  ];
+
+  // Match at reported line in CRLF text (no trailing \r included in range).
+  const direct = mapServerErrorsToDiagnostics(serverErrors, crlfDoc, (e) => e.error_type, 'Ledger');
+  assert.equal(direct.length, 1);
+  assert.equal(crlfDoc.slice(direct[0].from, direct[0].to), '2026-04-11 * "Metro" "Commute"');
+
+  // Relocate in shifted CRLF text with exact UTF-16 offsets (no \r shift drift).
+  const shiftedCrlfDoc = `; added 1\r\n; added 2\r\n; header\r\n${metroCrlf}\r\n`;
+  const relocated = mapServerErrorsToDiagnostics(serverErrors, shiftedCrlfDoc, (e) => e.error_type, 'Ledger', false);
+  assert.equal(relocated.length, 1);
+  assert.equal(shiftedCrlfDoc.slice(relocated[0].from, relocated[0].to), '2026-04-11 * "Metro" "Commute"');
+
+  // LF-normalized editor buffer matches CRLF server span cleanly.
+  const lfDoc = normalizeLf(crlfDoc);
+  const inLf = mapServerErrorsToDiagnostics(serverErrors, lfDoc, (e) => e.error_type, 'Ledger');
+  assert.equal(inLf.length, 1);
+  assert.equal(lfDoc.slice(inLf[0].from, inLf[0].to), '2026-04-11 * "Metro" "Commute"');
 });

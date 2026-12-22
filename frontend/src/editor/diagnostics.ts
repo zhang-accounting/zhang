@@ -27,8 +27,8 @@ export function docFromText(text: string): DiagnosticDoc {
   };
 }
 
-/** Normalizes line endings to LF for cross-platform directive source matching. */
-function normalizeLf(text: string): string {
+/** Normalizes line endings to LF for cross-platform directive matching and CodeMirror sync. */
+export function normalizeLf(text: string): string {
   return text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text;
 }
 
@@ -68,59 +68,97 @@ export function mapWasmDiagnostics(items: readonly WasmDiagnostic[], doc: Diagno
   });
 }
 
+function lineTextAt(docText: string, doc: DiagnosticDoc, lineNumber: number): string {
+  const info = doc.line(lineNumber);
+  const raw = docText.slice(info.from, info.to);
+  return raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+}
+
+function matchesLineEndOrComment(actualLine: string, expectedLine: string): boolean {
+  if (actualLine === expectedLine) return true;
+  if (!actualLine.startsWith(expectedLine)) return false;
+  const nextChar = actualLine[expectedLine.length];
+  return nextChar === ' ' || nextChar === '\t' || nextChar === ';';
+}
+
+function matchesSourceAtLine(docText: string, doc: DiagnosticDoc, lineNumber: number, column: number, sourceLines: readonly string[]): boolean {
+  if (sourceLines.length === 0 || lineNumber < 1 || lineNumber + sourceLines.length - 1 > doc.lines) {
+    return false;
+  }
+  const firstLine = lineTextAt(docText, doc, lineNumber);
+  const colOffset = column > 1 ? Math.min(column - 1, firstLine.length) : 0;
+
+  if (sourceLines.length === 1) {
+    return matchesLineEndOrComment(firstLine.slice(colOffset), sourceLines[0]);
+  }
+
+  if (firstLine.slice(colOffset) !== sourceLines[0]) {
+    return false;
+  }
+  for (let i = 1; i < sourceLines.length - 1; i++) {
+    if (lineTextAt(docText, doc, lineNumber + i) !== sourceLines[i]) {
+      return false;
+    }
+  }
+  const lastLine = lineTextAt(docText, doc, lineNumber + sourceLines.length - 1);
+  return matchesLineEndOrComment(lastLine, sourceLines[sourceLines.length - 1]);
+}
+
 /**
  * Resolves the `[from, to]` range of a server ledger error in `docText`.
  *
- * When the error carries its directive `source` text, verifies that the target line still matches
- * that directive so stale errors from a failed server reload are never misattributed to a
- * different transaction. If the directive shifted cleanly to a unique location in `docText`,
- * relocates onto its first line; otherwise returns `null` to omit the stale marker.
+ * When the error carries its directive `source` text, verifies the full directive block (not only
+ * its header line) so deleting an errored transaction never misattributes its warning onto a
+ * sibling transaction with an identical header line. If the full directive shifted cleanly to a
+ * unique location in `docText`, relocates onto its first line; otherwise returns `null` to omit
+ * the stale marker.
  */
 function resolveServerErrorRange(error: LedgerError, docText: string, doc: DiagnosticDoc, allowUnverifiedLine: boolean): { from: number; to: number } | null {
   if (doc.lines === 0) return null;
 
   const rawLine = error.span?.line;
   const rawColumn = error.span?.column ?? 1;
-  const source = error.span?.content ? normalizeLf(error.span.content) : '';
-  const firstSourceLine = source.split('\n')[0]?.trim() ?? '';
+  const source = error.span?.content ? normalizeLf(error.span.content).replace(/\n+$/, '') : '';
+  const sourceLines = source === '' ? [] : source.split('\n');
 
   const rangeOnLine = (lineNumber: number, column: number) => {
     const clampedLine = Math.min(Math.max(lineNumber, 1), doc.lines);
     const lineInfo = doc.line(clampedLine);
-    const colOffset = column > 1 ? Math.min(column - 1, lineInfo.length) : 0;
+    const lineEnd = lineInfo.to > lineInfo.from && docText[lineInfo.to - 1] === '\r' ? lineInfo.to - 1 : lineInfo.to;
+    const lineLength = lineEnd - lineInfo.from;
+    const colOffset = column > 1 ? Math.min(column - 1, lineLength) : 0;
     const from = lineInfo.from + colOffset;
-    const to = lineInfo.to > from ? lineInfo.to : lineInfo.from;
-    return { from, to, lineInfo };
+    const to = lineEnd > from ? lineEnd : lineInfo.from;
+    return { from, to };
   };
 
   if (rawLine != null && rawLine >= 1 && rawLine <= doc.lines) {
-    const candidate = rangeOnLine(rawLine, rawColumn);
     if (source === '') {
-      return allowUnverifiedLine ? { from: candidate.from, to: candidate.to } : null;
+      return allowUnverifiedLine ? rangeOnLine(rawLine, rawColumn) : null;
     }
-    // Check full directive match at the reported line first, then trimmed first-line match.
-    const docSlice = normalizeLf(docText.slice(candidate.lineInfo.from, candidate.lineInfo.from + source.length));
-    const lineText = docText.slice(candidate.lineInfo.from, candidate.lineInfo.to).trim();
-    if (docSlice === source || (firstSourceLine !== '' && lineText === firstSourceLine)) {
-      return { from: candidate.from, to: candidate.to };
+    if (matchesSourceAtLine(docText, doc, rawLine, rawColumn, sourceLines)) {
+      return rangeOnLine(rawLine, rawColumn);
     }
   } else if (source === '') {
     if (!allowUnverifiedLine) return null;
-    const fallback = rangeOnLine(rawLine ?? 1, rawColumn);
-    return { from: fallback.from, to: fallback.to };
+    return rangeOnLine(rawLine ?? 1, rawColumn);
   }
 
-  // Reported line no longer matches `source` (for example after a save whose server reload failed).
-  // Relocate only if the full directive source occurs uniquely once in the document.
-  if (source !== '') {
-    const normalizedDoc = normalizeLf(docText);
-    const firstMatch = normalizedDoc.indexOf(source);
-    if (firstMatch !== -1 && normalizedDoc.indexOf(source, firstMatch + 1) === -1) {
-      const firstLineEnd = normalizedDoc.indexOf('\n', firstMatch);
-      const lineEnd = firstLineEnd === -1 ? normalizedDoc.length : firstLineEnd;
-      const from = Math.min(firstMatch, docText.length);
-      const to = Math.min(Math.max(from, lineEnd), docText.length);
-      return { from, to };
+  // Reported line no longer matches the full directive `source` (e.g. shifted lines or failed reload).
+  // Relocate only if the full directive block occurs uniquely once in `docText`.
+  if (sourceLines.length > 0) {
+    let matchedLine: number | null = null;
+    const maxStartLine = doc.lines - sourceLines.length + 1;
+    for (let lineNum = 1; lineNum <= maxStartLine; lineNum++) {
+      if (matchesSourceAtLine(docText, doc, lineNum, rawColumn, sourceLines)) {
+        if (matchedLine !== null) {
+          return null;
+        }
+        matchedLine = lineNum;
+      }
+    }
+    if (matchedLine !== null) {
+      return rangeOnLine(matchedLine, rawColumn);
     }
   }
 
@@ -221,4 +259,29 @@ export function mergeDiagnostics(syntax: readonly Diagnostic[], server: readonly
  */
 export function shouldRestoreServerDiagnosticsOnClean(prevDirty: boolean, nextDirty: boolean, prevSaved: string | null, nextSaved: string | null): boolean {
   return prevDirty && !nextDirty && nextSaved !== null && prevSaved === nextSaved;
+}
+
+/**
+ * After an Undo/Redo transaction while the buffer may still contain other unsaved edits, checks
+ * whether any previously dropped server ledger errors now match their full verified directive in
+ * `docText` and returns the merged server diagnostic list when at least one error is restored.
+ *
+ * Returns `null` when nothing needs to be restored so the editor avoids unnecessary dispatches.
+ */
+export function restoreMissingServerDiagnostics(
+  currentServer: readonly Diagnostic[],
+  errors: readonly LedgerError[],
+  docText: string,
+  formatTitle: (error: LedgerError) => string,
+  sourceLabel: string,
+): Diagnostic[] | null {
+  if (errors.length === 0) return null;
+  const verified = mapServerErrorsToDiagnostics(errors, docText, formatTitle, sourceLabel, false);
+  if (verified.length === 0) return null;
+  const missing = verified.filter(
+    (candidate) =>
+      !currentServer.some((existing) => existing.from === candidate.from && existing.to === candidate.to && existing.message === candidate.message),
+  );
+  if (missing.length === 0) return null;
+  return [...currentServer, ...missing].sort((a, b) => a.from - b.from || a.to - b.to);
 }

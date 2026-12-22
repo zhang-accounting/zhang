@@ -11,13 +11,19 @@ import { toast } from 'sonner';
 import { base64Path, retrieveFile, runBuiltinWithTotal, updateFile } from '@/api/requests';
 import { EmptyState } from '@/components/layout';
 import { editorReducer, initialEditorState, isConflict, isDirty } from '@/components/single-file-edit-state';
-import { filterServerErrorsForFile, mapServerErrorsToDiagnostics, shouldRestoreServerDiagnosticsOnClean } from '@/editor/diagnostics';
+import {
+  filterServerErrorsForFile,
+  mapServerErrorsToDiagnostics,
+  normalizeLf,
+  restoreMissingServerDiagnostics,
+  shouldRestoreServerDiagnosticsOnClean,
+} from '@/editor/diagnostics';
 import { readFormatOnSave, writeFormatOnSave } from '@/editor/format-on-save';
 import { computeLineDiffChanges, selectionLineRange } from '@/editor/line-diff';
 import { type LedgerDialect, normalizeDialect, resolveStickyDialect } from '@/editor/protocol';
 import { ZHANG_EDITOR_THEME } from '@/editor/theme';
 import { getSharedEditorWorkerClient } from '@/editor/worker-client';
-import { type DiagnosticCounts, applyServerDiagnostics, zhangEditorExtension } from '@/editor/zhang-extension';
+import { type DiagnosticCounts, applyServerDiagnostics, getServerDiagnostics, zhangEditorExtension } from '@/editor/zhang-extension';
 import { useUnsavedChangesGuard } from '@/hooks/use-unsaved-changes-guard';
 import { apiErrorMessage } from '@/lib/api-error';
 import { cn } from '@/lib/utils';
@@ -110,7 +116,11 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
     return filterServerErrorsForFile(collected, path);
   }, [path]);
 
-  const fileServerErrors = useMemo(() => serverErrors ?? [], [serverErrors]);
+  // Keep `fileServerErrors` referentially stable when an external ledger reload returns the exact
+  // same errors for this file, so live CM6-mapped diagnostics (edited postings or deleted directives)
+  // are never clobbered by unrelated file reloads.
+  const serverErrorsSignature = useMemo(() => JSON.stringify(serverErrors ?? []), [serverErrors]);
+  const fileServerErrors = useMemo<LedgerError[]>(() => JSON.parse(serverErrorsSignature) as LedgerError[], [serverErrorsSignature]);
   const [diagnosticCounts, setDiagnosticCounts] = useState<DiagnosticCounts>({ syntax: 0, server: 0 });
 
   const dirty = isDirty(state);
@@ -245,6 +255,33 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
 
   const syntaxSourceLabel = t('raw_edit.diagnostic_source_syntax');
 
+  const reconcileServerDiagnosticsAfterHistory = useCallback(
+    (editorView: EditorView) => {
+      if (!editorView.dom.isConnected || fileServerErrors.length === 0) return;
+      const currentServer = getServerDiagnostics(editorView.state);
+      const ledgerLabel = t('raw_edit.diagnostic_source_ledger');
+      const docText = editorView.state.doc.toString();
+      const reconciled = restoreMissingServerDiagnostics(
+        currentServer,
+        fileServerErrors,
+        docText,
+        (err) => t(`ERROR.${err.error_type}`, { defaultValue: err.error_type, meta: err.metas }),
+        ledgerLabel,
+      );
+      if (reconciled !== null) {
+        applyServerDiagnostics(editorView, reconciled);
+      }
+    },
+    [fileServerErrors, t],
+  );
+
+  const onHistoryChangeRef = useRef(reconcileServerDiagnosticsAfterHistory);
+  onHistoryChangeRef.current = reconcileServerDiagnosticsAfterHistory;
+
+  const onHistoryChange = useCallback((editorView: EditorView) => {
+    onHistoryChangeRef.current(editorView);
+  }, []);
+
   const extensions = useMemo(
     () => [
       EditorView.lineWrapping,
@@ -254,10 +291,11 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
         dialect,
         syntaxSourceLabel,
         onDiagnosticCountsChange: setDiagnosticCounts,
+        onHistoryChange,
         onFormatShortcut,
       }),
     ],
-    [dialect, onFormatShortcut, syntaxSourceLabel, workerClient],
+    [dialect, onFormatShortcut, onHistoryChange, syntaxSourceLabel, workerClient],
   );
 
   const syncServerDiagnostics = useCallback(() => {
@@ -292,7 +330,8 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
     }
   }, [dirty, saved, syncServerDiagnostics]);
 
-  const lineCount = useMemo(() => content.split('\n').length, [content]);
+  const editorValue = useMemo(() => normalizeLf(content), [content]);
+  const lineCount = useMemo(() => editorValue.split('\n').length, [editorValue]);
   const syntaxCount = diagnosticCounts.syntax;
   const serverCount = diagnosticCounts.server;
   const hasDiagnostics = syntaxCount > 0 || serverCount > 0;
@@ -335,13 +374,13 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
           </div>
         ) : (
           <CodeMirror
-            value={content}
+            value={editorValue}
             height="100%"
             width="100%"
             className="h-full [&_.cm-editor]:bg-card! [&_.cm-gutters]:bg-card! [&_.cm-activeLine]:bg-muted/40! [&_.cm-activeLineGutter]:bg-muted!"
             theme={resolvedTheme === 'dark' ? 'dark' : 'light'}
             extensions={extensions}
-            onChange={(value) => dispatch({ type: 'edited', content: value })}
+            onChange={(value) => dispatch({ type: 'edited', content: saved !== null && value === normalizeLf(saved) ? saved : value })}
             onCreateEditor={handleCreateEditor}
             aria-label={path}
           />
@@ -431,9 +470,10 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
                 disabled={!dirty || saving || formatting}
                 onClick={() => {
                   if (saved === null) return;
-                  if (view && view.dom.isConnected && view.state.doc.toString() !== saved) {
+                  const savedLf = normalizeLf(saved);
+                  if (view && view.dom.isConnected && view.state.doc.toString() !== savedLf) {
                     view.dispatch({
-                      changes: { from: 0, to: view.state.doc.length, insert: saved },
+                      changes: { from: 0, to: view.state.doc.length, insert: savedLf },
                       userEvent: 'input.discard',
                     });
                   }
