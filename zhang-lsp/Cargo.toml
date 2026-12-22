@@ -1,0 +1,12 @@
+[package]
+name = "zhang-lsp"
+version.workspace = true
+edition = "2021"
+description = "Zero-IO, transport-agnostic language features for zhang and beancount ledgers: completion, hover, definitions, folding, and outline"
+
+[dependencies]
+thiserror = { workspace = true }
+zhang-syntax = { version = "0.3", path = "../zhang-syntax" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

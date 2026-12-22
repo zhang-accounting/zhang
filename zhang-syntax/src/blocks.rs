@@ -7,7 +7,7 @@
 //! recover cleanly from syntax errors and lets the formatter pass broken blocks,
 //! comments, and blank lines through verbatim.
 
-use crate::analyze::directives::DatedKeyword;
+use crate::keywords::DatedKeyword;
 use crate::lex::{account_name_raw, date_hour_raw, date_only_raw, datetime_raw, transaction_flag_raw, Dialect};
 
 /// A single logical line slice in the source text, preserving exact byte ranges

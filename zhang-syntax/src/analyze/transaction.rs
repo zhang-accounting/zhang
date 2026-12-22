@@ -5,7 +5,7 @@ use nom::combinator::opt;
 
 use super::{Analyzer, ParsedBlock, ParsedCost, ParsedCostComponent, ParsedMetaLine, ParsedPosting, ParsedTransaction, ParsedTxnLine, Reported};
 use crate::blocks::LogicalLine;
-use crate::lex::{account_name_raw, commodity_name_raw, date_raw, indentation_width, meta_key, number_raw, transaction_flag_raw, Dialect};
+use crate::lex::{account_name_raw, commodity_name_raw, date_raw, indentation_width, meta_key, number_raw, transaction_flag_raw, Dialect, ACCOUNT_ROOTS};
 use crate::tokens::TokenKind;
 
 /// Maximum parenthesized nesting depth in arithmetic expressions to prevent stack overflow.
@@ -513,14 +513,14 @@ impl<'a> Analyzer<'a> {
 }
 
 fn is_account_root(word: &str) -> bool {
-    matches!(word, "Assets" | "Liabilities" | "Equity" | "Income" | "Expenses")
+    ACCOUNT_ROOTS.contains(&word)
 }
 
 /// Whether `s` begins with one of the 5 account root keywords followed by `:`,
 /// whitespace, or EOL — used only for targeted diagnostics after valid posting,
 /// metadata, and comment checks have failed.
 fn starts_with_account_root_attempt(s: &str) -> bool {
-    for root in ["Assets", "Liabilities", "Equity", "Income", "Expenses"] {
+    for root in ACCOUNT_ROOTS {
         if let Some(after) = s.strip_prefix(root) {
             if after.is_empty() || after.starts_with([':', ' ', '\t']) {
                 return true;

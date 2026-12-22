@@ -2,16 +2,18 @@
 name = "zhang-editor-wasm"
 version.workspace = true
 edition = "2021"
-description = "Lightweight WebAssembly binding for zhang and beancount syntax highlighting, lossless formatting, and syntax diagnostics"
+description = "Lightweight WebAssembly binding for zhang and beancount syntax highlighting, lossless formatting, syntax diagnostics, and language features"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wasm-bindgen = "0.2.91"
+zhang-lsp = { version = "0.3", path = "../../zhang-lsp" }
 zhang-syntax = { version = "0.3", path = "../../zhang-syntax" }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 wasm-bindgen-test = "0.3.13"
 
 [package.metadata.wasm-pack.profile.release]

@@ -5,58 +5,12 @@ use nom::combinator::recognize;
 
 use super::{Analyzer, DirectivePart, ParsedBlock, ParsedDirective, ParsedMetaLine, Reported};
 use crate::blocks::LogicalLine;
+use crate::keywords::{DatedKeyword, UndatedKeyword};
 use crate::lex::{
     account_name_raw, booking_method_raw, commodity_name_raw, date_only_raw, is_valid_date_str, meta_key, unquote_string_raw, zhang_comment_prefix, Dialect,
 };
 use crate::string::quoted_string_raw;
 use crate::tokens::TokenKind;
-
-/// All dated directive keywords recognized by zhang and beancount.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DatedKeyword {
-    Open,
-    Close,
-    Note,
-    Balance,
-    Pad,
-    Document,
-    Price,
-    Event,
-    Query,
-    Commodity,
-    Custom,
-    Budget,
-    BudgetAdd,
-    BudgetTransfer,
-    BudgetClose,
-}
-
-impl DatedKeyword {
-    pub(crate) fn parse(word: &str) -> Option<Self> {
-        match word {
-            "open" => Some(Self::Open),
-            "close" => Some(Self::Close),
-            "note" => Some(Self::Note),
-            "balance" => Some(Self::Balance),
-            "pad" => Some(Self::Pad),
-            "document" => Some(Self::Document),
-            "price" => Some(Self::Price),
-            "event" => Some(Self::Event),
-            "query" => Some(Self::Query),
-            "commodity" => Some(Self::Commodity),
-            "custom" => Some(Self::Custom),
-            "budget" => Some(Self::Budget),
-            "budget-add" => Some(Self::BudgetAdd),
-            "budget-transfer" => Some(Self::BudgetTransfer),
-            "budget-close" => Some(Self::BudgetClose),
-            _ => None,
-        }
-    }
-
-    const fn is_zhang_budget(self) -> bool {
-        matches!(self, Self::Budget | Self::BudgetAdd | Self::BudgetTransfer | Self::BudgetClose)
-    }
-}
 
 impl<'a> Analyzer<'a> {
     /// Attempt to parse an undated top-level directive (`option`, `include`,
@@ -67,15 +21,15 @@ impl<'a> Analyzer<'a> {
         let Ok((after_kw, kw)) = unquote_string_raw(text) else {
             return None;
         };
-        match kw {
-            "option" => Some(self.parse_option(lines, kw, after_kw)),
-            "include" => Some(self.parse_include(lines, kw, after_kw)),
-            "plugin" => Some(self.parse_plugin(lines, kw, after_kw)),
-            "pushtag" | "poptag" => Some(self.parse_push_pop_tag(lines, kw, after_kw)),
-            "pushmeta" => Some(self.parse_push_meta(lines, kw, after_kw)),
-            "popmeta" => Some(self.parse_pop_meta(lines, kw, after_kw)),
-            _ => None,
-        }
+        let parsed = match UndatedKeyword::parse(kw)? {
+            UndatedKeyword::Option => self.parse_option(lines, kw, after_kw),
+            UndatedKeyword::Include => self.parse_include(lines, kw, after_kw),
+            UndatedKeyword::Plugin => self.parse_plugin(lines, kw, after_kw),
+            UndatedKeyword::PushTag | UndatedKeyword::PopTag => self.parse_push_pop_tag(lines, kw, after_kw),
+            UndatedKeyword::PushMeta => self.parse_push_meta(lines, kw, after_kw),
+            UndatedKeyword::PopMeta => self.parse_pop_meta(lines, kw, after_kw),
+        };
+        Some(parsed)
     }
 
     /// Attempt to parse a dated directive (`open`, `close`, `balance`, `pad`,
@@ -95,7 +49,7 @@ impl<'a> Analyzer<'a> {
         let keyword = DatedKeyword::parse(kw)?;
         self.emit_slice(kw, TokenKind::Directive);
 
-        if keyword.is_zhang_budget() && self.dialect == Dialect::Beancount {
+        if !keyword.is_supported_in(self.dialect) {
             self.push_error_slice(kw, format!("`{kw}` is only supported in zhang format; use `custom \"{kw}\"` in beancount"));
             self.analyze_directive_metas(&lines[1..]);
             return Some(ParsedBlock::Invalid);

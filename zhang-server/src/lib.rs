@@ -16,6 +16,7 @@ use routes::account::*;
 use routes::commodity::*;
 use routes::common::*;
 use routes::document::*;
+use routes::editor::*;
 use routes::file::*;
 use routes::statistics::*;
 use routes::transaction::*;
@@ -51,8 +52,10 @@ mod balance_writes;
 pub mod broadcast;
 pub mod builtin;
 mod cells;
+pub mod editor_context;
 pub mod error;
 pub mod journals;
+mod names;
 pub mod plugin_writes;
 pub mod report;
 pub mod request;
@@ -131,6 +134,7 @@ impl GotchaApp for ServerApp {
             .route("/api/files/", get(get_file_content).put(update_file_content))
             .route("/api/files/:file_path/", get(get_file_content).put(update_file_content))
             .route("/api/files/:file_path/*rest", get(get_file_content).put(update_file_content))
+            .get("/api/editor/context", get_editor_context)
             .get("/api/journals", get_journals)
             .post("/api/transactions", create_new_transaction)
             .post("/api/transactions/preview", preview_new_transaction)

@@ -2,7 +2,7 @@
 //! line-level error-recovery diagnostics, and parsed block spans for lossless
 //! formatting.
 
-pub(crate) mod directives;
+mod directives;
 mod transaction;
 
 use nom::character::complete::{char, space0};

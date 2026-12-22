@@ -3,23 +3,26 @@
 //! beancount ledgers.
 //!
 //! This crate is the shared lexical foundation imported by `zhang-core`,
-//! `extensions/beancount`, and the lightweight WebAssembly editor binding
-//! (`bindings/editor-wasm`).
+//! `extensions/beancount`, the editor language features (`zhang-lsp`), and the
+//! lightweight WebAssembly editor binding (`bindings/editor-wasm`).
 
 #![forbid(unsafe_code)]
 
 mod analyze;
 mod blocks;
 pub mod format;
+pub mod keywords;
 pub mod lex;
 pub mod string;
 pub mod tokens;
 mod utf16;
 
 use crate::analyze::Analyzer;
+pub use crate::blocks::{slice_blocks, Block, BlockKind, LogicalLine};
 pub use crate::format::{FormatOptions, Formatter};
 pub use crate::lex::Dialect;
 pub use crate::tokens::{Analysis, Diagnostic, Severity, Token, TokenKind};
+pub use crate::utf16::LineIndex;
 
 /// Perform single-pass analysis of `source` in `dialect`, producing both
 /// semantic highlight tokens and error-recovery syntax diagnostics with UTF-16
