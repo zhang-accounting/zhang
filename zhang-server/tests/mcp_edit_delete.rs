@@ -294,7 +294,7 @@ async fn mcp_edit_flow_does_not_add_write_tag_distinguishes_null_vs_omitted_and_
         "postings": [
             {"account": "Assets:Broker", "amount": "-15", "currency": "AAPL", "comment": null},
             {"account": "Assets:Cash", "amount": "2250", "currency": "USD"},
-            {"account": "Income:CapGains"}
+            {"account": "Income:CapGains", "amount": null}
         ]
     });
     let prev = structured(&router, "preview_edit_transaction", edit_args.clone()).await;
@@ -371,4 +371,218 @@ end
     assert_eq!(txns["row_count"], 3);
     let col_names: Vec<&str> = txns["columns"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
     assert!(!col_names.contains(&"version"), "{col_names:?}");
+}
+
+#[tokio::test]
+async fn mcp_edit_requires_explicit_currency_and_amount_and_handles_account_rename() {
+    let body = r#"1970-01-01 commodity CNY
+1970-01-01 commodity USD
+1970-01-01 open Assets:Cash
+1970-01-01 open Expenses:Food
+1970-01-01 open Expenses:Dining
+
+2024-03-01 * "Cafe" "usd coffee"
+  ! Expenses:Food 10 USD ; keep me
+    receipt: "r-42"
+  Assets:Cash -10 USD
+"#;
+    // Operating currency is CNY while the transaction is in USD.
+    let dir = ledger_with("zhang:mcp", "  allowed_writes: \"transaction_edit\"\n", body);
+    let (router, _) = serving(&dir, &writable()).await;
+
+    let txns = structured(&router, "transactions", json!({"payee": "Cafe"})).await;
+    let id = cell(&txns, 0, "id").as_str().unwrap().to_owned();
+    let version = cell(&txns, 0, "version").as_str().unwrap().to_owned();
+
+    // 1. Omitting `currency` on a posting with `amount` MUST fail instead of silently defaulting to CNY!
+    let missing_currency = error_text(
+        &router,
+        "preview_edit_transaction",
+        json!({
+            "id": id,
+            "version": version,
+            "date": "2024-03-01",
+            "payee": "Cafe",
+            "narration": "updated",
+            "postings": [
+                {"account": "Expenses:Food", "amount": "10"},
+                {"account": "Assets:Cash", "amount": "-10"}
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        missing_currency.contains("currency") && missing_currency.contains("required"),
+        "{missing_currency}"
+    );
+
+    // 2. Omitting `amount` (not explicit null) MUST fail instead of silently turning it into an inferred posting!
+    let missing_amount = error_text(
+        &router,
+        "preview_edit_transaction",
+        json!({
+            "id": id,
+            "version": version,
+            "date": "2024-03-01",
+            "payee": "Cafe",
+            "narration": "updated",
+            "postings": [
+                {"account": "Expenses:Food", "amount": "10", "currency": "USD"},
+                {"account": "Assets:Cash"}
+            ]
+        }),
+    )
+    .await;
+    assert!(missing_amount.contains("amount") && missing_amount.contains("required"), "{missing_amount}");
+
+    // 3. Explicit `amount: null` IS accepted for the inferred posting.
+    let inferred = structured(
+        &router,
+        "preview_edit_transaction",
+        json!({
+            "id": id,
+            "version": version,
+            "date": "2024-03-01",
+            "payee": "Cafe",
+            "narration": "updated",
+            "postings": [
+                {"account": "Expenses:Food", "amount": "10", "currency": "USD"},
+                {"account": "Assets:Cash", "amount": null}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(inferred["ok"], true, "{inferred}");
+    assert!(inferred["text"].as_str().unwrap().contains("Expenses:Food 10 USD"), "{inferred}");
+
+    // 4. Renaming `account` with full fields from `get_transaction` preserves flag/comment/metas;
+    //    renaming without them does not match the old account (documented behavior).
+    let renamed_full = structured(
+        &router,
+        "preview_edit_transaction",
+        json!({
+            "id": id,
+            "version": version,
+            "date": "2024-03-01",
+            "payee": "Cafe",
+            "narration": "reclassified",
+            "postings": [
+                {
+                    "account": "Expenses:Dining",
+                    "amount": "10",
+                    "currency": "USD",
+                    "flag": "!",
+                    "comment": "keep me",
+                    "metas": [{"key": "receipt", "value": "r-42"}]
+                },
+                {"account": "Assets:Cash", "amount": "-10", "currency": "USD"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(renamed_full["ok"], true, "{renamed_full}");
+    let full_text = renamed_full["text"].as_str().unwrap();
+    assert!(full_text.contains("! Expenses:Dining 10 USD ; keep me"), "{full_text}");
+    assert!(full_text.contains("receipt: \"r-42\""), "{full_text}");
+}
+
+#[tokio::test]
+async fn mcp_delete_and_readd_same_transaction_clears_tombstone_and_twin_error_forbids_retry() {
+    let body = r#"1970-01-01 commodity CNY
+1970-01-01 open Assets:Cash
+1970-01-01 open Expenses:Food
+
+2024-03-01 * "TwinShop" "same"
+  Expenses:Food 12 CNY
+  Assets:Cash -12 CNY
+
+2024-03-01 * "TwinShop" "same"
+  Expenses:Food 12 CNY
+  Assets:Cash -12 CNY
+"#;
+    let dir = ledger_with(
+        "zhang:mcp",
+        "  allowed_writes: \"transaction\"\n  allowed_writes: \"transaction_edit\"\n  allowed_writes: \"transaction_delete\"\n",
+        body,
+    );
+    let (router, reload) = serving(&dir, &writable()).await;
+
+    // Part A (M3 trigger a): add a transaction at EOF, delete it, re-add the exact same transaction,
+    // then edit it -> MUST succeed (append clears the matching tombstone for the newly written entry).
+    let add_args = json!({
+        "date": "2024-03-05",
+        "payee": "RestoredShop",
+        "narration": "lunch",
+        "postings": [
+            {"account": "Expenses:Food", "amount": "25", "currency": "CNY"},
+            {"account": "Assets:Cash", "amount": "-25", "currency": "CNY"}
+        ]
+    });
+    let prev_add = structured(&router, "preview_transaction", add_args.clone()).await;
+    let mut commit_add = add_args.clone();
+    commit_add["token"] = prev_add["token"].clone();
+    structured(&router, "add_transaction", commit_add).await;
+    reload.reload_and_wait().await.unwrap();
+
+    let added = structured(&router, "transactions", json!({"payee": "RestoredShop"})).await;
+    let added_id = cell(&added, 0, "id").as_str().unwrap().to_owned();
+    let added_ver = cell(&added, 0, "version").as_str().unwrap().to_owned();
+
+    // Delete the EOF transaction (records tombstone for (added_id, added_ver))
+    let deleted = structured(&router, "delete_transaction", json!({"id": added_id, "version": added_ver})).await;
+    assert_eq!(deleted["deleted"], true);
+    reload.reload_and_wait().await.unwrap();
+
+    // Re-add the EXACT same transaction at EOF (lands at the same offset -> same id & same version!)
+    let prev_readd = structured(&router, "preview_transaction", add_args.clone()).await;
+    let mut commit_readd = add_args;
+    commit_readd["token"] = prev_readd["token"].clone();
+    structured(&router, "add_transaction", commit_readd).await;
+    reload.reload_and_wait().await.unwrap();
+
+    let readded = structured(&router, "transactions", json!({"payee": "RestoredShop"})).await;
+    let readded_id = cell(&readded, 0, "id").as_str().unwrap().to_owned();
+    let readded_ver = cell(&readded, 0, "version").as_str().unwrap().to_owned();
+    assert_eq!(readded_id, added_id, "re-added EOF transaction lands at the same offset/id");
+    assert_eq!(readded_ver, added_ver, "re-added transaction has the same content/version");
+
+    // Editing the re-added transaction MUST succeed (not blocked by its own earlier tombstone!)
+    let edit_readded = json!({
+        "id": readded_id,
+        "version": readded_ver,
+        "date": "2024-03-05",
+        "payee": "RestoredShop",
+        "narration": "lunch updated",
+        "postings": [
+            {"account": "Expenses:Food", "amount": "25", "currency": "CNY"},
+            {"account": "Assets:Cash", "amount": "-25", "currency": "CNY"}
+        ]
+    });
+    let prev_edit = structured(&router, "preview_edit_transaction", edit_readded.clone()).await;
+    assert_eq!(prev_edit["ok"], true, "{prev_edit}");
+    let mut commit_edit = edit_readded;
+    commit_edit["token"] = prev_edit["token"].clone();
+    let edited = structured(&router, "edit_transaction", commit_edit).await;
+    assert_eq!(edited["updated"], true, "{edited}");
+    reload.reload_and_wait().await.unwrap();
+
+    // Part B (M3 trigger b): delete one of two adjacent identical twins; attempting to delete the shifted
+    // twin via MCP MUST return a tombstone error that forbids retrying (no misleading retry hint!).
+    let twins = structured(&router, "transactions", json!({"payee": "TwinShop"})).await;
+    assert_eq!(twins["row_count"], 2);
+    // `transactions` orders newest/highest seq first; pick the first in file (row 1) so row 0 shifts into its offset
+    let first_twin_id = cell(&twins, 1, "id").as_str().unwrap().to_owned();
+    let twin_ver = cell(&twins, 1, "version").as_str().unwrap().to_owned();
+    let del_first = structured(&router, "delete_transaction", json!({"id": first_twin_id, "version": twin_ver})).await;
+    assert_eq!(del_first["deleted"], true);
+    reload.reload_and_wait().await.unwrap();
+
+    let shifted = structured(&router, "transactions", json!({"payee": "TwinShop"})).await;
+    assert_eq!(shifted["row_count"], 1);
+    assert_eq!(cell(&shifted, 0, "id").as_str().unwrap(), first_twin_id);
+    let err_msg = error_text(&router, "delete_transaction", json!({"id": first_twin_id, "version": twin_ver})).await;
+    assert!(err_msg.contains("tombstone"), "{err_msg}");
+    assert!(err_msg.contains("Do not retry"), "{err_msg}");
+    assert!(err_msg.contains("web UI"), "{err_msg}");
+    assert!(!err_msg.contains("wait briefly"), "must not tell model to retry: {err_msg}");
 }

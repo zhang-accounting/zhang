@@ -218,8 +218,8 @@ token 的有效期是十分钟，并且只对一个账本状态有效：在此�
 原地修改与删除已有交易（需分别授予 `"transaction_edit"` / `"transaction_delete"`）：
 
 - 修改或删除前先调用 `get_transaction(id)` 读取完整无损的原字段、`version`（源文本 64 位小写 SHA-256）、`raw_text` 与 `edit_drops_text`。
-- 修改走双步流程（`preview_edit_transaction` → `edit_transaction`，均必填 `id` 与 `version`）：省略可选字段表示保留原值，显式传入 `null` 表示清除字段，且编辑时不会自动追加 `write_tag`（`#mcp`）。预览同时返回 `original_text` 与新 `text` 以及 `edit_drops_text` 告警，便于确认后再提交。
-- 删除走单步流程（`delete_transaction(id, version)`，带 `destructiveHint: true`），并通过 tombstone 机制防止相同文本的相邻交易被误删。
+- 修改走双步流程（`preview_edit_transaction` → `edit_transaction`，均必填 `id` 与 `version`）：省略可选顶层字段表示保留原值，显式传入 `null` 表示清除字段，且编辑时不会自动追加 `write_tag`（`#mcp`）。`postings` 为整组替换：每条分录必须写明 `amount`（带显式 `currency` 的小数字符串，编辑绝不默认使用记账本位币），或显式传 `amount: null` 表示由账本推算；只有能匹配到原分录的条目才会继承省略的 `cost`/`price`/`comment`/`flag`/`metas`，因此修改账户名（或修改同一账户多条分录的金额）时必须带全该分录的所有字段以免丢失。预览同时返回 `original_text` 与新 `text` 以及 `edit_drops_text` 告警，便于确认后再提交。
+- 删除走单步流程（`delete_transaction(id, version)`，带 `destructiveHint: true`），并通过 tombstone 机制防止相同文本的相邻交易被误删。注意：若两笔内容完全相同的交易相邻且已删除其中一笔，顶上同一位置的孪生交易会在 24 小时内（或服务重启前）受 tombstone 保护，期间无法经 MCP 修改或删除，请在网页界面或账本文件中直接处理。
 - 无论修改（文本长度变化时）还是删除，都会偏移同一文件后续交易的字节偏移量并导致其 `id` 重算；同时提交后会异步重载账本，操作其他交易前须重新查询，遇到 `conflict` 时稍候重查再试。
 
 ## 限制
@@ -248,7 +248,7 @@ token 的有效期是十分钟，并且只对一个账本状态有效：在此�
 ## 安全
 
 - 工具返回的一切，包括收款人、摘要和元数据，都会发送给助手的模型。只连接你信任其提供方处理你账本的客户端。
-- 未启用登录时，任何能访问该端口的人都能通过这个端点读取账本，就像通过 API 的其他部分一样；开启写入后还能向账本追加内容。请启用登录，或把张记账绑定到 localhost。
+- 未启用登录时，任何能访问该端口的人都能通过这个端点读取账本，就像通过 API 的其他部分一样；开启写入后还能按已授予的 `allowed_writes` 权限修改账本（包括在授予对应权限时修改或删除交易）。请启用登录，或把张记账绑定到 localhost。
 - 写入按能力种类独立授权（`transaction`、`open`、`price`、`transaction_edit`、`transaction_delete`）：仅开追加授权无法修改或删除已有记录，编辑/删除工具未显式授权时严格隐藏。每次写入均与网页界面一样经过校验，受乐观锁保护（`token` 以及改/删必填的 `version`、`get_unchanged` 和 tombstone），并由张记账记录日志。
 - 插件不能访问网络、不能读取文件；它不持有凭据（张记账从不把 `Authorization` 请求头传给插件）。
 - 网页不能凭你浏览器的会话调用这个端点：`Origin` 检查只放行张记账自己在 `localhost` 上提供的页面和你在 `allowed_origins` 中列出的来源，所以恶意网站无法通过 DNS 重绑定访问你机器上的张记账。

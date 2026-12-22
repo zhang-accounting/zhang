@@ -151,11 +151,17 @@ respective grant are present.
 In-place edits (`transaction_edit`) and deletes (`transaction_delete`) enforce single-directive batches
 (`directives.len() == 1`), require both a valid transaction UUID `id` and 64-char lowercase hex `version`, reject
 plugin-synthesized and `pad`/`balance` padding transactions, check `tombstones` and on-disk `get_unchanged` (mapping
-external edits or stale versions to `conflict`), sign operation-tagged `Replace`/`Delete` payloads into the HMAC
-token, and update tombstones on commit (adding `old_version` and immediately removing `new_version` on edits to
-prevent false `A → B → A` conflicts under asynchronous reload). Edit validation preserves the distinction between
-omitted optional keys (keep original) and explicit `null` (clear), passes `null` through to the host, and does not
-auto-add `write_tag`.
+external edits or stale versions to `conflict`, and always advancing generation + requesting a reload even on commit
+failure so non-local backends without file watchers refresh their snapshot), sign operation-tagged `Replace`/`Delete`
+payloads into the HMAC token, and update tombstones on commit (adding `old_version` and immediately removing
+`new_version` on edits to prevent false `A → B → A` conflicts under asynchronous reload; appends also clear matching
+tombstones for newly appended directives). When a tombstone blocks a shifted identical twin transaction, the host
+returns a dedicated non-retryable tombstone conflict and `mcp.lua` directs the caller to the web UI or ledger file
+rather than suggesting a retry. Edit validation preserves the distinction between omitted optional top-level keys (keep
+original) and explicit `null` (clear), passes `null` through to the host, does not auto-add `write_tag`, and treats
+`postings` as full-list replacement requiring explicit `amount` (`null` to infer) and explicit `currency` whenever
+`amount` is given (never silently falling back to the operating currency); only matched postings inherit omitted
+`cost`/`price`/`comment`/`flag`/`metas`.
 
 The flow and the token: `preview_transaction` sends one `transaction` directive to `zhang.write.preview`; the host
 validates it exactly as `POST /api/transactions/preview` does, exports the text, chooses the file by the ledger's

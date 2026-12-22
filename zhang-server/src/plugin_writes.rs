@@ -321,15 +321,36 @@ fn committed(
     match planned.action {
         PlannedAction::Append { directives } => {
             let entries = directives.len();
-            let appended = ledger.data_source.append_files(ledger, directives);
+            let appended = ledger.data_source.append_files_recorded(ledger, directives);
             // whatever landed, the files may be ahead of the ledger served: every token is void, nothing else is
             // committed until the ledger reloaded, and the reload is asked for here, before the plugin can answer
             let generation = reload_sender.next_generation();
             reload_sender.mark_written();
-            let files = match appended {
-                Ok(files) => files,
+            let recorded = match appended {
+                Ok(recorded) => recorded,
                 Err(failure) => return Err(partial_write(&planned.entries, &failure)),
             };
+            // Clear any matching tombstone for directives this append just wrote (for example, deleting the last
+            // transaction of a file and re-adding the exact same text at the exact same offset).
+            {
+                let mut tombstones = reload_sender.tombstones();
+                for (path, start, raw_text) in &recorded.entries {
+                    let trimmed = String::from_utf8_lossy(raw_text);
+                    let trimmed = trimmed.trim_end_matches(['\n', '\r']);
+                    if !trimmed.is_empty() {
+                        let span = zhang_ast::SpanInfo {
+                            start: *start,
+                            end: start + trimmed.len(),
+                            content: String::new(),
+                            filename: Some(std::path::PathBuf::from(path)),
+                            ..zhang_ast::SpanInfo::default()
+                        };
+                        let id = <Uuid as zhang_core::utils::id::FromSpan>::from_span(&span);
+                        let version = crate::util::sha256_hex(trimmed.as_bytes());
+                        tombstones.remove(id, &version);
+                    }
+                }
+            }
             let bytes = planned
                 .signed_ops
                 .iter()
@@ -347,11 +368,11 @@ fn committed(
                     id: None,
                     version: None,
                 },
-                files,
+                files: recorded.files,
             })
         }
-        PlannedAction::Replace(plan) => edit::commit_replace(ledger, reload_sender, plan),
-        PlannedAction::Delete(plan) => edit::commit_delete(ledger, reload_sender, plan),
+        PlannedAction::Replace(plan) => plan.commit(ledger, reload_sender),
+        PlannedAction::Delete(plan) => plan.commit(ledger, reload_sender),
     }
 }
 

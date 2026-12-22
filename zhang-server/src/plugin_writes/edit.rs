@@ -23,11 +23,11 @@ use crate::error::ServerError;
 use crate::request::CreateTransactionRequest;
 use crate::response::TransactionPreviewErrorEntity;
 use crate::routes::transaction::{
-    check_version, editable_file, inherit_omitted_posting_metas, original_transaction, remove_directive_text, time_in_its_place, transaction_from_request,
-    transaction_id, written_as_transaction, IDEMPOTENCY_KEY_META,
+    editable_file, inherit_omitted_posting_metas, original_transaction, remove_directive_text, time_in_its_place, transaction_from_request, transaction_id,
+    written_as_transaction, IDEMPOTENCY_KEY_META,
 };
 use crate::util::sha256_hex;
-use crate::ReloadSender;
+use crate::{journals, ReloadSender};
 
 /// Whether `version` is a 64-character lowercase hexadecimal SHA-256 digest.
 fn is_version_hex(version: &str) -> bool {
@@ -71,6 +71,33 @@ fn map_server_error(error: ServerError) -> HostError {
     }
 }
 
+/// Verify that `span` still has `version` and is not blocked by a recent tombstone, returning
+/// plugin-appropriate conflict guidance (since plugins always require `version`, they cannot
+/// bypass tombstones by omitting `If-Match`).
+fn check_plugin_version(span: &TransactionInfoDomain, id: Uuid, version: &str, reload_sender: &ReloadSender) -> Result<(), HostError> {
+    let current = journals::transaction_version(&span.span);
+    let Some(current) = current.filter(|current| current == version) else {
+        return Err(HostError::new(
+            HostErrorKind::Conflict,
+            format!(
+                "the transaction {id} is not the version {version}: it changed since it was read, or another \
+                 transaction took its place and its id, so nothing was written. Re-query the ledger and try again"
+            ),
+        ));
+    };
+    if reload_sender.tombstones().contains(id, &current) {
+        return Err(HostError::new(
+            HostErrorKind::Conflict,
+            format!(
+                "tombstone: a transaction with identical content at {id} was deleted or replaced lately, and another \
+                 transaction written alike took its place and its id, so nothing was written. Retrying with the same \
+                 id and version will not succeed; edit or delete that twin transaction in the web UI or ledger file directly"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Locate the target transaction and verify it is file-backed, written as a transaction (not a
 /// `pad`/`balance` padding entry), and matches `version` without hitting a tombstone.
 fn resolve_target(ledger: &Ledger, reload_sender: &ReloadSender, id: Uuid, version: &str) -> Result<(TransactionInfoDomain, String), HostError> {
@@ -79,7 +106,7 @@ fn resolve_target(ledger: &Ledger, reload_sender: &ReloadSender, id: Uuid, versi
         .ok_or_else(|| map_server_error(ServerError::NoSuchTransaction(id)))?;
     let file = editable_file(ledger, &span).map_err(map_server_error)?;
     written_as_transaction(ledger, &span).map_err(map_server_error)?;
-    check_version(&span, Some(&[version.to_owned()]), reload_sender).map_err(map_server_error)?;
+    check_plugin_version(&span, id, version, reload_sender)?;
     Ok((span, file))
 }
 
@@ -314,73 +341,94 @@ pub(super) fn plan_delete(ledger: &Ledger, reload_sender: &ReloadSender, value: 
     })
 }
 
-/// Commit a verified in-place transaction replacement, checking that the file has not changed on
-/// disk, updating tombstones to block stale retries while clearing `new_version` (preventing false
-/// conflicts on `A -> B -> A` round-trips), and scheduling an asynchronous reload.
-pub(super) fn commit_replace(ledger: &Ledger, reload_sender: &ReloadSender, plan: ReplacePlan) -> Result<Commit, HostError> {
-    let mut content = ledger
-        .data_source
-        .get_unchanged(plan.path.clone(), std::slice::from_ref(&plan.span.span))
-        .map_err(|err| map_server_error(ServerError::from(err)))?;
-    content
-        .text
-        .replace_by_span(&SpanInfo::simple(plan.span.span_start, plan.span.span_end), &plan.new_text);
-    ledger
-        .data_source
-        .save(ledger, plan.path.clone(), &content.into_bytes())
-        .map_err(|err| HostError::new(HostErrorKind::Io, format!("the ledger's file {} could not be written: {err}", plan.path)))?;
+impl ReplacePlan {
+    /// Commit a verified in-place transaction replacement, checking that the file has not changed on
+    /// disk, voiding prior preview tokens and requesting an asynchronous reload even if the file
+    /// changed or saving failed (so non-local backends without file watchers refresh their
+    /// snapshot), and updating tombstones on success while clearing `new_version` (preventing false
+    /// conflicts on `A -> B -> A` round-trips).
+    pub(super) fn commit(self, ledger: &Ledger, reload_sender: &ReloadSender) -> Result<Commit, HostError> {
+        let written: Result<(), HostError> = (|| {
+            let mut content = ledger
+                .data_source
+                .get_unchanged(self.path.clone(), std::slice::from_ref(&self.span.span))
+                .map_err(|err| map_server_error(ServerError::from(err)))?;
+            content
+                .text
+                .replace_by_span(&SpanInfo::simple(self.span.span_start, self.span.span_end), &self.new_text);
+            ledger
+                .data_source
+                .save(ledger, self.path.clone(), &content.into_bytes())
+                .map_err(|err| HostError::new(HostErrorKind::Io, format!("the ledger's file {} could not be written: {err}", self.path)))?;
+            Ok(())
+        })();
 
-    let new_trimmed = plan.new_text.trim_end_matches(['\n', '\r']);
-    let new_version = sha256_hex(new_trimmed.as_bytes());
-    if plan.span.span.content != new_trimmed {
-        let mut tombstones = reload_sender.tombstones();
-        tombstones.add(plan.id, plan.old_version);
-        // Plugin commits reload asynchronously (without REST's synchronous `answered()`), so remove
-        // `new_version` immediately to avoid false tombstone conflicts if a later edit reverts A -> B -> A.
-        tombstones.remove(plan.id, &new_version);
+        // Always advance generation and request a reload, even when `get_unchanged` detected an
+        // external change or `save` failed mid-flight, matching `Append` and REST `wrote()`.
+        let generation = reload_sender.next_generation();
+        reload_sender.mark_written();
+        written?;
+
+        let new_trimmed = self.new_text.trim_end_matches(['\n', '\r']);
+        let new_version = sha256_hex(new_trimmed.as_bytes());
+        if self.span.span.content != new_trimmed {
+            let mut tombstones = reload_sender.tombstones();
+            tombstones.add(self.id, self.old_version);
+            // Plugin commits reload asynchronously (without REST's synchronous `answered()`), so remove
+            // `new_version` immediately to avoid false tombstone conflicts if a later edit reverts A -> B -> A.
+            tombstones.remove(self.id, &new_version);
+        }
+        Ok(Commit {
+            committed: WriteCommitted {
+                file: self.path.clone(),
+                bytes: self.new_text.len(),
+                entries: 1,
+                generation,
+                id: Some(self.id.to_string()),
+                version: Some(new_version),
+            },
+            files: vec![self.path],
+        })
     }
-    let generation = reload_sender.next_generation();
-    reload_sender.mark_written();
-    Ok(Commit {
-        committed: WriteCommitted {
-            file: plan.path.clone(),
-            bytes: plan.new_text.len(),
-            entries: 1,
-            generation,
-            id: Some(plan.id.to_string()),
-            version: Some(new_version),
-        },
-        files: vec![plan.path],
-    })
 }
 
-/// Commit a verified in-place transaction deletion, checking that the file has not changed on
-/// disk, recording the deleted `(id, old_version)` tombstone, and scheduling an asynchronous reload.
-pub(super) fn commit_delete(ledger: &Ledger, reload_sender: &ReloadSender, plan: DeletePlan) -> Result<Commit, HostError> {
-    let mut content = ledger
-        .data_source
-        .get_unchanged(plan.path.clone(), std::slice::from_ref(&plan.span.span))
-        .map_err(|err| map_server_error(ServerError::from(err)))?;
-    let before_len = content.text.len();
-    remove_directive_text(&mut content.text, plan.span.span_start, plan.span.span_end);
-    let removed_bytes = before_len.saturating_sub(content.text.len());
-    ledger
-        .data_source
-        .save(ledger, plan.path.clone(), &content.into_bytes())
-        .map_err(|err| HostError::new(HostErrorKind::Io, format!("the ledger's file {} could not be written: {err}", plan.path)))?;
+impl DeletePlan {
+    /// Commit a verified in-place transaction deletion, checking that the file has not changed on
+    /// disk, voiding prior preview tokens and requesting an asynchronous reload even on failure,
+    /// and recording the deleted `(id, old_version)` tombstone on success.
+    pub(super) fn commit(self, ledger: &Ledger, reload_sender: &ReloadSender) -> Result<Commit, HostError> {
+        let written: Result<usize, HostError> = (|| {
+            let mut content = ledger
+                .data_source
+                .get_unchanged(self.path.clone(), std::slice::from_ref(&self.span.span))
+                .map_err(|err| map_server_error(ServerError::from(err)))?;
+            let before_len = content.text.len();
+            remove_directive_text(&mut content.text, self.span.span_start, self.span.span_end);
+            let removed_bytes = before_len.saturating_sub(content.text.len());
+            ledger
+                .data_source
+                .save(ledger, self.path.clone(), &content.into_bytes())
+                .map_err(|err| HostError::new(HostErrorKind::Io, format!("the ledger's file {} could not be written: {err}", self.path)))?;
+            Ok(removed_bytes)
+        })();
 
-    reload_sender.tombstones().add(plan.id, plan.old_version);
-    let generation = reload_sender.next_generation();
-    reload_sender.mark_written();
-    Ok(Commit {
-        committed: WriteCommitted {
-            file: plan.path.clone(),
-            bytes: removed_bytes,
-            entries: 1,
-            generation,
-            id: Some(plan.id.to_string()),
-            version: None,
-        },
-        files: vec![plan.path],
-    })
+        // Always advance generation and request a reload, even when `get_unchanged` detected an
+        // external change or `save` failed mid-flight.
+        let generation = reload_sender.next_generation();
+        reload_sender.mark_written();
+        let removed_bytes = written?;
+
+        reload_sender.tombstones().add(self.id, self.old_version);
+        Ok(Commit {
+            committed: WriteCommitted {
+                file: self.path.clone(),
+                bytes: removed_bytes,
+                entries: 1,
+                generation,
+                id: Some(self.id.to_string()),
+                version: None,
+            },
+            files: vec![self.path],
+        })
+    }
 }

@@ -317,10 +317,16 @@ async fn delete_twin_records_tombstone_and_blocks_duplicate_delete_of_shifted_tw
     assert_eq!(remaining["rows"][0][0], first_id);
     assert_eq!(remaining["rows"][0][1], version);
 
-    // Retrying the delete with the tombstoned (first_id, version) MUST conflict and leave the twin intact
+    // Retrying the delete with the tombstoned (first_id, version) MUST conflict with a non-retryable plugin tombstone message
     let (kind, message) = err(&preview(&router, delete_first).await);
     assert_eq!(kind, "conflict");
+    assert!(message.starts_with("tombstone:"), "{message}");
     assert!(message.contains("deleted or replaced lately"), "{message}");
+    assert!(message.contains("web UI"), "{message}");
+    assert!(
+        !message.contains("If-Match"),
+        "plugin error should not suggest REST If-Match workaround: {message}"
+    );
     assert_eq!(read(scratch.dir(), "main.zhang").matches("\"coffee\"").count(), 1);
 }
 
@@ -504,4 +510,129 @@ async fn beancount_edit_preserves_bare_meta_and_time_position() {
         text,
         "2026-02-10 * \"Cafe\" \"afternoon\"\n  time: \"08:30:00\"\n  count: 42\n  Expenses:Food 5 USD\n  Assets:Cash -5 USD"
     );
+}
+
+#[tokio::test]
+async fn external_file_change_on_edit_and_delete_commit_triggers_reload_without_manual_reload() {
+    let body = r#"1970-01-01 open Assets:Cash
+1970-01-01 open Expenses:Food USD
+
+2026-02-10 * "Cafe" "original-one"
+  Expenses:Food 5 USD
+  Assets:Cash -5 USD
+
+2026-02-11 * "Cafe" "original-two"
+  Expenses:Food 6 USD
+  Assets:Cash -6 USD
+"#;
+    let scratch = ledger_with(
+        "main.zhang",
+        r#"["transaction_edit","transaction_delete"]"#,
+        &["transaction_edit", "transaction_delete"],
+        body,
+    );
+    let policy = PluginPolicy {
+        level: PluginLevel::Write,
+        ..PluginPolicy::default()
+    };
+    let source = data_source_for(scratch.main());
+    let ledger = Ledger::load_with_policy(scratch.dir().to_path_buf(), scratch.main().to_owned(), source, Clock::System, Arc::new(policy)).unwrap();
+    let ledger = Arc::new(RwLock::new(ledger));
+    let (sender, receiver) = tokio::sync::mpsc::channel(8);
+    let reload_sender = Arc::new(ReloadSender::new(sender));
+    let router = Router::new()
+        .route(ROUTE, any(route_to_plugin))
+        .route("/api/query", post(run_query))
+        .with_state(PluginRouteState::new(SharedLedger(ledger.clone()), reload_sender.clone()));
+
+    let txns = bql(&router, "SELECT id, version FROM #transactions ORDER BY seq").await;
+    let first_id = txns["rows"][0][0].as_str().unwrap().to_owned();
+    let first_ver = txns["rows"][0][1].as_str().unwrap().to_owned();
+
+    // 1. Preview edit, externally modify the file, commit -> Conflict MUST mark write_pending + queue reload
+    let edit_batch = json!([{
+        "kind": "transaction_edit",
+        "id": first_id,
+        "version": first_ver,
+        "datetime": "2026-02-10",
+        "payee": "Cafe",
+        "narration": "plugin-edit",
+        "postings": [
+            {"account": "Expenses:Food", "unit": {"number": "5", "commodity": "USD"}},
+            {"account": "Assets:Cash", "unit": {"number": "-5", "commodity": "USD"}}
+        ]
+    }]);
+    let prev = ok(&preview(&router, edit_batch.clone()).await).clone();
+    let main_path = scratch.dir().join("main.zhang");
+    let on_disk = std::fs::read_to_string(&main_path).unwrap();
+    std::fs::write(&main_path, on_disk.replace("original-one", "external-one")).unwrap();
+
+    let gen_before = reload_sender.generation();
+    let (kind, msg) = err(&commit(&router, edit_batch, &prev["token"]).await);
+    assert_eq!(kind, "conflict");
+    assert!(msg.contains("changed since the ledger was loaded"), "{msg}");
+    assert!(reload_sender.write_pending(), "failed edit commit must mark write_pending");
+    assert!(reload_sender.generation() > gen_before, "failed edit commit must void prior tokens");
+
+    // Start the reload listener WITHOUT calling reload_and_wait(): the queued signal from commit alone must reload!
+    start_reload_listener(ledger.clone(), Broadcaster::create(), reload_sender.clone(), receiver);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while reload_sender.write_pending() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("queued reload signal should clear write_pending automatically");
+
+    // Re-querying sees the external edit and a fresh edit succeeds
+    let refreshed = bql(&router, "SELECT id, version, narration FROM #transactions ORDER BY seq").await;
+    assert_eq!(refreshed["rows"][0][2], "external-one");
+    let fresh_id = refreshed["rows"][0][0].as_str().unwrap().to_owned();
+    let fresh_ver = refreshed["rows"][0][1].as_str().unwrap().to_owned();
+    let retry_edit = json!([{
+        "kind": "transaction_edit",
+        "id": fresh_id,
+        "version": fresh_ver,
+        "datetime": "2026-02-10",
+        "payee": "Cafe",
+        "narration": "retried-edit",
+        "postings": [
+            {"account": "Expenses:Food", "unit": {"number": "5", "commodity": "USD"}},
+            {"account": "Assets:Cash", "unit": {"number": "-5", "commodity": "USD"}}
+        ]
+    }]);
+    let retry_prev = ok(&preview(&router, retry_edit.clone()).await).clone();
+    ok(&commit(&router, retry_edit, &retry_prev["token"]).await);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while reload_sender.write_pending() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("commit reload should complete");
+
+    // 2. Same check for delete commit hitting FileChanged: must queue reload automatically
+    let after = bql(&router, "SELECT id, version FROM #transactions ORDER BY seq").await;
+    let second_id = after["rows"][1][0].as_str().unwrap().to_owned();
+    let second_ver = after["rows"][1][1].as_str().unwrap().to_owned();
+    let del_batch = json!([{"kind": "transaction_delete", "id": second_id, "version": second_ver}]);
+    let del_prev = ok(&preview(&router, del_batch.clone()).await).clone();
+    let on_disk = std::fs::read_to_string(&main_path).unwrap();
+    std::fs::write(&main_path, on_disk.replace("original-two", "external-two")).unwrap();
+
+    let (kind, msg) = err(&commit(&router, del_batch, &del_prev["token"]).await);
+    assert_eq!(kind, "conflict");
+    assert!(msg.contains("changed since the ledger was loaded"), "{msg}");
+    // Listener automatically reloads from the queued signal (no manual reload_and_wait!)
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let rows = bql(&router, "SELECT narration FROM #transactions ORDER BY seq").await;
+            if rows["rows"][1][0] == "external-two" && !reload_sender.write_pending() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("failed delete commit must trigger automatic reload");
 }

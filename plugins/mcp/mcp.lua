@@ -365,8 +365,13 @@ local function instructions()
       text = text .. " To edit an existing transaction, always call `get_transaction` first to read all original fields, "
         .. "`version`, `raw_text` and `edit_drops_text`; then call `preview_edit_transaction` and show the user both "
         .. "`original_text` and `text` (warning when `edit_drops_text` is true), and only once the user agrees call "
-        .. "`edit_transaction` with the same arguments and `token`. On edits, omitting an optional field keeps its "
-        .. "original value while passing `null` clears it, and `write_tag` is not automatically added."
+        .. "`edit_transaction` with the same arguments and `token`. On edits, omitting an optional top-level field "
+        .. "keeps its original value while passing `null` clears it, and `write_tag` is not automatically added. "
+        .. "`postings` replaces the full posting list: every posting must specify `amount` (a decimal string with "
+        .. "explicit `currency`, never defaulting to the operating currency) or `amount: null` for the one inferred "
+        .. "posting; only postings matched to an original posting inherit omitted `cost`/`price`/`comment`/`flag`/`metas`, "
+        .. "so when renaming an account (or changing amounts on an account with multiple postings) pass all of that "
+        .. "posting's fields explicitly."
     end
     if can_delete then
       text = text .. " To delete an existing transaction, call `get_transaction` first to inspect it and read its "
@@ -534,19 +539,26 @@ local function metas_schema(nullable)
   return { anyOf = { map_schema, list_schema } }
 end
 
-local function postings_schema(nullable_fields)
+local function postings_schema(is_edit)
   local properties = {}
   for field, description in pairs(POSTING_FIELDS) do
+    local desc = description
+    if is_edit and field == "amount" then
+      desc = 'required on edits: the units as a decimal string (e.g. "4.50" or "-120") with explicit `currency`, or explicit `null` on the one posting the ledger should infer'
+    elseif is_edit and field == "currency" then
+      desc = "required whenever `amount` is given on edits (never defaults to the operating currency); omit or pass null only when `amount` is null"
+    end
     if field == "metas" then
-      local s = metas_schema(nullable_fields)
-      s.description = description
+      local s = metas_schema(is_edit)
+      s.description = desc
       properties[field] = s
     else
-      local ty = (nullable_fields and field ~= "account") and { "string", "null" } or "string"
-      properties[field] = { type = ty, description = description, maxLength = field == "account" and MAX_ACCOUNT or MAX_TEXT }
+      local ty = (is_edit and field ~= "account") and { "string", "null" } or "string"
+      properties[field] = { type = ty, description = desc, maxLength = field == "account" and MAX_ACCOUNT or MAX_TEXT }
     end
   end
-  return { type = "array", minItems = 1, items = { type = "object", properties = properties, required = { "account" }, additionalProperties = false } }
+  local req = is_edit and { "account", "amount" } or { "account" }
+  return { type = "array", minItems = 1, items = { type = "object", properties = properties, required = req, additionalProperties = false } }
 end
 
 local function arg_schema(a)
@@ -633,9 +645,12 @@ local function check_metas_value(where, value)
 end
 
 -- the postings of a write tool: a non-empty list of objects with string fields (plus optional `metas`); amounts are
--- decimal strings
+-- decimal strings. On edits (`a.kind == "edit_postings"`), `amount` is required (either a decimal string paired with
+-- an explicit non-empty `currency`, or explicit `json.null` to let the ledger infer it) so omitted fields never
+-- silently swap currencies or drop amounts.
 local function check_postings(a, value)
   local wrong = function(what) return fmt("the argument `%s` must be %s", a.name, what) end
+  local is_edit = a.kind == "edit_postings"
   if not is_array(value) or #value == 0 then
     return nil, wrong("a non-empty list of postings {account, amount, currency, cost, price, comment, flag, metas}")
   end
@@ -671,6 +686,14 @@ local function check_postings(a, value)
     if type(posting.account) ~= "string" or trim(posting.account) == "" then return nil, fmt("the argument `%s.account` is required", where) end
     if type(posting.currency) == "string" and type(posting.amount) ~= "string" then
       return nil, fmt("the argument `%s.currency` needs an `amount`: a posting without an amount is the one the ledger infers, in any commodity", where)
+    end
+    if is_edit then
+      if posting.amount == nil then
+        return nil, fmt("the argument `%s.amount` is required on edits: pass a decimal string (with `currency`) or explicit `null` to let the ledger infer it", where)
+      end
+      if type(posting.amount) == "string" and (type(posting.currency) ~= "string" or trim(posting.currency) == "") then
+        return nil, fmt("the argument `%s.currency` is required whenever `%s.amount` is given on edits (edits never default to the operating currency; call `get_transaction` first)", where, where)
+      end
     end
   end
   return true
@@ -1292,6 +1315,9 @@ local function with_host(run, conflict_remedy, preview_name, commit_name)
   if ok then return result end
   local kind, message = host_failure(result)
   if kind == "conflict" then
+    if message:find("tombstone:", 1, true) then
+      tool_error("the ledger refused this operation due to tombstone protection (" .. message .. "). Do not retry with the same id and version; ask the user to edit or delete this twin transaction in the web UI or directly in the ledger file")
+    end
     if conflict_remedy then
       tool_error("the ledger changed or is reloading (" .. message .. "): " .. conflict_remedy)
     end
@@ -1375,8 +1401,7 @@ local function edit_transaction_directive(call)
   for _, posting in ipairs(args.postings) do
     local it = { account = trim(posting.account) }
     if type(posting.amount) == "string" then
-      local currency = type(posting.currency) == "string" and trim(posting.currency) or call:info().operating_currency
-      it.unit = { number = trim(posting.amount), commodity = currency }
+      it.unit = { number = trim(posting.amount), commodity = trim(posting.currency) }
     else
       it.unit = json.null
     end
@@ -1476,7 +1501,7 @@ local EDIT_TRANSACTION_ARGS = {
   required("date", "datetime", "the day of the transaction, YYYY-MM-DD, optionally with a time HH:MM:SS"),
   arg("payee", "str", "who was paid or paid; omit to keep original, pass null to clear", { nullable = true }),
   arg("narration", "str", "what the transaction was for; omit to keep original, pass null to remove narration, pass \"\" for empty narration", { nullable = true }),
-  required("postings", "edit_postings", "the full list of postings for the edited transaction; call `get_transaction` first so no posting or field is lost. On a matched posting, omitting `cost`/`price`/`comment`/`flag`/`metas` keeps its original value and passing null clears it"),
+  required("postings", "edit_postings", "the full replacement list of postings (call `get_transaction` first so nothing is lost). Every posting must pass `amount` (decimal string paired with explicit `currency`, never defaulting to operating currency) or `amount: null` for the one inferred posting. Only postings matched to an original posting inherit omitted `cost`/`price`/`comment`/`flag`/`metas`; when renaming `account` (or changing amounts on duplicate-account postings), pass all of that posting's fields explicitly"),
   arg("tags", "strlist", "tags without # (written as given; `write_tag` is not auto-added); omit to keep original, pass [] or null to clear", { nullable = true }),
   arg("links", "strlist", "links without ^; omit to keep original, pass [] or null to clear", { nullable = true }),
   arg("flag", "enum", "`*` for a complete transaction, `!` for one to review; omit to keep original", { values = { "*", "!" }, nullable = true }),
@@ -1601,9 +1626,12 @@ local WRITE_TOOLS = {
   tool("preview_edit_transaction", "Preview editing a transaction",
     "Validate an in-place edit of an existing transaction (by `id` and `version`) and show both `original_text` and "
     .. "replacement `text`, plus `edit_drops_text` (true when rewriting drops unexported comments), without writing "
-    .. "anything. Call `get_transaction` first to read all original fields and `version`. Omitting an optional field "
-    .. "keeps its original value; passing `null` clears it. `write_tag` is NOT auto-added on edits. Returns a `token` "
-    .. "when clean: show the diff to the user, then call `edit_transaction` with the same arguments and `token`.",
+    .. "anything. Call `get_transaction` first to read all original fields and `version`. Omitting an optional "
+    .. "top-level field keeps its original value and passing `null` clears it; `postings` replaces the full list, "
+    .. "requires explicit `amount` (`null` to infer) and `currency` (when `amount` is given), and only matched "
+    .. "postings inherit omitted `cost`/`price`/`comment`/`flag`/`metas` (pass all fields when renaming an account). "
+    .. "`write_tag` is NOT auto-added on edits. Returns a `token` when clean: show the diff to the user, then call "
+    .. "`edit_transaction` with the same arguments and `token`.",
     EDIT_TRANSACTION_ARGS, EDIT_PREVIEW, function(call)
       require_grant("transaction_edit")
       local directives = { edit_transaction_directive(call) }
