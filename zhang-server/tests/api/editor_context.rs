@@ -236,6 +236,24 @@ async fn a_directive_outside_the_files_of_the_ledger_has_no_definition() {
     assert!(!context.to_string().contains("/home"), "{context}");
 }
 
+/// A directive made for a place without text neither has a definition nor takes those of its file's directives away.
+#[tokio::test]
+async fn a_directive_without_a_place_leaves_the_others_of_its_file_theirs() {
+    let mut ledger = Scratch::zhang("1970-01-01 open Assets:A\n1970-01-01 open Assets:B\n1970-01-01 open Assets:C\n")
+        .ledger()
+        .expect("the ledger loads");
+    for directive in &mut ledger.directives {
+        if matches!(&directive.data, Directive::Open(open) if open.account.name() != "Assets:B") {
+            (directive.span.start, directive.span.end) = (0, 0);
+        }
+    }
+    let context = data(get_editor_context(state(ledger)).await).await;
+    let accounts = &context["accounts"];
+    assert_eq!(named(accounts, "Assets:A")["definition"], Value::Null);
+    assert_eq!(named(accounts, "Assets:B")["definition"], json!({"file": "main.zhang", "line": 2}));
+    assert_eq!(named(accounts, "Assets:C")["definition"], Value::Null);
+}
+
 #[tokio::test]
 async fn it_needs_a_session_when_the_server_has_a_password() {
     let ledger = ledger("zhang", "");

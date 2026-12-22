@@ -235,7 +235,8 @@ impl<'a> Definitions<'a> {
     /// The place of the directive at `span`; `None` for one that is in no file of the ledger, such as one a plugin made
     /// ([`loaded_file`]), so a path outside the ledger's directory is never told.
     fn of(&mut self, span: &'a SpanInfo) -> Option<EditorDefinitionEntity> {
-        if span.content.is_empty() {
+        // it is the span that holds no text, not its file: what is kept for the file must not depend on it
+        if span.start >= span.end || span.content.is_empty() {
             return None;
         }
         let file = self.files.entry(span.filename.as_deref()?).or_insert_with(|| loaded_file(self.ledger, span));

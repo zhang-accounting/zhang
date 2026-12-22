@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use zhang_syntax::keywords::{DatedKeyword, UndatedKeyword};
-use zhang_syntax::lex::{date_only_raw, is_account_component_char, Dialect, ACCOUNT_ROOTS};
+use zhang_syntax::lex::{date_only_raw, is_account_component_char, number_raw, Dialect, ACCOUNT_ROOTS};
 use zhang_syntax::string::{quote_as, quoted_string_raw, QuoteStyle};
 
 use crate::context::CalendarDay;
@@ -32,12 +32,16 @@ pub(super) enum Expected {
 
 impl Expected {
     /// Whether `c` continues a word of this kind.
+    ///
+    /// The grammar reads `#trip;note` and `#trip#food` as one tag each, but a mark written against the word is more
+    /// likely meant to start a comment or the next tag: a completion that replaced it would lose the text behind it.
     fn continues(self, c: char) -> bool {
         match self {
             Self::DatedKeyword | Self::UndatedKeyword => is_keyword_char(c),
             Self::Account(_) => is_account_component_char(c) || c == ':',
             Self::Commodity => is_commodity_char(c),
-            _ => is_account_component_char(c),
+            Self::Tag | Self::Link => is_account_component_char(c) && !matches!(c, ';' | '#' | '^'),
+            Self::PostingOrMeta { .. } | Self::MetaKey | Self::Payee | Self::Budget | Self::Option => is_account_component_char(c) && c != ';',
         }
     }
 }
@@ -288,9 +292,9 @@ impl<'a> CursorLine<'a> {
             // the number is still being typed
             return None;
         }
-        let last = number.rsplit([' ', '\t', '{', '@', '~']).next()?;
+        let last = number.rsplit([' ', '\t', ',', '{', '@', '~']).next()?;
         // the date and time of a cost are no numbers
-        let is_number = number.ends_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')')) && date_only_raw(last).is_err() && !last.contains(':');
+        let is_number = ends_in_number(last) && date_only_raw(last).is_err() && !last.contains(':');
         is_number.then(|| self.word(Expected::Commodity, commodity))
     }
 
@@ -405,6 +409,17 @@ fn split_commodity(text: &str) -> (&str, &str) {
     let run = text.trim_end_matches(is_commodity_char).len();
     let start = text[run..].find(|c: char| c.is_ascii_alphabetic()).map_or(text.len(), |at| run + at);
     text.split_at(start)
+}
+
+/// Whether `text` ends in a number or an expression, rather than in a commodity with digits at its end such as `SP500`.
+fn ends_in_number(text: &str) -> bool {
+    let (digits, name) = split_commodity(text);
+    if name.is_empty() {
+        return text.ends_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')'));
+    }
+    // the `e5` of `1e5` is its exponent
+    let number = digits.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').len();
+    number_raw(&text[number..]).is_ok_and(|(rest, _)| rest.is_empty())
 }
 
 /// Whether `text`, the end of a posting or of a directive with an amount, ends within a string or a comment.

@@ -206,6 +206,11 @@ fn commodities_follow_an_amount() {
         "10 AAPL {180 |",
         "10 AAPL {180 # 5 |",
         "10 USD {2026-01-01, 7 |}",
+        "10 USD {2026-01-01,7 |}",
+        "10 AAPL {\"lot1\",180 |}",
+        "1e5 |",
+        "-1.5e-9 |",
+        "1,000e+2 |",
     ] {
         assert_eq!(labels(zhang(&posting(tail))), all, "{tail}");
         assert_eq!(labels(beancount(&posting(tail))), all, "{tail}");
@@ -219,6 +224,14 @@ fn commodities_follow_an_amount() {
         "10 USD |",
         "10 USD {|",
         "10 USD {2026-01-01 |",
+        "10 USD {7 CNY,2026-01-01 |",
+        // a commodity may end in digits
+        "10 SP500 |",
+        "10 V2030 |",
+        "10 HK00700 |",
+        "10SP500 |",
+        "10 E5 |",
+        "10 USD @ 7 SP500 |",
         "10 USD {2026-01-01 09:30 |",
         "10 USD {1 USD, \"5 |",
         "10 ; 5 |",
@@ -307,6 +320,34 @@ fn budgets_are_words_in_zhang_and_strings_in_beancount() {
     // any other custom directive may name an account
     assert_eq!(labels(zhang("2026-04-12 custom \"autopay\" Exp|")), ["Expenses:餐饮:咖啡"]);
     assert_eq!(zhang("2026-04-12 custom \"autopay\" foo|"), None);
+}
+
+/// Text written against the word at the cursor stays, as the user may have meant it as a comment or the next mark.
+#[test]
+fn what_follows_a_word_without_a_space_is_kept() {
+    let header = |tail: &str| format!("2026-04-12 * \"a\" {tail}\n");
+    for (marked, label, expected) in [
+        ("#tr|;note", "#trip", "#trip;note"),
+        ("#to|kyo;note", "#tokyo-2026", "#tokyo-2026;note"),
+        ("#tr|#tokyo-2026", "#trip", "#trip#tokyo-2026"),
+        ("#tr|^invoice-1", "#trip", "#trip^invoice-1"),
+        ("^inv|;note", "^invoice-1", "^invoice-1;note"),
+        ("^inv|#trip", "^invoice-1", "^invoice-1#trip"),
+        ("^inv|^b", "^invoice-1", "^invoice-1^b"),
+    ] {
+        assert_eq!(accept(&header(marked), Dialect::Zhang, label), header(expected), "{marked}");
+    }
+    for (marked, label, expected) in [
+        ("2026-04-12 open Assets:A\n  al|i;note", "alias", "2026-04-12 open Assets:A\n  alias: ;note"),
+        ("2026-04-12 * \"a\"\n  inv|;note", "invoice", "2026-04-12 * \"a\"\n  invoice: ;note"),
+        ("2026-04-12 budget-close Foo|;note", "Food", "2026-04-12 budget-close Food;note"),
+        ("2026-04-12 * 星|;note", "星巴克", "2026-04-12 * \"星巴克\";note"),
+        ("option ti|;note", "title", "option \"title\";note"),
+        // an account may hold a `;`
+        ("2026-04-12 close Assets:B|ank;x", "Assets:Bank:Old", "2026-04-12 close Assets:Bank:Old"),
+    ] {
+        assert_eq!(accept(marked, Dialect::Zhang, label), expected, "{marked}");
+    }
 }
 
 #[test]
