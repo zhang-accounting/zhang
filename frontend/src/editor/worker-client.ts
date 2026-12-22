@@ -39,6 +39,7 @@ type VersionedKind = 'analyze' | 'complete' | 'hover' | 'folding_ranges' | 'docu
 export class EditorWorkerClient {
   private readonly createWorker: () => WorkerLike;
   private worker: WorkerLike | null = null;
+  private workerReady = false;
   private nextId = 1;
   private nextDocVersion = 1;
   private latestContextJson: string | null = null;
@@ -117,6 +118,7 @@ export class EditorWorkerClient {
 
   private resetWorker(notifyListeners: boolean): void {
     const hadWorker = this.worker !== null;
+    this.workerReady = false;
     if (this.worker) {
       this.worker.onmessage = null;
       this.worker.onerror = null;
@@ -166,6 +168,7 @@ export class EditorWorkerClient {
   }
 
   private handleMessage(message: EditorWorkerResponse): void {
+    this.workerReady = true;
     const pending = this.clearPending(message.id);
     if (!pending) return;
 
@@ -285,6 +288,7 @@ export class EditorWorkerClient {
         offset,
       },
       timeoutMs,
+      false,
     );
   }
 
@@ -302,6 +306,7 @@ export class EditorWorkerClient {
         offset,
       },
       timeoutMs,
+      false,
     );
   }
 
@@ -316,6 +321,7 @@ export class EditorWorkerClient {
         offset,
       },
       timeoutMs,
+      false,
     );
   }
 
@@ -345,15 +351,25 @@ export class EditorWorkerClient {
     });
   }
 
-  private send<T>(request: EditorWorkerRequest, timeoutMs?: number): Promise<T> {
+  private send<T>(request: EditorWorkerRequest, timeoutMs?: number, resetOnTimeout = true): Promise<T> {
     const worker = this.ensureWorker();
     if (this.worker !== worker) {
       return Promise.reject(new Error('Editor Web Worker error'));
     }
     return new Promise<T>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | null = null;
-      if (timeoutMs !== undefined && timeoutMs > 0) {
+      // Never arm a timeout while the worker is still bootstrapping / downloading .wasm on a slow
+      // connection (unless the caller is a blocking write-path operation like format-on-save).
+      // Non-blocking LSP reads (`resetOnTimeout = false`) resolve to `null` on timeout without
+      // terminating or respawning the worker.
+      const shouldArmTimer = timeoutMs !== undefined && timeoutMs > 0 && (resetOnTimeout || this.workerReady);
+      if (shouldArmTimer) {
         timer = setTimeout(() => {
+          if (!resetOnTimeout) {
+            const entry = this.clearPending(request.id);
+            entry?.resolve(null);
+            return;
+          }
           const error = new Error(`Editor worker ${request.type} timed out after ${timeoutMs}ms`);
           this.rejectAll(error);
           this.resetWorker(true);

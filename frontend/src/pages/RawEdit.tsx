@@ -12,7 +12,7 @@ import { EmptyState, PageHeader, PageShell } from '@/components/layout';
 import SingleFileEdit from '@/components/SingleFileEdit';
 import { Skeleton } from '@/components/ui/skeleton';
 import { normalizeLedgerFilePath } from '@/editor/diagnostics';
-import { resolveDefinitionTarget } from '@/editor/lsp';
+import { resolveDefinitionTarget, resolveLiveSymbolLine } from '@/editor/lsp';
 import type { WasmDefinition, WasmDocumentSymbol } from '@/editor/protocol';
 import { getSharedEditorWorkerClient } from '@/editor/worker-client';
 import { useDocumentTitle } from '@/hooks/use-document-title';
@@ -100,13 +100,14 @@ function RawEdit() {
   }, []);
 
   const handleGoToDefinition = useCallback(
-    (def: WasmDefinition) => {
+    (def: WasmDefinition, symbolText: string) => {
       if (!selectedFile) return;
       const target = resolveDefinitionTarget(def, selectedFile, files ?? []);
       if (target.kind === 'same-file') {
+        const liveLine = resolveLiveSymbolLine(symbolText, symbols) ?? target.line;
         jumpSeqRef.current += 1;
-        setJumpTarget({ line: target.line, seq: jumpSeqRef.current });
-        setSearchParams({ file: selectedFile, line: String(target.line) }, { replace: true });
+        setJumpTarget({ line: liveLine, seq: jumpSeqRef.current });
+        setSearchParams({ file: selectedFile, line: String(liveLine) }, { replace: true });
         return;
       }
       if (target.kind === 'missing-file') {
@@ -120,7 +121,7 @@ function RawEdit() {
       setJumpTarget(null);
       setSearchParams({ file: target.file, line: String(target.line) }, { replace: true });
     },
-    [dirty, files, selectedFile, setSearchParams, t],
+    [dirty, files, selectedFile, setSearchParams, symbols, t],
   );
 
   const activeLine = jumpTarget?.line ?? requestedLine;

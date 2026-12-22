@@ -138,6 +138,8 @@ export interface ZhangLanguageOptions {
   client: EditorWorkerClient;
   /** Active dialect, or `null` while waiting for the first `/api/info` response (defers analysis). */
   dialect: LedgerDialect | null;
+  /** Whether the host platform is macOS (`Cmd+Click` vs `Ctrl+Click` for Go to Definition). */
+  isMac?: boolean;
   /** Localized source label shown for real-time Wasm syntax diagnostics. */
   syntaxSourceLabel: string;
   /** Localized labels for hover cards; when provided, enables Wasm hover tooltips. */
@@ -153,7 +155,7 @@ export interface ZhangLanguageOptions {
   /** Called when the user triggers `Mod-Shift-O` inside the editor to open the file outline. */
   onOutlineShortcut?: () => void;
   /** Called when the user triggers Go to Definition (`Cmd/Ctrl+Click` or `F12`) on a symbol with a known definition. */
-  onGoToDefinition?: (def: WasmDefinition, view: EditorView) => void;
+  onGoToDefinition?: (def: WasmDefinition, symbolText: string, view: EditorView) => void;
   /** Called when the user presses `F12` on a position with no known definition. */
   onDefinitionNotFound?: () => void;
   /** Debounce delay in milliseconds after typing before sending an analysis request (initial load runs immediately). */
@@ -174,6 +176,7 @@ export interface ZhangLanguageOptions {
 export function zhangEditorExtension({
   client,
   dialect,
+  isMac = false,
   syntaxSourceLabel,
   hoverLabels,
   onDiagnosticCountsChange,
@@ -405,7 +408,7 @@ export function zhangEditorExtension({
   }
 
   if (onGoToDefinition) {
-    extensions.push(zhangDefinitionExtension({ client, dialect, onGoToDefinition, onDefinitionNotFound }));
+    extensions.push(zhangDefinitionExtension({ client, dialect, isMac, onGoToDefinition, onDefinitionNotFound }));
   }
 
   const shortcuts = [];

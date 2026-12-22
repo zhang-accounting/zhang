@@ -380,3 +380,76 @@ test('LSP queries supersede stale versions independently from analyze and suppor
   const def = await defPromise;
   assert.deepEqual(def, { start: 19, end: 30, file: 'accounts.zhang', line: 3 });
 });
+
+test('non-blocking LSP reads never kill a slow-loading worker before first response, and resolve null without reset on later timeout', async () => {
+  const workers: MockWorker[] = [];
+  const client = new EditorWorkerClient(() => {
+    const w = new MockWorker();
+    workers.push(w);
+    return w;
+  });
+
+  let resets = 0;
+  client.onReset(() => {
+    resets++;
+  });
+
+  // Worker is still downloading/instantiating .wasm (no response yet).
+  const vAnalyze = client.nextVersion();
+  const analyzePromise = client.analyze('2026-04-01 open Assets:Cash\n', 'zhang', vAnalyze);
+  const hoverPromise = client.hover('2026-04-01 open Assets:Cash\n', 'zhang', 18, client.nextVersion(), 25);
+  const completePromise = client.complete('2026-04-01 open Assets:', 'zhang', 23, client.nextVersion(), 25);
+
+  // Wait past the 25ms timeout while worker has not responded yet: worker must stay alive!
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(workers.length, 1, 'slow initial wasm load must not spawn additional workers');
+  assert.equal(workers[0].terminated, false, 'slow initial wasm load must not terminate the worker');
+  assert.equal(resets, 0, 'slow initial wasm load must not fire onReset');
+
+  // Once worker finishes loading and responds, all pending requests resolve cleanly.
+  workers[0].emit({
+    type: 'analyze',
+    id: workers[0].sent[0].id,
+    version: vAnalyze,
+    dialect: 'zhang',
+    tokens: new Uint32Array([0, 10, 1]),
+    diagnostics: [],
+  });
+  workers[0].emit({
+    type: 'hover',
+    id: workers[0].sent[1].id,
+    version: workers[0].sent[1].version,
+    result: null,
+  });
+  workers[0].emit({
+    type: 'complete',
+    id: workers[0].sent[2].id,
+    version: workers[0].sent[2].version,
+    result: null,
+  });
+  const analyzed = await analyzePromise;
+  assert.ok(analyzed);
+  assert.equal(await hoverPromise, null);
+  assert.equal(await completePromise, null);
+
+  // Now that the worker is ready, a slow non-blocking read times out to null WITHOUT killing the worker.
+  const v2 = client.nextVersion();
+  const keepAliveAnalyze = client.analyze('2026-04-01 open Assets:Cash\n', 'zhang', v2);
+  const timedOutHover = client.hover('2026-04-01 open Assets:Cash\n', 'zhang', 18, client.nextVersion(), 25);
+  assert.equal(await timedOutHover, null);
+  assert.equal(workers[0].terminated, false, 'hover timeout must not terminate the worker');
+  assert.equal(resets, 0, 'hover timeout must not reset the worker');
+
+  // Concurrent analyze on the same worker still finishes normally.
+  const analyzeReq = workers[0].sent.find((req) => req.type === 'analyze' && req.version === v2);
+  assert.ok(analyzeReq);
+  workers[0].emit({
+    type: 'analyze',
+    id: analyzeReq.id,
+    version: v2,
+    dialect: 'zhang',
+    tokens: new Uint32Array([0, 10, 1]),
+    diagnostics: [],
+  });
+  assert.ok(await keepAliveAnalyze);
+});

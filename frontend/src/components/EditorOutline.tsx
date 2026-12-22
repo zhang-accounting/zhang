@@ -1,7 +1,7 @@
 import { ListTree, Search } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { filterDocumentSymbols } from '@/editor/lsp';
+import { filterDocumentSymbols, resolveOutlineKeyAction } from '@/editor/lsp';
 import type { WasmDocumentSymbol } from '@/editor/protocol';
 import { cn } from '@/lib/utils';
 import { Button } from './ui/button';
@@ -46,6 +46,8 @@ export function EditorOutline({ symbols, open, onOpenChange, onSelectLine, disab
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const optionRefs = useRef<Array<HTMLLIElement | null>>([]);
+  const listboxId = useId();
 
   const filtered = useMemo(() => filterDocumentSymbols(symbols, query), [symbols, query]);
 
@@ -61,10 +63,20 @@ export function EditorOutline({ symbols, open, onOpenChange, onSelectLine, disab
     setActiveIndex(0);
   }, [query]);
 
+  useEffect(() => {
+    if (!open) return;
+    const activeOption = optionRefs.current[activeIndex];
+    if (activeOption && typeof activeOption.scrollIntoView === 'function') {
+      activeOption.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeIndex, open, filtered.length]);
+
   const selectSymbol = (symbol: WasmDocumentSymbol) => {
     onOpenChange(false);
     onSelectLine(symbol.start_line);
   };
+
+  const activeOptionId = filtered[activeIndex] ? `${listboxId}-option-${activeIndex}` : undefined;
 
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
@@ -81,29 +93,34 @@ export function EditorOutline({ symbols, open, onOpenChange, onSelectLine, disab
         }
       >
         <ListTree className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="hidden text-xs sm:inline">{t('raw_edit.outline')}</span>
+        <span className="hidden text-xs lg:inline">{t('raw_edit.outline')}</span>
         {symbols.length > 0 && <span className="hidden text-[11px] text-muted-foreground tabular-nums md:inline">{symbols.length}</span>}
-        <Kbd className="hidden lg:inline-flex">{isMac ? '⇧⌘O' : 'Ctrl+Shift+O'}</Kbd>
+        <Kbd className="hidden xl:inline-flex">{isMac ? '⇧⌘O' : 'Ctrl+Shift+O'}</Kbd>
       </PopoverTrigger>
       <PopoverContent align="end" side="bottom" sideOffset={6} className="w-80 max-w-[calc(100vw-2rem)] gap-0 overflow-hidden p-0">
         <div className="flex items-center gap-2 border-b px-2.5 py-2">
           <Search className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
           <Input
             ref={inputRef}
+            role="combobox"
+            aria-expanded={open}
+            aria-controls={listboxId}
+            aria-activedescendant={activeOptionId}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === 'ArrowDown') {
-                event.preventDefault();
-                setActiveIndex((prev) => (filtered.length > 0 ? (prev + 1) % filtered.length : 0));
-              } else if (event.key === 'ArrowUp') {
-                event.preventDefault();
-                setActiveIndex((prev) => (filtered.length > 0 ? (prev - 1 + filtered.length) % filtered.length : 0));
-              } else if (event.key === 'Enter' && filtered[activeIndex]) {
-                event.preventDefault();
-                selectSymbol(filtered[activeIndex]);
-              } else if (event.key === 'Escape') {
-                event.preventDefault();
+              const action = resolveOutlineKeyAction(
+                { key: event.key, isComposing: event.nativeEvent.isComposing, keyCode: event.keyCode },
+                activeIndex,
+                filtered.length,
+              );
+              if (action.type === 'ignore') return;
+              event.preventDefault();
+              if (action.type === 'move') {
+                setActiveIndex(action.index);
+              } else if (action.type === 'select' && filtered[action.index]) {
+                selectSymbol(filtered[action.index]);
+              } else if (action.type === 'close') {
                 onOpenChange(false);
               }
             }}
@@ -117,18 +134,26 @@ export function EditorOutline({ symbols, open, onOpenChange, onSelectLine, disab
         ) : filtered.length === 0 ? (
           <p className="px-3 py-5 text-center text-xs text-muted-foreground">{t('raw_edit.outline_no_match')}</p>
         ) : (
-          <ul role="listbox" aria-label={t('raw_edit.outline')} className="max-h-72 overflow-y-auto p-1">
+          <ul id={listboxId} role="listbox" aria-label={t('raw_edit.outline')} className="max-h-72 overflow-y-auto p-1">
             {filtered.map((symbol, index) => {
               const selected = index === activeIndex;
               return (
-                <li key={`${symbol.kind}-${symbol.start_line}-${symbol.start}`} role="option" aria-selected={selected}>
+                <li
+                  key={`${symbol.kind}-${symbol.start_line}-${symbol.start}`}
+                  id={`${listboxId}-option-${index}`}
+                  ref={(el) => {
+                    optionRefs.current[index] = el;
+                  }}
+                  role="option"
+                  aria-selected={selected}
+                >
                   <button
                     type="button"
                     onClick={() => selectSymbol(symbol)}
                     onMouseEnter={() => setActiveIndex(index)}
                     className={cn(
                       'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors outline-none',
-                      selected ? 'bg-accent text-accent-foreground' : 'hover:bg-muted',
+                      selected ? 'bg-sidebar-accent text-sidebar-accent-foreground' : 'hover:bg-muted',
                     )}
                   >
                     <span className={cn('shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium', kindBadgeClass(symbol.kind))}>

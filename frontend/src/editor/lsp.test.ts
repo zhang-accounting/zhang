@@ -6,8 +6,12 @@ import {
   filterDocumentSymbols,
   findFoldRangeForLine,
   foldingRangesField,
+  isDefinitionModifier,
+  isExactCompletionMatch,
   mapFoldingRangesThroughChanges,
   resolveDefinitionTarget,
+  resolveLiveSymbolLine,
+  resolveOutlineKeyAction,
   setFoldingRangesEffect,
   shouldTriggerCompletion,
   toCodeMirrorCompletionResult,
@@ -78,6 +82,105 @@ test('toCodeMirrorCompletionResult preserves worker order, filter=false, detail,
   assert.equal(clamped.from, 10);
   assert.equal(clamped.to, 10);
   assert.equal(toCodeMirrorCompletionResult({ ...list, items: [] }, 10), null);
+});
+
+test('toCodeMirrorCompletionResult suppresses automatic popup on exact insert_text match while keeping explicit trigger', () => {
+  const cases: Array<{ doc: string; list: WasmCompletionList }> = [
+    {
+      doc: '  Expenses:Food 10 USD',
+      list: {
+        from: 19,
+        to: 22,
+        is_incomplete: false,
+        items: [
+          { label: 'USD', kind: 'commodity', detail: null, insert_text: 'USD' },
+          { label: 'USDT', kind: 'commodity', detail: 'operating currency', insert_text: 'USDT' },
+        ],
+      },
+    },
+    {
+      doc: '2026-04-12 * "a" #trip',
+      list: {
+        from: 17,
+        to: 22,
+        is_incomplete: false,
+        items: [
+          { label: '#trip', kind: 'tag', detail: null, insert_text: '#trip' },
+          { label: '#trip-2026-tokyo', kind: 'tag', detail: null, insert_text: '#trip-2026-tokyo' },
+        ],
+      },
+    },
+    {
+      doc: '2026-04-12 * "a" ^inv-2',
+      list: {
+        from: 17,
+        to: 23,
+        is_incomplete: false,
+        items: [
+          { label: '^inv-2', kind: 'link', detail: null, insert_text: '^inv-2' },
+          { label: '^inv-22', kind: 'link', detail: null, insert_text: '^inv-22' },
+        ],
+      },
+    },
+    {
+      doc: '  Expenses:Food 10 CNY',
+      list: {
+        from: 19,
+        to: 22,
+        is_incomplete: false,
+        items: [{ label: 'CNY', kind: 'commodity', detail: 'operating currency', insert_text: 'CNY' }],
+      },
+    },
+  ];
+
+  for (const { doc, list } of cases) {
+    assert.equal(isExactCompletionMatch(list, doc), true, doc);
+    assert.equal(toCodeMirrorCompletionResult(list, doc.length, { explicit: false, docText: doc }), null, `auto popup should be suppressed for ${doc}`);
+    assert.ok(toCodeMirrorCompletionResult(list, doc.length, { explicit: true, docText: doc }), `explicit Ctrl+Space should still open for ${doc}`);
+  }
+
+  // Non-exact prefix (e.g. new tag #trip-2 when #trip-2026-tokyo exists) is NOT suppressed,
+  // and selectOnOpen: false prevents Enter from rewriting it.
+  const partialDoc = '2026-04-12 * "a" #trip-2';
+  const partialList: WasmCompletionList = {
+    from: 17,
+    to: 24,
+    is_incomplete: false,
+    items: [{ label: '#trip-2026-tokyo', kind: 'tag', detail: null, insert_text: '#trip-2026-tokyo' }],
+  };
+  assert.equal(isExactCompletionMatch(partialList, partialDoc), false);
+  assert.ok(toCodeMirrorCompletionResult(partialList, partialDoc.length, { explicit: false, docText: partialDoc }));
+});
+
+test('isDefinitionModifier restricts macOS to Cmd and non-macOS to Ctrl', () => {
+  assert.equal(isDefinitionModifier({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false }, true), true);
+  assert.equal(isDefinitionModifier({ metaKey: false, ctrlKey: true, altKey: false, shiftKey: false }, true), false);
+  assert.equal(isDefinitionModifier({ metaKey: false, ctrlKey: true, altKey: false, shiftKey: false }, false), true);
+  assert.equal(isDefinitionModifier({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false }, false), false);
+  assert.equal(isDefinitionModifier({ metaKey: true, ctrlKey: false, altKey: true, shiftKey: false }, true), false);
+  assert.equal(isDefinitionModifier({ metaKey: false, ctrlKey: true, altKey: false, shiftKey: true }, false), false);
+});
+
+test('resolveLiveSymbolLine resolves latest shifted open/commodity lines from live document symbols', () => {
+  const symbols: WasmDocumentSymbol[] = [
+    { kind: 'commodity', name: 'USD', detail: null, date: '2026-01-01', start: 0, end: 24, header_end: 24, start_line: 8, end_line: 8 },
+    { kind: 'open', name: 'Assets:Bank', detail: 'CNY', date: '2024-01-01', start: 25, end: 55, header_end: 55, start_line: 12, end_line: 12 },
+    { kind: 'open', name: 'Assets:Bank', detail: 'CNY, USD', date: '2026-01-01', start: 56, end: 90, header_end: 90, start_line: 17, end_line: 17 },
+  ];
+  assert.equal(resolveLiveSymbolLine('Assets:Bank', symbols), 17);
+  assert.equal(resolveLiveSymbolLine('USD', symbols), 8);
+  assert.equal(resolveLiveSymbolLine('"USD"', symbols), 8);
+  assert.equal(resolveLiveSymbolLine('Assets:Other', symbols), null);
+});
+
+test('resolveOutlineKeyAction ignores IME composition Enter and wraps ArrowUp/ArrowDown', () => {
+  assert.deepEqual(resolveOutlineKeyAction({ key: 'Enter', isComposing: true }, 0, 5), { type: 'ignore' });
+  assert.deepEqual(resolveOutlineKeyAction({ key: 'Enter', keyCode: 229 }, 0, 5), { type: 'ignore' });
+  assert.deepEqual(resolveOutlineKeyAction({ key: 'ArrowDown', isComposing: true }, 0, 5), { type: 'ignore' });
+  assert.deepEqual(resolveOutlineKeyAction({ key: 'ArrowDown', isComposing: false }, 4, 5), { type: 'move', index: 0 });
+  assert.deepEqual(resolveOutlineKeyAction({ key: 'ArrowUp', isComposing: false }, 0, 5), { type: 'move', index: 4 });
+  assert.deepEqual(resolveOutlineKeyAction({ key: 'Enter', isComposing: false }, 2, 5), { type: 'select', index: 2 });
+  assert.deepEqual(resolveOutlineKeyAction({ key: 'Escape', isComposing: false }, 2, 5), { type: 'close' });
 });
 
 test('foldingRangesField maps folding ranges through document edits and resolves per-line fold spans', () => {
@@ -206,6 +309,35 @@ test('buildHoverDom renders account, commodity, directive, and option cards safe
     assert.ok(accountDom.textContent?.includes('<b>招商银行</b>'));
     assert.equal(accountDom.querySelector('b'), null, 'must escape HTML via textContent');
     assert.ok(accountDom.textContent?.includes('1234.50 CNY'));
+    assert.ok(accountDom.querySelector('.cm-zhang-hover-hint'), 'should show definition hint when hasDefinition is true');
+
+    const noDefAccountDom = buildHoverDom(
+      {
+        kind: 'account',
+        name: 'Assets:Implicit',
+        status: 'Open',
+        open_date: null,
+        close_date: null,
+        alias: null,
+        currencies: [],
+        balances: [],
+      },
+      labels,
+      false,
+    );
+    assert.equal(noDefAccountDom.querySelector('.cm-zhang-hover-hint'), null, 'must hide definition hint when account has no definition');
+
+    const noDefCommodityDom = buildHoverDom(
+      {
+        kind: 'commodity',
+        name: 'CNY',
+        precision: 2,
+        latest_price: null,
+      },
+      labels,
+      false,
+    );
+    assert.equal(noDefCommodityDom.querySelector('.cm-zhang-hover-hint'), null, 'must hide definition hint when commodity has no definition');
 
     const closedAccountDom = buildHoverDom(
       {

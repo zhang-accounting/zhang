@@ -22,7 +22,7 @@ import { readFormatOnSave, writeFormatOnSave } from '@/editor/format-on-save';
 import { computeLineDiffChanges, selectionLineRange } from '@/editor/line-diff';
 import type { HoverLabels } from '@/editor/lsp';
 import { type LedgerDialect, type WasmDefinition, type WasmDocumentSymbol, normalizeDialect, resolveStickyDialect } from '@/editor/protocol';
-import { ZHANG_EDITOR_THEME } from '@/editor/theme';
+import { createZhangEditorTheme } from '@/editor/theme';
 import { getSharedEditorWorkerClient } from '@/editor/worker-client';
 import { type DiagnosticCounts, applyServerDiagnostics, getServerDiagnostics, zhangEditorExtension } from '@/editor/zhang-extension';
 import { useUnsavedChangesGuard } from '@/hooks/use-unsaved-changes-guard';
@@ -50,7 +50,7 @@ interface Props {
   /** Called when the user triggers the file outline shortcut (`Cmd/Ctrl+Shift+O`). */
   onOutlineShortcut?: () => void;
   /** Called when the user invokes Go to Definition (`Cmd/Ctrl+Click` or `F12`) on a symbol with a known definition. */
-  onGoToDefinition?: (def: WasmDefinition) => void;
+  onGoToDefinition?: (def: WasmDefinition, symbolText: string) => void;
   className?: string;
 }
 
@@ -319,8 +319,8 @@ export default function SingleFileEdit({ path, line, lineSeq, onDirtyChange, onS
 
   const onGoToDefinitionRef = useRef(onGoToDefinition);
   onGoToDefinitionRef.current = onGoToDefinition;
-  const handleGoToDefinition = useCallback((def: WasmDefinition) => {
-    onGoToDefinitionRef.current?.(def);
+  const handleGoToDefinition = useCallback((def: WasmDefinition, symbolText: string) => {
+    onGoToDefinitionRef.current?.(def, symbolText);
   }, []);
 
   const handleDefinitionNotFound = useCallback(() => {
@@ -346,13 +346,15 @@ export default function SingleFileEdit({ path, line, lineSeq, onDirtyChange, onS
     [isMac, t],
   );
 
+  const editorTheme = useMemo(() => createZhangEditorTheme(resolvedTheme === 'dark'), [resolvedTheme]);
+
   const extensions = useMemo(
     () => [
       EditorView.lineWrapping,
-      ZHANG_EDITOR_THEME,
       zhangEditorExtension({
         client: workerClient,
         dialect,
+        isMac,
         syntaxSourceLabel,
         hoverLabels,
         onDiagnosticCountsChange: setDiagnosticCounts,
@@ -371,6 +373,7 @@ export default function SingleFileEdit({ path, line, lineSeq, onDirtyChange, onS
       handleOutlineShortcut,
       handleSymbolsChange,
       hoverLabels,
+      isMac,
       onFormatShortcut,
       onHistoryChange,
       syntaxSourceLabel,
@@ -471,8 +474,8 @@ export default function SingleFileEdit({ path, line, lineSeq, onDirtyChange, onS
             value={editorValue}
             height="100%"
             width="100%"
-            className="h-full [&_.cm-editor]:bg-card! [&_.cm-gutters]:bg-card! [&_.cm-activeLine]:bg-muted/40! [&_.cm-activeLineGutter]:bg-muted!"
-            theme={resolvedTheme === 'dark' ? 'dark' : 'light'}
+            className="h-full"
+            theme={editorTheme}
             basicSetup={{ foldGutter: false, autocompletion: false }}
             extensions={extensions}
             onChange={(value) => dispatch({ type: 'edited', content: saved !== null && value === normalizeLf(saved) ? saved : value })}

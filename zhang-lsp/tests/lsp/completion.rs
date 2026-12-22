@@ -377,3 +377,26 @@ fn without_a_snapshot_the_language_itself_is_completed() {
     assert_eq!(complete("2026-04-12 open Assets:A\n  prec|"), ["precision"]);
     assert_eq!(complete("2026-04-12 close |"), Vec::<String>::new());
 }
+
+#[test]
+fn exact_matches_rank_before_prefixes_and_operating_currency() {
+    let snapshot = r#"{
+        "operating_currency": "USDT",
+        "commodities": [{"name": "USDT"}, {"name": "USD"}],
+        "tags": ["trip-2026-tokyo", "trip"],
+        "links": ["inv-22", "inv-2"]
+    }"#;
+    let ctx = LedgerContext::from_json(snapshot).expect("snapshot");
+    let complete = |marked: &str| {
+        let (source, offset) = split_cursor(marked);
+        labels(Document::new(&source, Dialect::Zhang).complete(offset, &ctx))
+    };
+
+    // Empty prefix keeps operating currency first.
+    assert_eq!(complete("2026-04-12 *\n  Expenses:Food 10 |"), ["USDT", "USD"]);
+    // Exact match ranks ahead of a prefix-matching operating currency.
+    assert_eq!(complete("2026-04-12 *\n  Expenses:Food 10 USD|"), ["USD", "USDT"]);
+    // Exact tag and link matches rank ahead of more-recent prefix matches.
+    assert_eq!(complete("2026-04-12 * \"a\" #trip|"), ["#trip", "#trip-2026-tokyo"]);
+    assert_eq!(complete("2026-04-12 * \"a\" ^inv-2|"), ["^inv-2", "^inv-22"]);
+}

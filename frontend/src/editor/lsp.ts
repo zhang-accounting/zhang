@@ -1,4 +1,13 @@
-import { type Completion, type CompletionContext, type CompletionResult, autocompletion, completionKeymap } from '@codemirror/autocomplete';
+import {
+  type Completion,
+  type CompletionContext,
+  type CompletionResult,
+  acceptCompletion,
+  autocompletion,
+  completionKeymap,
+  completionStatus,
+  moveCompletionSelection,
+} from '@codemirror/autocomplete';
 import { foldGutter, foldKeymap, foldService } from '@codemirror/language';
 import { type ChangeDesc, type Extension, Prec, StateEffect, StateField } from '@codemirror/state';
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, hoverTooltip, keymap } from '@codemirror/view';
@@ -9,6 +18,7 @@ import type { EditorWorkerClient } from './worker-client.ts';
 const COMPLETION_TIMEOUT_MS = 2000;
 const HOVER_TIMEOUT_MS = 2000;
 const DEFINITION_TIMEOUT_MS = 2000;
+const DEFINITION_HOVER_THROTTLE_MS = 40;
 
 export interface HoverLabels {
   statusOpen: string;
@@ -48,17 +58,38 @@ export function shouldTriggerCompletion(doc: LineDocLike, pos: number, explicit:
 }
 
 /**
+ * Returns true when the text currently between `[list.from, list.to]` already equals any candidate's
+ * `insert_text` verbatim, so automatic completion does not pop up once a complete token is typed.
+ */
+export function isExactCompletionMatch(list: WasmCompletionList, docText: string): boolean {
+  const from = Math.max(0, Math.min(list.from, docText.length));
+  const to = Math.max(from, Math.min(list.to, docText.length));
+  if (to <= from) return false;
+  const typed = docText.slice(from, to);
+  return list.items.some((item) => item.insert_text === typed);
+}
+
+export interface CompletionMappingOptions {
+  explicit?: boolean;
+  docText?: string;
+}
+
+/**
  * Converts a `zhang-editor-wasm` `WasmCompletionList` into a CodeMirror `CompletionResult`.
  *
- * Sets `filter: false` so CodeMirror preserves the worker's ranking (operating currency first,
- * recently used payees/tags/links first, account alias & Chinese/CJK matching) and replaces the
- * exact UTF-16 `[from, to]` range with `insert_text` without swallowing trailing comments or marks.
+ * Sets `filter: false` so CodeMirror preserves the worker's ranking (exact match first, operating
+ * currency, recently used payees/tags/links, account alias & Chinese/CJK matching) and replaces the
+ * exact UTF-16 `[from, to]` range with `insert_text`. On automatic typing (`!explicit`), suppresses
+ * the popup when the typed token already matches a candidate's `insert_text` verbatim.
  */
-export function toCodeMirrorCompletionResult(list: WasmCompletionList, docLength: number): CompletionResult | null {
+export function toCodeMirrorCompletionResult(list: WasmCompletionList, docLength: number, options?: CompletionMappingOptions): CompletionResult | null {
   if (list.items.length === 0) return null;
+  if (!options?.explicit && options?.docText !== undefined && isExactCompletionMatch(list, options.docText)) {
+    return null;
+  }
   const from = Math.max(0, Math.min(list.from, docLength));
   const to = Math.max(from, Math.min(list.to, docLength));
-  const options: Completion[] = list.items.map((item) => ({
+  const completionOptions: Completion[] = list.items.map((item) => ({
     label: item.label,
     detail: item.detail ?? undefined,
     type: item.kind,
@@ -67,7 +98,7 @@ export function toCodeMirrorCompletionResult(list: WasmCompletionList, docLength
   return {
     from,
     to,
-    options,
+    options: completionOptions,
     filter: false,
   };
 }
@@ -123,6 +154,55 @@ export function filterDocumentSymbols(symbols: readonly WasmDocumentSymbol[], qu
   });
 }
 
+export type OutlineKeyAction = { type: 'ignore' } | { type: 'move'; index: number } | { type: 'select'; index: number } | { type: 'close' };
+
+/**
+ * Computes the keyboard action for the outline filter input while ignoring IME composition events
+ * (`isComposing` or `keyCode === 229`) so confirming CJK candidates with Enter never triggers a jump.
+ */
+export function resolveOutlineKeyAction(
+  event: { key: string; isComposing?: boolean; keyCode?: number },
+  activeIndex: number,
+  itemCount: number,
+): OutlineKeyAction {
+  if (event.isComposing || event.keyCode === 229) {
+    return { type: 'ignore' };
+  }
+  if (event.key === 'ArrowDown') {
+    return { type: 'move', index: itemCount > 0 ? (activeIndex + 1) % itemCount : 0 };
+  }
+  if (event.key === 'ArrowUp') {
+    return { type: 'move', index: itemCount > 0 ? (activeIndex - 1 + itemCount) % itemCount : 0 };
+  }
+  if (event.key === 'Enter' && itemCount > 0 && activeIndex >= 0 && activeIndex < itemCount) {
+    return { type: 'select', index: activeIndex };
+  }
+  if (event.key === 'Escape') {
+    return { type: 'close' };
+  }
+  return { type: 'ignore' };
+}
+
+const ACCOUNT_ROOT_RE = /^(?:Assets|Liabilities|Equity|Income|Expenses):/;
+
+/**
+ * Resolves the live 1-based definition line of an account (`open`) or commodity (`commodity`) from
+ * the current buffer's `document_symbols`, so same-file Go to Definition stays accurate even when
+ * unsaved edits shifted lines above the directive.
+ */
+export function resolveLiveSymbolLine(symbolText: string, symbols: readonly WasmDocumentSymbol[]): number | null {
+  const normalized = symbolText.trim().replace(/^"|"$/g, '');
+  if (!normalized) return null;
+  const targetKind = ACCOUNT_ROOT_RE.test(normalized) ? 'open' : 'commodity';
+  for (let i = symbols.length - 1; i >= 0; i--) {
+    const symbol = symbols[i];
+    if (symbol.kind === targetKind && symbol.name === normalized) {
+      return symbol.start_line;
+    }
+  }
+  return null;
+}
+
 export type DefinitionTarget =
   { kind: 'same-file'; line: number } | { kind: 'other-file'; file: string; line: number } | { kind: 'missing-file'; file: string; line: number };
 
@@ -137,6 +217,16 @@ export function resolveDefinitionTarget(def: WasmDefinition, currentFile: string
     return { kind: 'other-file', file: matched, line: def.line };
   }
   return { kind: 'missing-file', file: def.file, line: def.line };
+}
+
+/**
+ * Returns whether the mouse event holds the platform's Go-to-Definition modifier exclusively:
+ * `Cmd` (`metaKey`) on macOS (leaving `Ctrl+Click` free for the native context menu), and `Ctrl`
+ * (`ctrlKey`) on non-macOS platforms.
+ */
+export function isDefinitionModifier(event: Pick<MouseEvent, 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>, isMac: boolean): boolean {
+  if (event.altKey || event.shiftKey) return false;
+  return isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
 }
 
 export const setFoldingRangesEffect = StateEffect.define<readonly WasmFoldingRange[]>();
@@ -171,7 +261,26 @@ export interface CompletionExtensionOptions {
   dialect: LedgerDialect | null;
 }
 
-/** CodeMirror 6 async completion extension backed by `zhang-editor-wasm`'s `complete`. */
+/**
+ * Accepts the highlighted completion on `Tab`, or selects and accepts the first candidate when
+ * `selectOnOpen` is `false`. Returns `false` when no completion popup is active.
+ */
+function acceptOrFirstCompletion(view: EditorView): boolean {
+  if (completionStatus(view.state) !== 'active') return false;
+  if (acceptCompletion(view)) return true;
+  if (moveCompletionSelection(true)(view)) {
+    return acceptCompletion(view);
+  }
+  return false;
+}
+
+/**
+ * CodeMirror 6 async completion extension backed by `zhang-editor-wasm`'s `complete`.
+ *
+ * Uses `selectOnOpen: false` so pressing `Enter` while typing a new tag, account, or completed
+ * commodity inserts a normal newline instead of silently rewriting the ledger; users press `Tab` to
+ * accept the top match or `ArrowDown`/`ArrowUp` + `Enter` to pick a specific item.
+ */
 export function zhangCompletionExtension({ client, dialect }: CompletionExtensionOptions): Extension {
   const source = async (context: CompletionContext): Promise<CompletionResult | null> => {
     if (dialect === null) return null;
@@ -183,7 +292,7 @@ export function zhangCompletionExtension({ client, dialect }: CompletionExtensio
     try {
       const list = await client.complete(docText, dialect, context.pos, version, COMPLETION_TIMEOUT_MS);
       if (!list || context.aborted) return null;
-      return toCodeMirrorCompletionResult(list, context.state.doc.length);
+      return toCodeMirrorCompletionResult(list, context.state.doc.length, { explicit: context.explicit, docText });
     } catch {
       return null;
     }
@@ -193,10 +302,19 @@ export function zhangCompletionExtension({ client, dialect }: CompletionExtensio
     autocompletion({
       override: [source],
       activateOnTyping: true,
+      selectOnOpen: false,
       icons: true,
       maxRenderedOptions: 80,
     }),
     keymap.of(completionKeymap),
+    Prec.highest(
+      keymap.of([
+        {
+          key: 'Tab',
+          run: acceptOrFirstCompletion,
+        },
+      ]),
+    ),
   ];
 }
 
@@ -216,7 +334,7 @@ function appendMetaRow(grid: HTMLElement, label: string, value: string | HTMLEle
 }
 
 /** Builds a DOM-safe, theme-aware hover tooltip element for a `WasmHoverContent` payload. */
-export function buildHoverDom(content: WasmHoverContent, labels: HoverLabels): HTMLElement {
+export function buildHoverDom(content: WasmHoverContent, labels: HoverLabels, hasDefinition = true): HTMLElement {
   const root = document.createElement('div');
   root.className = 'cm-zhang-hover';
 
@@ -272,10 +390,12 @@ export function buildHoverDom(content: WasmHoverContent, labels: HoverLabels): H
       root.appendChild(grid);
     }
 
-    const hint = document.createElement('div');
-    hint.className = 'cm-zhang-hover-hint';
-    hint.textContent = labels.goToDefinitionHint;
-    root.appendChild(hint);
+    if (hasDefinition) {
+      const hint = document.createElement('div');
+      hint.className = 'cm-zhang-hover-hint';
+      hint.textContent = labels.goToDefinitionHint;
+      root.appendChild(hint);
+    }
     return root;
   }
 
@@ -299,10 +419,12 @@ export function buildHoverDom(content: WasmHoverContent, labels: HoverLabels): H
       root.appendChild(grid);
     }
 
-    const hint = document.createElement('div');
-    hint.className = 'cm-zhang-hover-hint';
-    hint.textContent = labels.goToDefinitionHint;
-    root.appendChild(hint);
+    if (hasDefinition) {
+      const hint = document.createElement('div');
+      hint.className = 'cm-zhang-hover-hint';
+      hint.textContent = labels.goToDefinitionHint;
+      root.appendChild(hint);
+    }
     return root;
   }
 
@@ -343,6 +465,14 @@ export function zhangHoverExtension({ client, dialect, labels }: HoverExtensionO
         if (!result || !view.dom.isConnected || view.composing || view.state.doc.toString() !== docText) {
           return null;
         }
+        let hasDefinition = false;
+        if (result.content.kind === 'account' || result.content.kind === 'commodity') {
+          const def = await client.definition(docText, dialect, pos, client.nextVersion(), HOVER_TIMEOUT_MS).catch(() => null);
+          if (!view.dom.isConnected || view.composing || view.state.doc.toString() !== docText) {
+            return null;
+          }
+          hasDefinition = def !== null;
+        }
         const docLength = view.state.doc.length;
         const start = Math.max(0, Math.min(result.start, docLength));
         const end = Math.max(start, Math.min(result.end, docLength));
@@ -350,7 +480,7 @@ export function zhangHoverExtension({ client, dialect, labels }: HoverExtensionO
           pos: start,
           end,
           above: true,
-          create: () => ({ dom: buildHoverDom(result.content, labels) }),
+          create: () => ({ dom: buildHoverDom(result.content, labels, hasDefinition) }),
         };
       } catch {
         return null;
@@ -382,28 +512,49 @@ const definitionLinkField = StateField.define<DecorationSet>({
   provide: (field) => EditorView.decorations.from(field),
 });
 
+function computeMissRange(view: EditorView, pos: number): { from: number; to: number } {
+  const line = view.state.doc.lineAt(pos);
+  const trimmed = line.text.trimStart();
+  if (trimmed === '' || trimmed.startsWith(';') || trimmed.startsWith('//') || trimmed.startsWith('#')) {
+    return { from: line.from, to: line.to };
+  }
+  const offsetInLine = pos - line.from;
+  let start = offsetInLine;
+  let end = offsetInLine;
+  const isSpace = offsetInLine < line.text.length && /\s/.test(line.text[offsetInLine]);
+  if (isSpace) {
+    while (start > 0 && /\s/.test(line.text[start - 1])) start--;
+    while (end < line.text.length && /\s/.test(line.text[end])) end++;
+  } else {
+    while (start > 0 && !/\s/.test(line.text[start - 1])) start--;
+    while (end < line.text.length && !/\s/.test(line.text[end])) end++;
+  }
+  return { from: line.from + start, to: line.from + end };
+}
+
 export interface DefinitionExtensionOptions {
   client: EditorWorkerClient;
   dialect: LedgerDialect | null;
-  onGoToDefinition: (def: WasmDefinition, view: EditorView) => void;
+  isMac: boolean;
+  onGoToDefinition: (def: WasmDefinition, symbolText: string, view: EditorView) => void;
   onDefinitionNotFound?: () => void;
 }
 
-function isModOnly(event: MouseEvent): boolean {
-  return (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey;
-}
-
 /**
- * CodeMirror 6 Go-to-Definition extension supporting both `Cmd/Ctrl + Click` (with underline hover
- * preview while holding Cmd/Ctrl) and `F12` at the cursor.
+ * CodeMirror 6 Go-to-Definition extension supporting both `Cmd+Click` (macOS) / `Ctrl+Click`
+ * (other platforms) with throttled modifier-hover link preview and `F12` at the cursor.
  */
-export function zhangDefinitionExtension({ client, dialect, onGoToDefinition, onDefinitionNotFound }: DefinitionExtensionOptions): Extension {
+export function zhangDefinitionExtension({ client, dialect, isMac, onGoToDefinition, onDefinitionNotFound }: DefinitionExtensionOptions): Extension {
   const defPlugin = ViewPlugin.fromClass(
     class {
       private readonly view: EditorView;
       private destroyed = false;
       private hoverSeq = 0;
+      private throttleTimer: ReturnType<typeof setTimeout> | null = null;
+      private pendingPos: number | null = null;
+      private lastChecked: { doc: string; pos: number } | null = null;
       private cachedHover: { doc: string; def: WasmDefinition } | null = null;
+      private cachedMiss: { doc: string; from: number; to: number } | null = null;
       private hasDecoration = false;
 
       constructor(view: EditorView) {
@@ -412,23 +563,80 @@ export function zhangDefinitionExtension({ client, dialect, onGoToDefinition, on
 
       update(update: ViewUpdate) {
         if (update.docChanged) {
+          this.clearThrottle();
+          this.lastChecked = null;
           this.cachedHover = null;
+          this.cachedMiss = null;
           this.hasDecoration = false;
         }
       }
 
+      private clearThrottle() {
+        if (this.throttleTimer !== null) {
+          clearTimeout(this.throttleTimer);
+          this.throttleTimer = null;
+        }
+        this.pendingPos = null;
+      }
+
       clearLink() {
+        this.clearThrottle();
         this.hoverSeq++;
+        this.lastChecked = null;
         this.cachedHover = null;
+        this.cachedMiss = null;
         if (this.hasDecoration && !this.destroyed && this.view.dom.isConnected) {
           this.hasDecoration = false;
           this.view.dispatch({ effects: setDefinitionLinkEffect.of(null) });
         }
       }
 
+      private queryHoverDefinition(pos: number) {
+        if (dialect === null || this.destroyed || this.view.composing || !this.view.dom.isConnected) return;
+        const docText = this.view.state.doc.toString();
+        if (this.cachedHover && this.cachedHover.doc === docText && pos >= this.cachedHover.def.start && pos <= this.cachedHover.def.end) {
+          return;
+        }
+        if (this.cachedMiss && this.cachedMiss.doc === docText && pos >= this.cachedMiss.from && pos <= this.cachedMiss.to) {
+          if (this.hasDecoration) {
+            this.hasDecoration = false;
+            this.view.dispatch({ effects: setDefinitionLinkEffect.of(null) });
+          }
+          return;
+        }
+        if (this.lastChecked && this.lastChecked.doc === docText && this.lastChecked.pos === pos) {
+          return;
+        }
+        this.lastChecked = { doc: docText, pos };
+        const seq = ++this.hoverSeq;
+        void client
+          .definition(docText, dialect, pos, client.nextVersion(), DEFINITION_TIMEOUT_MS)
+          .then((def) => {
+            if (this.destroyed || seq !== this.hoverSeq || !this.view.dom.isConnected) return;
+            if (this.view.state.doc.toString() !== docText) return;
+            if (!def) {
+              this.cachedHover = null;
+              const miss = computeMissRange(this.view, pos);
+              this.cachedMiss = { doc: docText, from: miss.from, to: miss.to };
+              if (this.hasDecoration) {
+                this.hasDecoration = false;
+                this.view.dispatch({ effects: setDefinitionLinkEffect.of(null) });
+              }
+              return;
+            }
+            this.cachedMiss = null;
+            this.cachedHover = { doc: docText, def };
+            this.hasDecoration = true;
+            this.view.dispatch({ effects: setDefinitionLinkEffect.of({ from: def.start, to: def.end }) });
+          })
+          .catch(() => {
+            this.clearLink();
+          });
+      }
+
       handleMouseMove(event: MouseEvent) {
         if (dialect === null || this.destroyed || this.view.composing) return;
-        if (!isModOnly(event)) {
+        if (!isDefinitionModifier(event, isMac)) {
           this.clearLink();
           return;
         }
@@ -441,37 +649,35 @@ export function zhangDefinitionExtension({ client, dialect, onGoToDefinition, on
         if (this.cachedHover && this.cachedHover.doc === docText && pos >= this.cachedHover.def.start && pos <= this.cachedHover.def.end) {
           return;
         }
-        const seq = ++this.hoverSeq;
-        void client
-          .definition(docText, dialect, pos, client.nextVersion(), DEFINITION_TIMEOUT_MS)
-          .then((def) => {
-            if (this.destroyed || seq !== this.hoverSeq || !this.view.dom.isConnected) return;
-            if (this.view.state.doc.toString() !== docText) return;
-            if (!def) {
-              this.clearLink();
-              return;
+        if (this.cachedMiss && this.cachedMiss.doc === docText && pos >= this.cachedMiss.from && pos <= this.cachedMiss.to) {
+          return;
+        }
+        this.pendingPos = pos;
+        if (this.throttleTimer === null) {
+          this.throttleTimer = setTimeout(() => {
+            this.throttleTimer = null;
+            const targetPos = this.pendingPos;
+            this.pendingPos = null;
+            if (targetPos !== null) {
+              this.queryHoverDefinition(targetPos);
             }
-            this.cachedHover = { doc: docText, def };
-            this.hasDecoration = true;
-            this.view.dispatch({ effects: setDefinitionLinkEffect.of({ from: def.start, to: def.end }) });
-          })
-          .catch(() => {
-            this.clearLink();
-          });
+          }, DEFINITION_HOVER_THROTTLE_MS);
+        }
       }
 
       handleMouseDown(event: MouseEvent): boolean {
         if (dialect === null || this.destroyed || this.view.composing) return false;
-        if (event.button !== 0 || !isModOnly(event)) return false;
+        if (event.button !== 0 || !isDefinitionModifier(event, isMac)) return false;
         const pos = this.view.posAtCoords({ x: event.clientX, y: event.clientY });
         if (pos === null) return false;
 
         const docText = this.view.state.doc.toString();
         if (this.cachedHover && this.cachedHover.doc === docText && pos >= this.cachedHover.def.start && pos <= this.cachedHover.def.end) {
           const def = this.cachedHover.def;
+          const symbolText = this.view.state.doc.sliceString(def.start, def.end);
           event.preventDefault();
           this.clearLink();
-          onGoToDefinition(def, this.view);
+          onGoToDefinition(def, symbolText, this.view);
           return true;
         }
 
@@ -481,8 +687,9 @@ export function zhangDefinitionExtension({ client, dialect, onGoToDefinition, on
           .then((def) => {
             if (!def || this.destroyed || !this.view.dom.isConnected) return;
             if (this.view.state.doc.toString() !== docText) return;
+            const symbolText = this.view.state.doc.sliceString(def.start, def.end);
             this.clearLink();
-            onGoToDefinition(def, this.view);
+            onGoToDefinition(def, symbolText, this.view);
           })
           .catch(() => {});
         return false;
@@ -490,7 +697,9 @@ export function zhangDefinitionExtension({ client, dialect, onGoToDefinition, on
 
       destroy() {
         this.destroyed = true;
+        this.clearThrottle();
         this.cachedHover = null;
+        this.cachedMiss = null;
       }
     },
     {
@@ -527,7 +736,8 @@ export function zhangDefinitionExtension({ client, dialect, onGoToDefinition, on
             .then((def) => {
               if (!view.dom.isConnected || view.state.doc.toString() !== docText) return;
               if (def) {
-                onGoToDefinition(def, view);
+                const symbolText = view.state.doc.sliceString(def.start, def.end);
+                onGoToDefinition(def, symbolText, view);
               } else {
                 onDefinitionNotFound?.();
               }
