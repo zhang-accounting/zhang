@@ -161,13 +161,15 @@ test('toCodeMirrorCompletionResult suppresses automatic popup on exact insert_te
 });
 
 test('shouldInterceptCompletionTab intercepts active and pending completable states without hijacking indentation', () => {
-  assert.equal(shouldInterceptCompletionTab('active', true, true, true), true);
-  assert.equal(shouldInterceptCompletionTab('pending', true, true, false), true);
-  assert.equal(shouldInterceptCompletionTab('pending', true, false, true), true);
-  assert.equal(shouldInterceptCompletionTab('pending', true, false, false), false);
-  assert.equal(shouldInterceptCompletionTab(null, true, false, true), false);
-  assert.equal(shouldInterceptCompletionTab('active', false, true, true), false);
-  assert.equal(shouldInterceptCompletionTab('pending', false, true, true), false);
+  assert.equal(shouldInterceptCompletionTab('active', true, true, true, true), true);
+  assert.equal(shouldInterceptCompletionTab('active', true, true, true, false), true);
+  assert.equal(shouldInterceptCompletionTab('pending', true, true, false, true), true);
+  assert.equal(shouldInterceptCompletionTab('pending', true, false, true, true), true);
+  assert.equal(shouldInterceptCompletionTab('pending', true, false, true, false), false);
+  assert.equal(shouldInterceptCompletionTab('pending', true, false, false, true), false);
+  assert.equal(shouldInterceptCompletionTab(null, true, false, true, true), false);
+  assert.equal(shouldInterceptCompletionTab('active', false, true, true, true), false);
+  assert.equal(shouldInterceptCompletionTab('pending', false, true, true, true), false);
 });
 
 test('zhangCompletionExtension Tab accepts during pending re-query and falls back to indent when no candidate applies', async () => {
@@ -359,6 +361,21 @@ test('pending Tab with slow worker (50ms) and concurrent 100ms auto-complete at 
 
       postMessage(message: EditorWorkerRequest): void {
         this.sent.push(message);
+        if (message.type === 'analyze') {
+          queueMicrotask(() => {
+            this.onmessage?.({
+              data: {
+                type: 'analyze',
+                id: message.id,
+                version: message.version,
+                dialect: message.dialect,
+                tokens: new Uint32Array(),
+                diagnostics: [],
+              },
+            });
+          });
+          return;
+        }
         setTimeout(() => {
           if (message.type !== 'complete') return;
           if (message.source.includes('Assets:Che')) {
@@ -390,6 +407,9 @@ test('pending Tab with slow worker (50ms) and concurrent 100ms auto-complete at 
     for (const tabDelayMs of [60, 80]) {
       const worker = new DelayedMockWorker();
       const client = new EditorWorkerClient(() => worker);
+      // Prime workerReady=true (mirrors initial highlightPlugin analyze on editor mount).
+      await client.analyze('', 'zhang', client.nextVersion());
+      assert.equal(client.isReady(), true);
       let indentFallbackCalls = 0;
 
       const host = document.createElement('div');
@@ -500,6 +520,106 @@ test('pending Tab with slow worker (50ms) and concurrent 100ms auto-complete at 
     assert.equal(view.state.doc.toString(), '  Assets:Checking');
 
     view.destroy();
+    host.remove();
+  } finally {
+    await GlobalRegistrator.unregister();
+  }
+});
+
+test('pending Tab skips interception before wasm is ready and falls back to indent when complete rejects', async () => {
+  const { GlobalRegistrator } = await import('@happy-dom/global-registrator');
+  GlobalRegistrator.register();
+
+  try {
+    // 1. Before `.wasm` is ready (`isReady() === false`) and with no visible popup, Tab immediately
+    // falls through to default indentation without stalling on the loading worker.
+    let unreadyCompleteCalls = 0;
+    let indentCalls = 0;
+    const unreadyClient = {
+      isReady: () => false,
+      nextVersion: () => 1,
+      complete: async () => {
+        unreadyCompleteCalls += 1;
+        return null;
+      },
+      completeWithStatus: async () => {
+        unreadyCompleteCalls += 1;
+        return { status: 'ok', result: null } satisfies CompleteQueryOutcome;
+      },
+    } as unknown as EditorWorkerClient;
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const view1 = new EditorView({
+      parent: host,
+      state: EditorState.create({
+        doc: '  Assets:Ch',
+        selection: { anchor: 11 },
+        extensions: [
+          zhangCompletionExtension({ client: unreadyClient, dialect: 'zhang' }),
+          keymap.of([
+            {
+              key: 'Tab',
+              run: (v) => {
+                indentCalls += 1;
+                const line = v.state.doc.lineAt(v.state.selection.main.head);
+                v.dispatch({
+                  changes: { from: line.from, to: line.from, insert: '  ' },
+                  selection: { anchor: v.state.selection.main.head + 2 },
+                });
+                return true;
+              },
+            },
+          ]),
+        ],
+      }),
+    });
+    view1.focus();
+    view1.dispatch({
+      changes: { from: 11, to: 11, insert: 'e' },
+      selection: { anchor: 12 },
+      userEvent: 'input.type',
+    });
+    view1.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    assert.equal(indentCalls, 1, 'Tab before wasm is ready must immediately fall through to indent');
+    assert.equal(unreadyCompleteCalls, 0, 'Tab before wasm is ready must not queue a pending complete');
+    assert.equal(view1.state.doc.toString(), '    Assets:Che');
+    view1.destroy();
+
+    // 2. When completeWithStatus rejects (e.g. 404 / worker failure) while doc/selection/focus are
+    // unchanged, pending Tab falls back to line indentation instead of swallowing the keystroke.
+    let ver = 1;
+    const failingClient = {
+      isReady: () => true,
+      nextVersion: () => ver++,
+      complete: async () => {
+        throw new Error('404 wasm load failed');
+      },
+      completeWithStatus: async () => {
+        throw new Error('404 wasm load failed');
+      },
+    } as unknown as EditorWorkerClient;
+
+    const view2 = new EditorView({
+      parent: host,
+      state: EditorState.create({
+        doc: '  Assets:Ch',
+        selection: { anchor: 11 },
+        extensions: [zhangCompletionExtension({ client: failingClient, dialect: 'zhang' })],
+      }),
+    });
+    view2.focus();
+    view2.dispatch({
+      changes: { from: 11, to: 11, insert: 'e' },
+      selection: { anchor: 12 },
+      userEvent: 'input.type',
+    });
+    view2.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(view2.state.doc.toString(), '    Assets:Che', 'rejected pending Tab must fall back to line indentation');
+    assert.equal(view2.state.selection.main.head, 14);
+
+    view2.destroy();
     host.remove();
   } finally {
     await GlobalRegistrator.unregister();

@@ -459,6 +459,7 @@ test('completeWithStatus deduplicates identical in-flight requests and distingui
   const client = new EditorWorkerClient(() => mock);
 
   // Two concurrent identical complete queries reuse one worker message and both receive the result.
+  assert.equal(client.isReady(), false, 'worker is not ready before its first response');
   const v1 = client.nextVersion();
   const v2 = client.nextVersion();
   const p1 = client.completeWithStatus('  Assets:Che', 'zhang', 12, v1);
@@ -474,6 +475,7 @@ test('completeWithStatus deduplicates identical in-flight requests and distingui
   mock.emit({ type: 'complete', id: mock.sent[0].id, version: v1, result: expectedList });
   assert.deepEqual(await p1, { status: 'ok', result: expectedList });
   assert.deepEqual(await p2, expectedList);
+  assert.equal(client.isReady(), true, 'worker is ready after its first response');
 
   // A different source/offset supersedes the older in-flight query with status: 'superseded'.
   const v3 = client.nextVersion();

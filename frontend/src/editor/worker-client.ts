@@ -85,6 +85,11 @@ export class EditorWorkerClient {
     return this.worker !== null;
   }
 
+  /** Whether the worker has produced at least one response (i.e. `.wasm` finished bootstrapping). */
+  isReady(): boolean {
+    return this.workerReady;
+  }
+
   /**
    * Stores the latest `GET /api/editor/context` snapshot and pushes it to the worker if already
    * running. If the worker has not been started yet (or is later recreated after a timeout reset),

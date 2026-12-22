@@ -470,18 +470,19 @@ export interface CompletionExtensionOptions {
 /**
  * Decides whether `Tab` should be intercepted by the completion handler rather than falling
  * through to line indentation. Intercepts active popups and in-flight (`pending`) re-queries when
- * the popup is visible or the cursor sits right after a completable token, while leaving empty-line
- * and range indentation untouched.
+ * a popup is visible or the worker is ready at a completable token, while leaving empty-line,
+ * range indentation, and pre-bootstrap `.wasm` loads untouched.
  */
 export function shouldInterceptCompletionTab(
   status: 'active' | 'pending' | null,
   selectionEmpty: boolean,
   hasVisiblePopup: boolean,
   triggerable: boolean,
+  workerReady = true,
 ): boolean {
   if (!selectionEmpty) return false;
   if (status === 'active') return true;
-  if (status === 'pending') return hasVisiblePopup || triggerable;
+  if (status === 'pending') return hasVisiblePopup || (workerReady && triggerable);
   return false;
 }
 
@@ -538,7 +539,8 @@ export function zhangCompletionExtension({ client, dialect }: CompletionExtensio
     const status = completionStatus(view.state);
     const hasVisiblePopup = currentCompletions(view.state).length > 0 || Boolean(view.dom.querySelector('.cm-tooltip-autocomplete'));
     const triggerable = shouldTriggerCompletion(view.state.doc, selection.head, false, false);
-    if (!shouldInterceptCompletionTab(status, selection.empty, hasVisiblePopup, triggerable)) {
+    const workerReady = typeof client.isReady === 'function' ? client.isReady() : true;
+    if (!shouldInterceptCompletionTab(status, selection.empty, hasVisiblePopup, triggerable, workerReady)) {
       return false;
     }
 
@@ -616,8 +618,10 @@ export function zhangCompletionExtension({ client, dialect }: CompletionExtensio
           }
         })
         .catch(() => {
-          if (seq === pendingTabSeq && view.dom.isConnected) {
-            closeCompletion(view);
+          if (seq !== pendingTabSeq || !view.dom.isConnected) return;
+          closeCompletion(view);
+          if (isUnchangedAndFocused()) {
+            indentSelectionLine(view);
           }
         });
     };
