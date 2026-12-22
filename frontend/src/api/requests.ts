@@ -35,6 +35,23 @@ export const retrieveFile = openAPIFetcher.path('/api/files/{file_path}').method
 
 export const updateFile = openAPIFetcher.path('/api/files/{file_path}').method('put').create();
 
+/**
+ * Fetches the read-only ledger symbol snapshot (`GET /api/editor/context`) for the browser editor's
+ * Wasm language worker and returns the serialized JSON of its `data` payload.
+ */
+export async function retrieveEditorContextJson(): Promise<string> {
+  const response = await fetch(`${apiBaseUrl}/api/editor/context`);
+  if (!response.ok) {
+    reportUnauthorized(response.url, response.status);
+    throw await responseError(response);
+  }
+  const body = (await response.json()) as { data?: unknown };
+  if (!body || typeof body !== 'object' || !body.data || typeof body.data !== 'object') {
+    throw new Error('Malformed /api/editor/context response');
+  }
+  return JSON.stringify(body.data);
+}
+
 export const createNewTransaction = openAPIFetcher.path('/api/transactions').method('post').create();
 
 export const createBatchBalance = openAPIFetcher.path('/api/accounts/batch-balances').method('post').create();

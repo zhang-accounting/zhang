@@ -2,7 +2,15 @@ import { type Diagnostic, lintGutter, lintKeymap, linter, setDiagnosticsEffect }
 import { EditorState, type Extension, Prec, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, keymap } from '@codemirror/view';
 import { mapDiagnosticsThroughChanges, mapWasmDiagnostics, mergeDiagnostics } from './diagnostics';
-import type { LedgerDialect, WasmDiagnostic } from './protocol';
+import {
+  type HoverLabels,
+  setFoldingRangesEffect,
+  zhangCompletionExtension,
+  zhangDefinitionExtension,
+  zhangFoldingExtension,
+  zhangHoverExtension,
+} from './lsp';
+import type { LedgerDialect, WasmDefinition, WasmDiagnostic, WasmDocumentSymbol, WasmFoldingRange } from './protocol';
 import { TOKEN_CLASS_NAMES } from './theme';
 import type { EditorWorkerClient } from './worker-client';
 
@@ -130,14 +138,28 @@ export interface ZhangLanguageOptions {
   client: EditorWorkerClient;
   /** Active dialect, or `null` while waiting for the first `/api/info` response (defers analysis). */
   dialect: LedgerDialect | null;
+  /** Path of the currently edited file, used for same-file unsaved Go-to-Definition fallback. */
+  filePath?: string;
+  /** Whether the host platform is macOS (`Cmd+Click` vs `Ctrl+Click` for Go to Definition). */
+  isMac?: boolean;
   /** Localized source label shown for real-time Wasm syntax diagnostics. */
   syntaxSourceLabel: string;
+  /** Localized labels for hover cards; when provided, enables Wasm hover tooltips. */
+  hoverLabels?: HoverLabels;
   /** Called whenever the active syntax or server diagnostic counts change (including on deletion). */
   onDiagnosticCountsChange?: (counts: DiagnosticCounts) => void;
+  /** Called whenever the worker produces fresh document outline symbols. */
+  onSymbolsChange?: (symbols: readonly WasmDocumentSymbol[]) => void;
   /** Called after an Undo/Redo document change so dropped server diagnostics can be restored if their directive reappeared. */
   onHistoryChange?: (view: EditorView) => void;
   /** Called when the user triggers `Shift-Alt-F` inside the editor. */
   onFormatShortcut?: (view: EditorView) => void;
+  /** Called when the user triggers `Mod-Shift-O` inside the editor to open the file outline. */
+  onOutlineShortcut?: () => void;
+  /** Called when the user triggers Go to Definition (`Cmd/Ctrl+Click` or `F12`) on a symbol with a known definition. */
+  onGoToDefinition?: (def: WasmDefinition, symbolText: string, view: EditorView) => void;
+  /** Called when the user presses `F12` on a position with no known definition. */
+  onDefinitionNotFound?: () => void;
   /** Debounce delay in milliseconds after typing before sending an analysis request (initial load runs immediately). */
   debounceMs?: number;
 }
@@ -146,21 +168,49 @@ export interface ZhangLanguageOptions {
  * CodeMirror 6 extension integrating the `zhang-editor-wasm` Web Worker:
  * - Zero-flicker semantic highlighting (`ViewPlugin` + `DecorationSet.map(tr.changes)`).
  * - Monotonic `docVersion` guard discarding stale async Worker responses.
- * - IME composition guard deferring async decoration/diagnostic updates while composing.
+ * - IME composition guard deferring async decoration/diagnostic/folding updates while composing.
  * - Native CM6 `StateField` diagnostic channels so typing, IME, long-file edits, and deletions keep
  *   syntax and server diagnostics accurately positioned without React re-dispatch flicker.
+ * - Worker-powered completion, hover tooltips, folding ranges, document symbols, and go-to-definition.
  * - Automatic re-analysis if the Worker is reset after a request timeout.
- * - `@codemirror/lint` support (`linter(null)` + `lintGutter` + `lintKeymap`) and `Shift-Alt-F` formatting shortcut.
+ * - `@codemirror/lint` support (`linter(null)` + `lintGutter` + `lintKeymap`) and keyboard shortcuts.
  */
 export function zhangEditorExtension({
   client,
   dialect,
+  filePath,
+  isMac = false,
   syntaxSourceLabel,
+  hoverLabels,
   onDiagnosticCountsChange,
+  onSymbolsChange,
   onHistoryChange,
   onFormatShortcut,
+  onOutlineShortcut,
+  onGoToDefinition,
+  onDefinitionNotFound,
   debounceMs = 40,
 }: ZhangLanguageOptions): Extension {
+  let latestSymbols: { doc: string; symbols: readonly WasmDocumentSymbol[] } | null = null;
+
+  const getLiveSymbols = async (docText: string): Promise<readonly WasmDocumentSymbol[]> => {
+    if (dialect === null) return [];
+    if (latestSymbols && latestSymbols.doc === docText) {
+      return latestSymbols.symbols;
+    }
+    try {
+      const symbols = await client.documentSymbols(docText, dialect, client.nextVersion());
+      if (symbols) {
+        latestSymbols = { doc: docText, symbols };
+        onSymbolsChange?.(symbols);
+        return symbols;
+      }
+    } catch {
+      // Keep editor responsive if worker fails.
+    }
+    return [];
+  };
+
   const highlightPlugin = ViewPlugin.fromClass(
     class {
       decorations: DecorationSet = Decoration.none;
@@ -169,6 +219,7 @@ export function zhangEditorExtension({
       private destroyed = false;
       private timer: ReturnType<typeof setTimeout> | null = null;
       private pendingResult: { version: number; tokens: Uint32Array; diagnostics: WasmDiagnostic[] } | null = null;
+      private pendingFolding: { version: number; ranges: WasmFoldingRange[] } | null = null;
       private lastReportedCounts: DiagnosticCounts = { syntax: -1, server: -1 };
       private readonly unsubscribeReset: () => void;
 
@@ -213,6 +264,7 @@ export function zhangEditorExtension({
 
         if (update.docChanged) {
           this.pendingResult = null;
+          this.pendingFolding = null;
           this.version = client.nextVersion();
           if (onHistoryChange && update.transactions.some((tr) => tr.isUserEvent('undo') || tr.isUserEvent('redo'))) {
             queueMicrotask(() => {
@@ -244,9 +296,14 @@ export function zhangEditorExtension({
       private flushAfterComposition() {
         if (this.destroyed) return;
         const pending = this.pendingResult;
+        const pendingFolding = this.pendingFolding;
         this.pendingResult = null;
+        this.pendingFolding = null;
         if (pending && pending.version === this.version) {
           this.applyResult(pending.version, pending.tokens, pending.diagnostics);
+          if (pendingFolding && pendingFolding.version === this.version) {
+            this.applyFolding(pendingFolding.version, pendingFolding.ranges);
+          }
         } else {
           this.scheduleAnalyze(0);
         }
@@ -290,6 +347,29 @@ export function zhangEditorExtension({
             .catch(() => {
               // Keep existing decorations intact if the worker fails to initialize or respond.
             });
+
+          void client
+            .foldingRanges(source, activeDialect, targetVersion)
+            .then((ranges) => {
+              if (!ranges || this.destroyed || targetVersion !== this.version) return;
+              if (this.composing || this.view.composing) {
+                this.pendingFolding = { version: targetVersion, ranges };
+                return;
+              }
+              this.applyFolding(targetVersion, ranges);
+            })
+            .catch(() => {});
+
+          if (onSymbolsChange || onGoToDefinition) {
+            void client
+              .documentSymbols(source, activeDialect, targetVersion)
+              .then((symbols) => {
+                if (!symbols || this.destroyed || targetVersion !== this.version) return;
+                latestSymbols = { doc: source, symbols };
+                onSymbolsChange?.(symbols);
+              })
+              .catch(() => {});
+          }
         };
 
         if (delay <= 0) {
@@ -308,11 +388,20 @@ export function zhangEditorExtension({
         });
       }
 
+      private applyFolding(version: number, ranges: WasmFoldingRange[]) {
+        if (this.destroyed || version !== this.version || !this.view.dom.isConnected) return;
+        this.view.dispatch({
+          effects: setFoldingRangesEffect.of(ranges),
+        });
+      }
+
       destroy() {
         this.destroyed = true;
         this.unsubscribeReset();
         this.clearTimer();
         this.pendingResult = null;
+        this.pendingFolding = null;
+        latestSymbols = null;
       }
     },
     {
@@ -328,22 +417,56 @@ export function zhangEditorExtension({
     },
   );
 
-  const extensions: Extension[] = [diagnosticsChannelField, syncDiagnosticsExtender, highlightPlugin, linter(null), lintGutter(), keymap.of(lintKeymap)];
+  const extensions: Extension[] = [
+    diagnosticsChannelField,
+    syncDiagnosticsExtender,
+    highlightPlugin,
+    linter(null),
+    lintGutter(),
+    keymap.of(lintKeymap),
+    zhangFoldingExtension(),
+    zhangCompletionExtension({ client, dialect }),
+  ];
 
-  if (onFormatShortcut) {
+  if (hoverLabels) {
+    extensions.push(zhangHoverExtension({ client, dialect, labels: hoverLabels, getLiveSymbols }));
+  }
+
+  if (onGoToDefinition) {
     extensions.push(
-      Prec.highest(
-        keymap.of([
-          {
-            key: 'Shift-Alt-f',
-            run: (view) => {
-              onFormatShortcut(view);
-              return true;
-            },
-          },
-        ]),
-      ),
+      zhangDefinitionExtension({
+        client,
+        dialect,
+        filePath,
+        getLiveSymbols,
+        isMac,
+        onGoToDefinition,
+        onDefinitionNotFound,
+      }),
     );
+  }
+
+  const shortcuts = [];
+  if (onFormatShortcut) {
+    shortcuts.push({
+      key: 'Shift-Alt-f',
+      run: (view: EditorView) => {
+        onFormatShortcut(view);
+        return true;
+      },
+    });
+  }
+  if (onOutlineShortcut) {
+    shortcuts.push({
+      key: 'Mod-Shift-o',
+      run: () => {
+        onOutlineShortcut();
+        return true;
+      },
+    });
+  }
+  if (shortcuts.length > 0) {
+    extensions.push(Prec.highest(keymap.of(shortcuts)));
   }
 
   return extensions;

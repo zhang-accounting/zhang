@@ -48,7 +48,99 @@ export interface AnalyzeOutput {
   diagnostics: WasmDiagnostic[];
 }
 
+export type WasmCompletionKind = 'keyword' | 'account' | 'commodity' | 'payee' | 'tag' | 'link' | 'meta_key' | 'option' | 'budget';
+
+export interface WasmCompletionItem {
+  label: string;
+  kind: WasmCompletionKind;
+  detail: string | null;
+  insert_text: string;
+}
+
+export interface WasmCompletionList {
+  from: number;
+  to: number;
+  items: WasmCompletionItem[];
+  is_incomplete: boolean;
+}
+
+export interface WasmAmountSymbol {
+  number: string;
+  commodity: string;
+}
+
+export interface WasmPriceSymbol {
+  date: string;
+  number: string;
+  commodity: string;
+}
+
+export type WasmHoverContent =
+  | {
+      kind: 'account';
+      name: string;
+      status: 'Open' | 'Close';
+      open_date: string | null;
+      close_date: string | null;
+      alias: string | null;
+      currencies: string[];
+      balances: WasmAmountSymbol[];
+    }
+  | {
+      kind: 'commodity';
+      name: string;
+      precision: number | null;
+      latest_price: WasmPriceSymbol | null;
+    }
+  | {
+      kind: 'directive' | 'option';
+      name: string;
+      syntax: string;
+      description: string;
+    };
+
+export interface WasmHover {
+  start: number;
+  end: number;
+  content: WasmHoverContent;
+}
+
+export interface WasmDefinition {
+  start: number;
+  end: number;
+  file: string;
+  line: number;
+}
+
+export type WasmFoldingKind = 'transaction' | 'metadata' | 'comment';
+
+export interface WasmFoldingRange {
+  start: number;
+  end: number;
+  start_line: number;
+  end_line: number;
+  kind: WasmFoldingKind;
+}
+
+export interface WasmDocumentSymbol {
+  kind: string;
+  name: string;
+  detail: string | null;
+  date: string | null;
+  start: number;
+  end: number;
+  header_end: number;
+  start_line: number;
+  end_line: number;
+}
+
 export type EditorWorkerRequest =
+  | {
+      type: 'set_context';
+      id: number;
+      version: number;
+      contextJson: string;
+    }
   | {
       type: 'analyze';
       id: number;
@@ -73,9 +165,52 @@ export type EditorWorkerRequest =
       startLine: number;
       endLine: number;
       amountColumn?: number;
+    }
+  | {
+      type: 'complete';
+      id: number;
+      version: number;
+      source: string;
+      dialect: LedgerDialect;
+      offset: number;
+    }
+  | {
+      type: 'hover';
+      id: number;
+      version: number;
+      source: string;
+      dialect: LedgerDialect;
+      offset: number;
+    }
+  | {
+      type: 'definition';
+      id: number;
+      version: number;
+      source: string;
+      dialect: LedgerDialect;
+      offset: number;
+    }
+  | {
+      type: 'folding_ranges';
+      id: number;
+      version: number;
+      source: string;
+      dialect: LedgerDialect;
+    }
+  | {
+      type: 'document_symbols';
+      id: number;
+      version: number;
+      source: string;
+      dialect: LedgerDialect;
     };
 
 export type EditorWorkerResponse =
+  | {
+      type: 'set_context';
+      id: number;
+      version: number;
+    }
   | {
       type: 'analyze';
       id: number;
@@ -95,6 +230,36 @@ export type EditorWorkerResponse =
       id: number;
       version: number;
       text: string;
+    }
+  | {
+      type: 'complete';
+      id: number;
+      version: number;
+      result: WasmCompletionList | null;
+    }
+  | {
+      type: 'hover';
+      id: number;
+      version: number;
+      result: WasmHover | null;
+    }
+  | {
+      type: 'definition';
+      id: number;
+      version: number;
+      result: WasmDefinition | null;
+    }
+  | {
+      type: 'folding_ranges';
+      id: number;
+      version: number;
+      ranges: WasmFoldingRange[];
+    }
+  | {
+      type: 'document_symbols';
+      id: number;
+      version: number;
+      symbols: WasmDocumentSymbol[];
     }
   | {
       type: 'error';

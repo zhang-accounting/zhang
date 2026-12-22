@@ -251,3 +251,244 @@ test('synchronous onerror inside postMessage does not trigger onReset respawn lo
   assert.equal(created, 1);
   assert.equal(client.isStarted, false);
 });
+
+test('setContext stays lazy before first request and automatically re-syncs after worker spawn and timeout reset', async () => {
+  const workers: MockWorker[] = [];
+  const client = new EditorWorkerClient(() => {
+    const w = new MockWorker();
+    workers.push(w);
+    return w;
+  });
+
+  const snapshotA = '{"operating_currency":"CNY","accounts":[{"name":"Assets:Bank"}]}';
+  await client.setContext(snapshotA);
+  assert.equal(client.isStarted, false, 'setContext must not eagerly spawn the worker');
+  assert.equal(workers.length, 0);
+
+  // First LSP request spawns the worker and posts set_context before the query.
+  const v1 = client.nextVersion();
+  const completePromise = client.complete('2026-04-01 open Assets:', 'zhang', 23, v1);
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].sent.length, 2);
+  assert.equal(workers[0].sent[0].type, 'set_context');
+  if (workers[0].sent[0].type === 'set_context') {
+    assert.equal(workers[0].sent[0].contextJson, snapshotA);
+  }
+  assert.equal(workers[0].sent[1].type, 'complete');
+
+  workers[0].emit({
+    type: 'complete',
+    id: workers[0].sent[1].id,
+    version: v1,
+    result: {
+      from: 16,
+      to: 23,
+      is_incomplete: false,
+      items: [{ label: 'Assets:Bank', kind: 'account', detail: null, insert_text: 'Assets:Bank' }],
+    },
+  });
+  const completion = await completePromise;
+  assert.ok(completion);
+  assert.equal(completion.items[0].label, 'Assets:Bank');
+
+  // Updating context while running immediately pushes the new snapshot to the active worker.
+  const snapshotB = '{"operating_currency":"USD","accounts":[{"name":"Assets:Wallet"}]}';
+  const syncPromise = client.setContext(snapshotB);
+  assert.equal(workers[0].sent.length, 3);
+  assert.equal(workers[0].sent[2].type, 'set_context');
+  workers[0].emit({ type: 'set_context', id: workers[0].sent[2].id, version: 0 });
+  await syncPromise;
+
+  // Simulate a hung format triggering timeout reset; the recreated worker must re-sync snapshotB first.
+  const hung = client.format('2026-04-01 * "Coffee"\n', 'zhang', client.nextVersion(), undefined, 25);
+  await assert.rejects(hung, /timed out/i);
+  assert.equal(client.isStarted, false);
+
+  const v2 = client.nextVersion();
+  const hoverPromise = client.hover('2026-04-01 open Assets:Wallet', 'zhang', 20, v2);
+  assert.equal(workers.length, 2);
+  assert.equal(workers[1].sent.length, 2);
+  assert.equal(workers[1].sent[0].type, 'set_context');
+  if (workers[1].sent[0].type === 'set_context') {
+    assert.equal(workers[1].sent[0].contextJson, snapshotB);
+  }
+  assert.equal(workers[1].sent[1].type, 'hover');
+  workers[1].emit({
+    type: 'hover',
+    id: workers[1].sent[1].id,
+    version: v2,
+    result: {
+      start: 16,
+      end: 29,
+      content: {
+        kind: 'account',
+        name: 'Assets:Wallet',
+        status: 'Open',
+        open_date: '2026-01-01',
+        close_date: null,
+        alias: null,
+        currencies: [],
+        balances: [],
+      },
+    },
+  });
+  const hoverResult = await hoverPromise;
+  assert.ok(hoverResult);
+  assert.equal(hoverResult.content.name, 'Assets:Wallet');
+});
+
+test('LSP queries supersede stale versions independently from analyze and support definition/folding/symbols', async () => {
+  const mock = new MockWorker();
+  const client = new EditorWorkerClient(() => mock);
+
+  const v1 = client.nextVersion();
+  const v2 = client.nextVersion();
+  const f1 = client.foldingRanges('a\n  b\n', 'zhang', v1);
+  const f2 = client.foldingRanges('a\n  b\n  c\n', 'zhang', v2);
+  assert.equal(await f1, null, 'older folding_ranges request must be superseded');
+
+  mock.emit({
+    type: 'folding_ranges',
+    id: mock.sent[1].id,
+    version: v2,
+    ranges: [{ start: 1, end: 9, start_line: 1, end_line: 3, kind: 'transaction' }],
+  });
+  const folds = await f2;
+  assert.ok(folds);
+  assert.equal(folds.length, 1);
+
+  const v3 = client.nextVersion();
+  const symPromise = client.documentSymbols('2026-01-01 open Assets:Cash\n', 'zhang', v3);
+  mock.emit({
+    type: 'document_symbols',
+    id: mock.sent[2].id,
+    version: v3,
+    symbols: [{ kind: 'open', name: 'Assets:Cash', detail: null, date: '2026-01-01', start: 0, end: 27, header_end: 27, start_line: 1, end_line: 1 }],
+  });
+  const syms = await symPromise;
+  assert.ok(syms);
+  assert.equal(syms[0].name, 'Assets:Cash');
+
+  const v4 = client.nextVersion();
+  const defPromise = client.definition('2026-04-01 * "T"\n  Assets:Cash 10 CNY\n', 'zhang', 22, v4);
+  mock.emit({
+    type: 'definition',
+    id: mock.sent[3].id,
+    version: v4,
+    result: { start: 19, end: 30, file: 'accounts.zhang', line: 3 },
+  });
+  const def = await defPromise;
+  assert.deepEqual(def, { start: 19, end: 30, file: 'accounts.zhang', line: 3 });
+});
+
+test('non-blocking LSP reads never kill a slow-loading worker before first response, and resolve null without reset on later timeout', async () => {
+  const workers: MockWorker[] = [];
+  const client = new EditorWorkerClient(() => {
+    const w = new MockWorker();
+    workers.push(w);
+    return w;
+  });
+
+  let resets = 0;
+  client.onReset(() => {
+    resets++;
+  });
+
+  // Worker is still downloading/instantiating .wasm (no response yet).
+  const vAnalyze = client.nextVersion();
+  const analyzePromise = client.analyze('2026-04-01 open Assets:Cash\n', 'zhang', vAnalyze);
+  const hoverPromise = client.hover('2026-04-01 open Assets:Cash\n', 'zhang', 18, client.nextVersion(), 25);
+  const completePromise = client.complete('2026-04-01 open Assets:', 'zhang', 23, client.nextVersion(), 25);
+
+  // Wait past the 25ms timeout while worker has not responded yet: worker must stay alive!
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(workers.length, 1, 'slow initial wasm load must not spawn additional workers');
+  assert.equal(workers[0].terminated, false, 'slow initial wasm load must not terminate the worker');
+  assert.equal(resets, 0, 'slow initial wasm load must not fire onReset');
+
+  // Once worker finishes loading and responds, all pending requests resolve cleanly.
+  workers[0].emit({
+    type: 'analyze',
+    id: workers[0].sent[0].id,
+    version: vAnalyze,
+    dialect: 'zhang',
+    tokens: new Uint32Array([0, 10, 1]),
+    diagnostics: [],
+  });
+  workers[0].emit({
+    type: 'hover',
+    id: workers[0].sent[1].id,
+    version: workers[0].sent[1].version,
+    result: null,
+  });
+  workers[0].emit({
+    type: 'complete',
+    id: workers[0].sent[2].id,
+    version: workers[0].sent[2].version,
+    result: null,
+  });
+  const analyzed = await analyzePromise;
+  assert.ok(analyzed);
+  assert.equal(await hoverPromise, null);
+  assert.equal(await completePromise, null);
+
+  // Now that the worker is ready, a slow non-blocking read times out to null WITHOUT killing the worker.
+  const v2 = client.nextVersion();
+  const keepAliveAnalyze = client.analyze('2026-04-01 open Assets:Cash\n', 'zhang', v2);
+  const timedOutHover = client.hover('2026-04-01 open Assets:Cash\n', 'zhang', 18, client.nextVersion(), 25);
+  assert.equal(await timedOutHover, null);
+  assert.equal(workers[0].terminated, false, 'hover timeout must not terminate the worker');
+  assert.equal(resets, 0, 'hover timeout must not reset the worker');
+
+  // Concurrent analyze on the same worker still finishes normally.
+  const analyzeReq = workers[0].sent.find((req) => req.type === 'analyze' && req.version === v2);
+  assert.ok(analyzeReq);
+  workers[0].emit({
+    type: 'analyze',
+    id: analyzeReq.id,
+    version: v2,
+    dialect: 'zhang',
+    tokens: new Uint32Array([0, 10, 1]),
+    diagnostics: [],
+  });
+  assert.ok(await keepAliveAnalyze);
+});
+
+test('completeWithStatus deduplicates identical in-flight requests and distinguishes superseded, timeout, and empty worker null', async () => {
+  const mock = new MockWorker();
+  const client = new EditorWorkerClient(() => mock);
+
+  // Two concurrent identical complete queries reuse one worker message and both receive the result.
+  assert.equal(client.isReady(), false, 'worker is not ready before its first response');
+  const v1 = client.nextVersion();
+  const v2 = client.nextVersion();
+  const p1 = client.completeWithStatus('  Assets:Che', 'zhang', 12, v1);
+  const p2 = client.complete('  Assets:Che', 'zhang', 12, v2);
+  assert.equal(mock.sent.length, 1, 'identical in-flight complete requests must share one worker message');
+
+  const expectedList = {
+    from: 2,
+    to: 12,
+    is_incomplete: false,
+    items: [{ label: 'Assets:Checking', kind: 'account' as const, detail: 'CNY', insert_text: 'Assets:Checking' }],
+  };
+  mock.emit({ type: 'complete', id: mock.sent[0].id, version: v1, result: expectedList });
+  assert.deepEqual(await p1, { status: 'ok', result: expectedList });
+  assert.deepEqual(await p2, expectedList);
+  assert.equal(client.isReady(), true, 'worker is ready after its first response');
+
+  // A different source/offset supersedes the older in-flight query with status: 'superseded'.
+  const v3 = client.nextVersion();
+  const v4 = client.nextVersion();
+  const p3 = client.completeWithStatus('  Assets:Che', 'zhang', 12, v3);
+  const p4 = client.completeWithStatus('  Assets:Check', 'zhang', 14, v4);
+  assert.deepEqual(await p3, { status: 'superseded' });
+  mock.emit({ type: 'complete', id: mock.sent[2].id, version: v4, result: null });
+  // Genuine worker `null` (e.g. comment/number/narration) resolves with status: 'ok', result: null.
+  assert.deepEqual(await p4, { status: 'ok', result: null });
+
+  // Timeout on a ready worker resolves with status: 'timeout' rather than status: 'ok'.
+  const v5 = client.nextVersion();
+  const p5 = client.completeWithStatus('  Assets:Slow', 'zhang', 13, v5, 20);
+  assert.deepEqual(await p5, { status: 'timeout' });
+});

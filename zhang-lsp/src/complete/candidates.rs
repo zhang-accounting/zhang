@@ -115,8 +115,9 @@ fn account_detail(account: &AccountSymbol, day: Option<CalendarDay>) -> Option<S
 /// The candidates that match the text typed at a slot.
 pub(super) struct Candidates<'c> {
     matcher: Matcher,
-    /// Each with its sort key: its group, how well it matches, and its place in the group.
-    found: Vec<((u8, u8, usize), Candidate<'c>)>,
+    /// Each with its sort key: exact name match first (`0` vs `1`), then its group, how well it matches, and its place
+    /// in the group.
+    found: Vec<((u8, u8, u8, usize), Candidate<'c>)>,
 }
 
 impl<'c> Candidates<'c> {
@@ -167,7 +168,8 @@ impl<'c> Candidates<'c> {
     fn add(&mut self, group: u8, candidates: impl Iterator<Item = Candidate<'c>>) {
         for (place, candidate) in candidates.enumerate() {
             if let Some(tier) = candidate.tier(&self.matcher) {
-                self.found.push(((group, tier, place), candidate));
+                let exact_rank = u8::from(!self.matcher.is_exact(candidate.name()));
+                self.found.push(((exact_rank, group, tier, place), candidate));
             }
         }
     }
@@ -239,6 +241,11 @@ impl Matcher {
         self.typed.iter().all(|it| chars.next() == Some(*it))
     }
 
+    /// Whether non-empty typed text matches `name` in full, ignoring case.
+    fn is_exact(&self, name: &str) -> bool {
+        !self.typed.is_empty() && name.chars().flat_map(char::to_lowercase).eq(self.typed.iter().copied())
+    }
+
     /// Whether `name` has the characters of the typed text in order.
     fn is_subsequence(&self, name: &str) -> bool {
         let mut chars = name.chars().flat_map(char::to_lowercase);
@@ -260,5 +267,9 @@ mod tests {
         assert_eq!(tier("as:ca", "Assets:Bank:Cash"), None);
         assert!(Matcher::new("as:ca").is_subsequence("Assets:Bank:Cash"));
         assert!(!Matcher::new("cash:a").is_subsequence("Assets:Cash"));
+        assert!(!Matcher::new("").is_exact("USD"));
+        assert!(Matcher::new("USD").is_exact("USD"));
+        assert!(Matcher::new("usd").is_exact("USD"));
+        assert!(!Matcher::new("USD").is_exact("USDT"));
     }
 }
