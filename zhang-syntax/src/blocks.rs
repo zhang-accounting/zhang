@@ -479,13 +479,13 @@ fn is_beancount_custom_budget_args(after_custom: &str) -> bool {
 }
 
 /// Whether `*` at `pos` looks like a binary multiplication operator in a `number_expr`
-/// (`<digit|)> space* '*' space* <digit|-|(>`) rather than a beancount inline comment.
+/// (`<number|)> space* '*' space* <digit|-|(>`) rather than a beancount inline comment.
 fn is_mul_operator(bytes: &[u8], line_start: usize, pos: usize) -> bool {
     let mut prev = pos;
     while prev > line_start && matches!(bytes[prev - 1], b' ' | b'\t') {
         prev -= 1;
     }
-    if prev == line_start || !matches!(bytes[prev - 1], b'0'..=b'9' | b')') {
+    if !prev_ends_number_expr(bytes, line_start, prev) {
         return false;
     }
     let mut next = pos + 1;
@@ -493,6 +493,35 @@ fn is_mul_operator(bytes: &[u8], line_start: usize, pos: usize) -> bool {
         next += 1;
     }
     matches!(bytes.get(next), Some(b'0'..=b'9' | b'-' | b'('))
+}
+
+fn prev_ends_number_expr(bytes: &[u8], line_start: usize, prev: usize) -> bool {
+    if prev == line_start {
+        return false;
+    }
+    if bytes[prev - 1] == b')' {
+        return true;
+    }
+    let mut k = prev;
+    let mut saw_digit = false;
+    while k > line_start && matches!(bytes[k - 1], b'0'..=b'9' | b'.' | b',' | b'_') {
+        if bytes[k - 1].is_ascii_digit() {
+            saw_digit = true;
+        }
+        k -= 1;
+    }
+    if saw_digit && k > line_start && matches!(bytes[k - 1], b'+' | b'-') && k >= line_start + 2 && matches!(bytes[k - 2], b'e' | b'E') {
+        k -= 2;
+        while k > line_start && matches!(bytes[k - 1], b'0'..=b'9' | b'.' | b',' | b'_') {
+            k -= 1;
+        }
+    } else if saw_digit && k > line_start && matches!(bytes[k - 1], b'e' | b'E') {
+        k -= 1;
+        while k > line_start && matches!(bytes[k - 1], b'0'..=b'9' | b'.' | b',' | b'_') {
+            k -= 1;
+        }
+    }
+    saw_digit && (k == line_start || !bytes[k - 1].is_ascii_alphabetic())
 }
 
 /// Characters that may legally precede an opening `"` of a double-quoted string

@@ -308,19 +308,23 @@ fn flush_inline_comments_with_odd_quotes_stay_single_line_and_idempotent() {
         }
     }
 
-    // Beancount `*` inline comments (flush and spaced) with odd quotes, plus multiplication before multi-line lot.
+    // Beancount `*` inline comments (flush and spaced) with odd quotes, plus multiplication
+    // (including trailing-dot `1.*2` and scientific `1e2*3`) before a multi-line lot label.
     let bean_star = "\
 2026-04-01 * \"京东\" \"显示器\"
   Expenses:数码 1000 CNY*屏27\"
   Expenses:大件 2000 CNY * 屏32\"
   Assets:券商 10 * 2 USD {\"lot
 2\"}
+  Assets:股票 1.*2 X {1 USD, \"l1
+  l2\"}
   Assets:现金
 ";
     let res = analyze(bean_star, Dialect::Beancount);
     assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
     let once = format(bean_star, Dialect::Beancount, FormatOptions::default());
     assert!(once.contains("{\"lot\n2\"}"), "multi-line lot label corrupted:\n{once}");
+    assert!(once.contains("{1 USD, \"l1\n  l2\"}"), "trailing-dot mul lot label corrupted:\n{once}");
     assert_eq!(once, format(&once, Dialect::Beancount, FormatOptions::default()));
 
     // Adjacent `open` and bare numeric meta lines with flush `;` comments carrying odd quotes.

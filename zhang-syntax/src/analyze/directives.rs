@@ -730,6 +730,10 @@ impl<'a> Analyzer<'a> {
         if i.starts_with('"') {
             return self.parse_quoted(i, TokenKind::String);
         }
+        if i.chars().next().is_some_and(char::is_whitespace) {
+            self.push_error_slice(i, "expected metadata value (non-ASCII whitespace is not allowed after `:`)");
+            return Err(Reported);
+        }
 
         let is_bare_end = |s: &str| s.is_empty() || s.starts_with([' ', '\t', '\r', '\n', ';']);
 

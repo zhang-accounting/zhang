@@ -114,6 +114,8 @@ fn backend_rejected_zhang_inputs_produce_syntax_diagnostics() {
         "plugin \"beancount.plugins.auto\" ; see: docs\n",
         "2026-01-01 custom \"fava-option\" \"language\" \"zh\" ; note: 界面语言\n",
         "2026-04-01 * \"京东\" \"显示器\"\n  Expenses:数码 1000 CNY;屏27\"\n  Expenses:大件 2000;屏32\"\n  Assets:现金\n",
+        "2026-04-12 open Assets:Bank\n  备注:\u{3000}中文\n",
+        "2026-04-12 open Assets:Bank\n  备注:\u{00a0}中文\n",
         "2026-04-12 open Assets:Bank\n  at: 2026-04-12 09:30\n",
         "2026-02-30 open Assets:Bank\n",
         "* heading comment is invalid in zhang\n",

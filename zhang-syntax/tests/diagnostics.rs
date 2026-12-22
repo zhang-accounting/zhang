@@ -218,6 +218,16 @@ fn spaced_comment_with_colon_on_plugin_and_custom_reports_error() {
         }
     }
 
+    // Non-ASCII whitespace (full-width space U+3000, NBSP U+00A0) after `:` is rejected by backend.
+    for ws in ['\u{3000}', '\u{00a0}'] {
+        let src = format!("2026-04-01 open Assets:Cash\n  备注:{ws}中文\n");
+        for dialect in [Dialect::Zhang, Dialect::Beancount] {
+            let diags = diagnostics(&src, dialect);
+            assert_eq!(diags.len(), 1, "{dialect:?} ws={ws:?}: {diags:?}");
+            assert_eq!(diags[0].line, 2);
+        }
+    }
+
     // Flush `!^link` and arithmetic-like date+commodity bare meta (`2026-01-01 CNY`) are valid in backend.
     assert!(diagnostics("2026-04-01 !^link\n  Assets:Cash 10 CNY\n", Dialect::Zhang).is_empty());
     assert!(diagnostics("2026-04-01 open Assets:Cash\n  k: 2026-01-01 CNY\n", Dialect::Zhang).is_empty());
