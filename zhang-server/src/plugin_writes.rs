@@ -24,6 +24,8 @@
 //! says, so a token proves only that the ledger and the batch are unchanged since a preview, never that a person saw
 //! it. Asking before a commit is the plugin's job; letting the plugin write at all is the owner's (`allowed_writes`).
 
+mod edit;
+
 use std::str::FromStr;
 use std::sync::{Mutex, PoisonError};
 
@@ -33,9 +35,11 @@ use bigdecimal::{BigDecimal, Zero};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::Sha256;
+use uuid::Uuid;
 use zhang_ast::amount::Amount;
 use zhang_ast::{Date, Directive, DirectiveType, Open, Price, ZhangString};
 use zhang_core::data_source::{append_plan, output_file, slashed};
+use zhang_core::domains::schemas::TransactionInfoDomain;
 use zhang_core::inventory::BookingMethod;
 use zhang_core::ledger::Ledger;
 use zhang_core::plugin::write::{MAX_TEXT_LEN, TOKEN_TTL_SECS};
@@ -46,6 +50,32 @@ use crate::response::{InvalidKind, TransactionField, TransactionPreviewErrorEnti
 use crate::routes::transaction::{metas_from_request, transaction_from_request, FieldError, IDEMPOTENCY_KEY_META};
 use crate::validate::{self, Invalid};
 use crate::ReloadSender;
+
+/// One planned write operation bound into a preview token's HMAC-SHA256 signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SignedOp {
+    Append {
+        path: String,
+        text: Vec<u8>,
+    },
+    Replace {
+        id: Uuid,
+        version: String,
+        path: String,
+        span_start: usize,
+        span_end: usize,
+        old_text: Vec<u8>,
+        new_text: Vec<u8>,
+    },
+    Delete {
+        id: Uuid,
+        version: String,
+        path: String,
+        span_start: usize,
+        span_end: usize,
+        old_text: Vec<u8>,
+    },
+}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -85,9 +115,9 @@ impl PluginWrites {
         HmacSha256::new_from_slice(&self.key).expect("hmac accepts keys of any length")
     }
 
-    /// what a token signs: the generation, the plugin, the expiry and the plan, each file's path and the text
-    /// appended to it, length-prefixed so no two plans share a message
-    fn message(generation: u64, plugin: &str, plan: &[(String, Vec<u8>)], expiry: i64) -> Vec<u8> {
+    /// what a token signs: the generation, the plugin, the expiry and the plan, each operation tagged and
+    /// length-prefixed so no two plans share a message
+    fn message(generation: u64, plugin: &str, plan: &[SignedOp], expiry: i64) -> Vec<u8> {
         fn push(message: &mut Vec<u8>, bytes: &[u8]) {
             message.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
             message.extend_from_slice(bytes);
@@ -97,9 +127,48 @@ impl PluginWrites {
         push(&mut message, plugin.as_bytes());
         message.extend_from_slice(&expiry.to_be_bytes());
         message.extend_from_slice(&(plan.len() as u64).to_be_bytes());
-        for (path, text) in plan {
-            push(&mut message, path.as_bytes());
-            push(&mut message, text);
+        for op in plan {
+            match op {
+                SignedOp::Append { path, text } => {
+                    message.push(0);
+                    push(&mut message, path.as_bytes());
+                    push(&mut message, text);
+                }
+                SignedOp::Replace {
+                    id,
+                    version,
+                    path,
+                    span_start,
+                    span_end,
+                    old_text,
+                    new_text,
+                } => {
+                    message.push(1);
+                    push(&mut message, id.as_bytes());
+                    push(&mut message, version.as_bytes());
+                    push(&mut message, path.as_bytes());
+                    message.extend_from_slice(&(*span_start as u64).to_be_bytes());
+                    message.extend_from_slice(&(*span_end as u64).to_be_bytes());
+                    push(&mut message, old_text);
+                    push(&mut message, new_text);
+                }
+                SignedOp::Delete {
+                    id,
+                    version,
+                    path,
+                    span_start,
+                    span_end,
+                    old_text,
+                } => {
+                    message.push(2);
+                    push(&mut message, id.as_bytes());
+                    push(&mut message, version.as_bytes());
+                    push(&mut message, path.as_bytes());
+                    message.extend_from_slice(&(*span_start as u64).to_be_bytes());
+                    message.extend_from_slice(&(*span_end as u64).to_be_bytes());
+                    push(&mut message, old_text);
+                }
+            }
         }
         message
     }
@@ -107,7 +176,7 @@ impl PluginWrites {
     /// The token of a preview of `plan` by `plugin` on the ledger at `generation`, at the unix time `now`:
     /// `<generation>.<expiry>.<base64url(HMAC-SHA256)>`, valid for [`TOKEN_TTL_SECS`]. The generation and the
     /// expiry are in the clear so a mismatch can be named, and signed so they cannot be changed
-    pub(crate) fn mint(&self, generation: u64, plugin: &str, plan: &[(String, Vec<u8>)], now: i64) -> String {
+    pub(crate) fn mint(&self, generation: u64, plugin: &str, plan: &[SignedOp], now: i64) -> String {
         let expiry = now + TOKEN_TTL_SECS;
         let tag = self.mac().chain_update(Self::message(generation, plugin, plan, expiry)).finalize().into_bytes();
         format!("{generation}.{expiry}.{}", URL_SAFE_NO_PAD.encode(tag))
@@ -115,7 +184,7 @@ impl PluginWrites {
 
     /// Check `token` against the ledger at `generation`, `plugin` and the plan the commit recomputed, at the unix
     /// time `now`: a `conflict` names what differs, the generation, the expiry, or the plan or plugin
-    pub(crate) fn verify(&self, token: &str, generation: u64, plugin: &str, plan: &[(String, Vec<u8>)], now: i64) -> Result<(), HostError> {
+    pub(crate) fn verify(&self, token: &str, generation: u64, plugin: &str, plan: &[SignedOp], now: i64) -> Result<(), HostError> {
         let conflict = |message: String| HostError::new(HostErrorKind::Conflict, message);
         let not_a_token = || conflict("the token is not a preview token of this server: preview again".to_owned());
         let (token_generation, expiry, signature) = match token.splitn(3, '.').collect::<Vec<_>>()[..] {
@@ -149,7 +218,7 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-fn invalid(message: String) -> HostError {
+pub(super) fn invalid(message: String) -> HostError {
     HostError::new(HostErrorKind::Invalid, message)
 }
 
@@ -204,8 +273,8 @@ pub(crate) fn preview(
 
 fn previewed(ledger: &Ledger, writes: &PluginWrites, reload_sender: &ReloadSender, plugin: &str, directives: &[Value]) -> Result<WritePreview, HostError> {
     let generation = writable_generation(ledger, reload_sender)?;
-    let planned = plan_batch(ledger, directives)?;
-    let token = (planned.problem.is_none() && !planned.plan.is_empty()).then(|| writes.mint(generation, plugin, &planned.plan, now()));
+    let planned = plan_batch(ledger, reload_sender, directives)?;
+    let token = (planned.problem.is_none() && !planned.signed_ops.is_empty()).then(|| writes.mint(generation, plugin, &planned.signed_ops, now()));
     Ok(WritePreview {
         ok: planned.problem.is_none(),
         file: planned.file,
@@ -223,10 +292,10 @@ pub(crate) struct Commit {
     pub files: Vec<String>,
 }
 
-/// Append `directives`, previewed by `plugin` as `token` says, to the files of `ledger`: the plan is recomputed from
-/// the batch and the token verified under the commit lock, the text goes to the files, one write per file, the
-/// generation moves on, and the write is marked pending on the reload sender with the reload asked for, here, so
-/// nothing can plan against the ledger the commit left behind.
+/// Apply `directives`, previewed by `plugin` as `token` says, to the files of `ledger`: the plan is recomputed from
+/// the batch and the token verified under the commit lock, the write lands atomically, the generation moves on, and
+/// the write is marked pending on the reload sender with the reload asked for, here, so nothing can plan against the
+/// ledger the commit left behind.
 pub(crate) fn commit(
     ledger: &Ledger, writes: &PluginWrites, reload_sender: &ReloadSender, plugin: &str, directives: &[Value], token: &str,
 ) -> Result<Commit, HostError> {
@@ -237,38 +306,74 @@ fn committed(
     ledger: &Ledger, writes: &PluginWrites, reload_sender: &ReloadSender, plugin: &str, directives: &[Value], token: &str,
 ) -> Result<Commit, HostError> {
     writable_generation(ledger, reload_sender)?;
-    let planned = plan_batch(ledger, directives)?;
+    let planned = plan_batch(ledger, reload_sender, directives)?;
     if let Some(problem) = planned.problem {
         return Err(invalid(problem));
     }
-    if planned.plan.is_empty() {
+    if planned.signed_ops.is_empty() {
         return Err(invalid("there is nothing to write: every open of the batch is already open".to_owned()));
     }
     // commits of plugins one at a time: the generation and the token are checked again under the lock, so of two
     // commits with tokens of the same generation only the first one lands
     let _appending = writes.append.lock().unwrap_or_else(PoisonError::into_inner);
     let generation = writable_generation(ledger, reload_sender)?;
-    writes.verify(token, generation, plugin, &planned.plan, now())?;
-    let entries = planned.directives.len();
-    let appended = ledger.data_source.append_files(ledger, planned.directives);
-    // whatever landed, the files may be ahead of the ledger served: every token is void, nothing else is committed
-    // until the ledger reloaded, and the reload is asked for here, before the plugin can answer
-    let generation = reload_sender.next_generation();
-    reload_sender.mark_written();
-    let files = match appended {
-        Ok(files) => files,
-        Err(failure) => return Err(partial_write(&planned.entries, &failure)),
-    };
-    Ok(Commit {
-        committed: WriteCommitted {
-            file: planned.file,
-            // what `append` writes: each text on a line of its own, after a blank line
-            bytes: planned.plan.iter().map(|(_, text)| text.len() + 2).sum(),
-            entries,
-            generation,
-        },
-        files,
-    })
+    writes.verify(token, generation, plugin, &planned.signed_ops, now())?;
+    match planned.action {
+        PlannedAction::Append { directives } => {
+            let entries = directives.len();
+            let appended = ledger.data_source.append_files_recorded(ledger, directives);
+            // whatever landed, the files may be ahead of the ledger served: every token is void, nothing else is
+            // committed until the ledger reloaded, and the reload is asked for here, before the plugin can answer
+            let generation = reload_sender.next_generation();
+            reload_sender.mark_written();
+            let recorded = match appended {
+                Ok(recorded) => recorded,
+                Err(failure) => return Err(partial_write(&planned.entries, &failure)),
+            };
+            // Clear any matching tombstone for directives this append just wrote (for example, deleting the last
+            // transaction of a file and re-adding the exact same text at the exact same offset).
+            {
+                let mut tombstones = reload_sender.tombstones();
+                for (path, start, raw_text) in &recorded.entries {
+                    let trimmed = String::from_utf8_lossy(raw_text);
+                    let trimmed = trimmed.trim_end_matches(['\n', '\r']);
+                    if !trimmed.is_empty() {
+                        let span = zhang_ast::SpanInfo {
+                            start: *start,
+                            end: start + trimmed.len(),
+                            content: String::new(),
+                            filename: Some(std::path::PathBuf::from(path)),
+                            ..zhang_ast::SpanInfo::default()
+                        };
+                        let id = <Uuid as zhang_core::utils::id::FromSpan>::from_span(&span);
+                        let version = crate::util::sha256_hex(trimmed.as_bytes());
+                        tombstones.remove(id, &version);
+                    }
+                }
+            }
+            let bytes = planned
+                .signed_ops
+                .iter()
+                .map(|op| match op {
+                    SignedOp::Append { text, .. } => text.len() + 2,
+                    _ => 0,
+                })
+                .sum();
+            Ok(Commit {
+                committed: WriteCommitted {
+                    file: planned.file,
+                    bytes,
+                    entries,
+                    generation,
+                    id: None,
+                    version: None,
+                },
+                files: recorded.files,
+            })
+        }
+        PlannedAction::Replace(plan) => plan.commit(ledger, reload_sender),
+        PlannedAction::Delete(plan) => plan.commit(ledger, reload_sender),
+    }
 }
 
 /// The `io` error of a write that failed after `failure.written` landed: it names the entries (by index) and the
@@ -321,17 +426,41 @@ fn partial_write(entries: &[WritePreviewEntry], failure: &zhang_core::data_sourc
     HostError::new(HostErrorKind::Io, message)
 }
 
+/// A verified in-place replacement ready to commit.
+pub(super) struct ReplacePlan {
+    pub id: Uuid,
+    pub old_version: String,
+    pub path: String,
+    pub span: TransactionInfoDomain,
+    pub new_text: String,
+}
+
+/// A verified in-place deletion ready to commit.
+pub(super) struct DeletePlan {
+    pub id: Uuid,
+    pub old_version: String,
+    pub path: String,
+    pub span: TransactionInfoDomain,
+}
+
+/// What a planned batch executes when committed.
+pub(super) enum PlannedAction {
+    Append { directives: Vec<Directive> },
+    Replace(ReplacePlan),
+    Delete(DeletePlan),
+}
+
 /// a batch planned on the ledger: what the preview shows and what a commit writes
-struct Planned {
+pub(super) struct Planned {
     /// the file of the first directive
-    file: String,
-    entries: Vec<WritePreviewEntry>,
-    /// the directives to append, in batch order, the already-open opens left out
-    directives: Vec<Directive>,
-    /// what `append` writes: each file with the text appended to it, the `include` lines included
-    plan: Vec<(String, Vec<u8>)>,
+    pub file: String,
+    pub entries: Vec<WritePreviewEntry>,
+    /// the action to execute when committed
+    pub action: PlannedAction,
+    /// the operations bound into the preview token's HMAC signature
+    pub signed_ops: Vec<SignedOp>,
     /// why the batch cannot be committed, the first problem; `None` when every entry is clean
-    problem: Option<String>,
+    pub problem: Option<String>,
 }
 
 /// one entry of the batch, checked
@@ -345,24 +474,48 @@ struct Checked {
 }
 
 /// Plan `directives` on `ledger`: each entry checked in order, the earlier ones counted as written, then the files
-/// and texts an `append` of the clean ones writes. The bounds that need the ledger, the exported text's size, are
-/// `invalid` here; what the ledger would report against an entry is in the entry.
-fn plan_batch(ledger: &Ledger, directives: &[Value]) -> Result<Planned, HostError> {
+/// and texts an `append` of the clean ones writes. In-place edits and deletes must be the sole directive in their
+/// batch. The bounds that need the ledger, the exported text's size, are `invalid` here; what the ledger would report
+/// against an entry is in the entry.
+fn plan_batch(ledger: &Ledger, reload_sender: &ReloadSender, directives: &[Value]) -> Result<Planned, HostError> {
+    let kinds: Vec<WriteKind> = directives
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            value["kind"]
+                .as_str()
+                .and_then(WriteKind::parse)
+                .ok_or_else(|| invalid(format!("directives[{index}] has no known kind")))
+        })
+        .collect::<Result<_, _>>()?;
+    let has_in_place = kinds
+        .iter()
+        .any(|kind| matches!(kind, WriteKind::TransactionEdit | WriteKind::TransactionDelete));
+    if has_in_place {
+        if directives.len() != 1 {
+            return Err(invalid(
+                "a transaction_edit or transaction_delete directive must be the only directive in its batch".to_owned(),
+            ));
+        }
+        return match kinds[0] {
+            WriteKind::TransactionEdit => edit::plan_edit(ledger, reload_sender, &directives[0]),
+            WriteKind::TransactionDelete => edit::plan_delete(ledger, reload_sender, &directives[0]),
+            _ => unreachable!("checked above"),
+        };
+    }
+
     let mut overlay: Vec<Directive> = vec![];
     let mut entries = vec![];
     let mut to_write = vec![];
     let mut problem = None;
     // the text of the batch so far: an entry that takes it over the bound is refused before the ledger checks it
     let mut text_len = 0;
-    for (index, value) in directives.iter().enumerate() {
-        let kind = value["kind"]
-            .as_str()
-            .and_then(WriteKind::parse)
-            .ok_or_else(|| invalid(format!("directives[{index}] has no known kind")))?;
+    for (index, (value, kind)) in directives.iter().zip(kinds).enumerate() {
         let checked = match kind {
             WriteKind::Transaction => check_transaction(ledger, index, value.clone(), &overlay, &mut text_len)?,
             WriteKind::Open => check_open(ledger, index, value.clone(), &overlay, &mut text_len)?,
             WriteKind::Price => check_price(ledger, index, value.clone(), &overlay, &mut text_len)?,
+            WriteKind::TransactionEdit | WriteKind::TransactionDelete => unreachable!("handled above"),
         };
         if problem.is_none() {
             problem = checked.problem;
@@ -375,16 +528,21 @@ fn plan_batch(ledger: &Ledger, directives: &[Value]) -> Result<Planned, HostErro
         }
         entries.push(checked.entry);
     }
-    let plan = append_plan(ledger, to_write.clone())
+    let signed_ops = append_plan(ledger, to_write.clone())
         .map_err(|e| invalid(format!("the batch cannot be planned: {e}")))?
         .into_iter()
-        .map(|(path, directive)| Ok((path, ledger.data_source.export(directive).map_err(export_failed)?)))
+        .map(|(path, directive)| {
+            Ok(SignedOp::Append {
+                path,
+                text: ledger.data_source.export(directive).map_err(export_failed)?,
+            })
+        })
         .collect::<Result<Vec<_>, HostError>>()?;
     Ok(Planned {
         file: entries.first().map(|entry| entry.file.clone()).unwrap_or_default(),
         entries,
-        directives: to_write,
-        plan,
+        action: PlannedAction::Append { directives: to_write },
+        signed_ops,
         problem,
     })
 }
@@ -413,7 +571,7 @@ fn file_of(ledger: &Ledger, datetime: Option<chrono::NaiveDateTime>, directive_t
 /// Its numbers are bounded first ([`numbers_bounded`]), so the export is never larger than a few times the batch's
 /// input, which the host capped at a mebibyte: exporting writes a number out in full, a digit for each step of its
 /// exponent, and `1e300000000` alone would be 300 MB of text before the length could be checked
-fn text_of(ledger: &Ledger, directive: Directive, text_len: &mut usize) -> Result<String, HostError> {
+pub(super) fn text_of(ledger: &Ledger, directive: Directive, text_len: &mut usize) -> Result<String, HostError> {
     numbers_bounded(&directive).map_err(|refused| invalid(refused.message))?;
     let bytes = ledger.data_source.export(directive).map_err(export_failed)?;
     *text_len += bytes.len();
@@ -452,7 +610,7 @@ fn numbers_bounded(directive: &Directive) -> Result<(), Invalid> {
 }
 
 /// the `field_errors` of an entry, as `POST /api/transactions/preview` lists them, and the first as the problem
-fn field_errors(index: usize, errors: Vec<FieldError>) -> (Vec<Value>, Option<String>) {
+pub(super) fn field_errors(index: usize, errors: Vec<FieldError>) -> (Vec<Value>, Option<String>) {
     let problem = errors.first().map(|error| format!("directives[{index}]: {}", error.invalid.message));
     let entities = errors
         .into_iter()
@@ -485,6 +643,9 @@ fn check_transaction(ledger: &Ledger, index: usize, value: Value, overlay: &[Dir
         unbalanced,
         errors,
         already_open: None,
+        id: None,
+        original_text: None,
+        edit_drops_text: None,
     };
     let transaction = match transaction_from_request(payload, ledger, None) {
         Ok(transaction) => transaction,
@@ -521,7 +682,7 @@ fn check_transaction(ledger: &Ledger, index: usize, value: Value, overlay: &[Dir
 }
 
 /// the metas of a ledger error, `key=value` sorted by key
-fn metas_text(metas: &std::collections::HashMap<String, String>) -> String {
+pub(super) fn metas_text(metas: &std::collections::HashMap<String, String>) -> String {
     let mut pairs: Vec<_> = metas.iter().map(|(key, value)| format!("{key}={value}")).collect();
     pairs.sort();
     pairs.join(", ")
@@ -543,6 +704,9 @@ fn check_open(ledger: &Ledger, index: usize, value: Value, overlay: &[Directive]
         unbalanced: None,
         errors: vec![],
         already_open: Some(already_open),
+        id: None,
+        original_text: None,
+        edit_drops_text: None,
     };
     let open = match open_from_request(payload, ledger) {
         Ok(open) => open,
@@ -708,6 +872,9 @@ fn check_price(ledger: &Ledger, index: usize, value: Value, overlay: &[Directive
         unbalanced: None,
         errors,
         already_open: None,
+        id: None,
+        original_text: None,
+        edit_drops_text: None,
     };
     let price = match price_from_request(payload, ledger) {
         Ok(price) => price,
@@ -806,7 +973,7 @@ mod test {
     use serde_json::{json, Value};
     use zhang_testkit::ledger::Scratch;
 
-    use super::{PluginWrites, TOKEN_TTL_SECS};
+    use super::{PluginWrites, SignedOp, TOKEN_TTL_SECS};
     use crate::ReloadSender;
 
     const LEDGER: &str = "option \"operating_currency\" \"USD\"\n1970-01-01 open Assets:Cash\n1970-01-01 open Expenses:Food USD\n";
@@ -816,8 +983,11 @@ mod test {
         ReloadSender::new(sender)
     }
 
-    fn plan() -> Vec<(String, Vec<u8>)> {
-        vec![("data/2026/10.zhang".to_owned(), b"2026-10-13 open Assets:Bank\n".to_vec())]
+    fn plan() -> Vec<SignedOp> {
+        vec![SignedOp::Append {
+            path: "data/2026/10.zhang".to_owned(),
+            text: b"2026-10-13 open Assets:Bank\n".to_vec(),
+        }]
     }
 
     #[test]
@@ -827,7 +997,7 @@ mod test {
         assert!(token.starts_with("3."), "{token}");
         assert_eq!(writes.verify(&token, 3, "mcp", &plan(), 1_000 + TOKEN_TTL_SECS - 1), Ok(()));
 
-        let conflict = |token: &str, generation, plugin: &str, plan: &[(String, Vec<u8>)], now| {
+        let conflict = |token: &str, generation, plugin: &str, plan: &[SignedOp], now| {
             let error = writes.verify(token, generation, plugin, plan, now).unwrap_err();
             assert_eq!(error.kind, super::HostErrorKind::Conflict, "{}", error.message);
             error.message
@@ -835,10 +1005,39 @@ mod test {
         assert!(conflict(&token, 4, "mcp", &plan(), 1_000).contains("at generation 4, the token is for generation 3"));
         assert!(conflict(&token, 3, "mcp", &plan(), 1_000 + TOKEN_TTL_SECS).contains("expired"));
         assert!(conflict(&token, 3, "other", &plan(), 1_000).contains("not the one the token was minted for"));
-        let other_text = vec![("data/2026/10.zhang".to_owned(), b"2026-10-13 open Assets:Bank USD\n".to_vec())];
+        let other_text = vec![SignedOp::Append {
+            path: "data/2026/10.zhang".to_owned(),
+            text: b"2026-10-13 open Assets:Bank USD\n".to_vec(),
+        }];
         assert!(conflict(&token, 3, "mcp", &other_text, 1_000).contains("not the one the token was minted for"));
-        let other_file = vec![("data/2026/11.zhang".to_owned(), plan()[0].1.clone())];
+        let other_file = vec![SignedOp::Append {
+            path: "data/2026/11.zhang".to_owned(),
+            text: b"2026-10-13 open Assets:Bank\n".to_vec(),
+        }];
         assert!(conflict(&token, 3, "mcp", &other_file, 1_000).contains("not the one the token was minted for"));
+        // replace and delete tokens cannot collide with append or with each other
+        let id = uuid::Uuid::new_v4();
+        let replace = vec![SignedOp::Replace {
+            id,
+            version: "a".repeat(64),
+            path: "data/2026/10.zhang".to_owned(),
+            span_start: 10,
+            span_end: 50,
+            old_text: b"old".to_vec(),
+            new_text: b"new".to_vec(),
+        }];
+        let delete = vec![SignedOp::Delete {
+            id,
+            version: "a".repeat(64),
+            path: "data/2026/10.zhang".to_owned(),
+            span_start: 10,
+            span_end: 50,
+            old_text: b"old".to_vec(),
+        }];
+        let replace_token = writes.mint(3, "mcp", &replace, 1_000);
+        assert_eq!(writes.verify(&replace_token, 3, "mcp", &replace, 1_000), Ok(()));
+        assert!(conflict(&replace_token, 3, "mcp", &delete, 1_000).contains("not the one the token was minted for"));
+        assert!(conflict(&replace_token, 3, "mcp", &plan(), 1_000).contains("not the one the token was minted for"));
         // another server's key, and something that is no token at all
         assert!(conflict(&PluginWrites::new().mint(3, "mcp", &plan(), 1_000), 3, "mcp", &plan(), 1_000).contains("not the one"));
         for garbage in ["", "3", "3.1600", "x.y.z", "3.1600.not base64!"] {
@@ -971,6 +1170,9 @@ mod test {
             unbalanced: None,
             errors: vec![],
             already_open: None,
+            id: None,
+            original_text: None,
+            edit_drops_text: None,
         };
         let entries = [entry(0, "data/2026/10.zhang"), entry(1, "data/2026/11.zhang"), entry(2, "data/2026/11.zhang")];
         let paths = |files: &[&str]| files.iter().map(|it| it.to_string()).collect::<Vec<_>>();

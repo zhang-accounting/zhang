@@ -33,13 +33,15 @@ use crate::response::{
 };
 use crate::routes::query::with_ledger;
 use crate::state::SharedLedger;
-use crate::util::sha256_hex;
 use crate::ServerResult;
 
 /// The built-in queries of the journal ([`crate::builtin::BUILTINS`]).
 pub const JOURNAL: &str = "journals.page";
 pub const JOURNAL_POSTINGS: &str = "journals.postings";
 pub const JOURNAL_BALANCE_CHECKS: &str = "journals.balance_checks";
+/// Server-side built-in query for router plugins (`zhang_query_builtin`) returning a lossless
+/// editable projection of one transaction by UUID, without exposing a public BQL table.
+pub const TRANSACTION_DETAIL: &str = "journals.transaction";
 
 /// A `set` cell as a list, in the set's order.
 fn strings(set: Option<BTreeSet<String>>) -> Vec<String> {
@@ -239,13 +241,73 @@ fn meta_entities(meta: &Meta) -> Vec<MetaEntity> {
     meta.clone().pairs().into_iter().map(|(key, value)| MetaEntity { key, value }).collect()
 }
 
-/// The version of the transaction whose directive is at `span`: the SHA-256, in hex, of its text as the ledger loaded
-/// it, which is what a write to it checks is still in its file. A write that names it in `If-Match` is refused with a
-/// 412 when the transaction its id names now has other text: it was edited since, or another transaction moved to its
-/// place, and took its id. Two transactions written alike have one version, and either edit leaves the ledger alike.
-/// `None` for a transaction in no file of the ledger, as one a plugin made, which no write edits.
-pub(crate) fn transaction_version(span: &SpanInfo) -> Option<String> {
-    (span.filename.is_some() && !span.content.is_empty()).then(|| sha256_hex(span.content.as_bytes()))
+pub(crate) use zhang_core::utils::id::transaction_version;
+
+/// Lossless editable projection of the transaction `id` for router plugins (`journals.transaction`),
+/// returning unsplit `written_postings`, exact `narration` (`null` vs `""`), `has_time`, `version`,
+/// `raw_text`, and `edit_drops_text` in a single read without adding a public BQL table.
+pub(crate) fn transaction_detail(ledger: &Ledger, id: Uuid) -> Option<serde_json::Value> {
+    let span_info = ledger.transaction_span(&id)?;
+    let directive = ledger.transaction_directive(&id)?;
+    let Directive::Transaction(booked_txn) = &directive.data else {
+        return None;
+    };
+    let txn = written_transaction(ledger, &span_info.span).unwrap_or(booked_txn);
+    let style = match ledger.dialect {
+        Dialect::Beancount => QuoteStyle::Beancount,
+        Dialect::Zhang => QuoteStyle::Zhang,
+    };
+    let has_time = !matches!(txn.date, Date::Date(_));
+    let date = match &txn.date {
+        Date::Date(date) => date.format("%Y-%m-%d").to_string(),
+        Date::Datetime(datetime) | Date::DateHour(datetime) => datetime.format("%Y-%m-%dT%H:%M:%S").to_string(),
+    };
+    let file = zhang_core::data_source::loaded_file(ledger, &span_info.span);
+    let version = transaction_version(&span_info.span);
+    let flag = txn.flag.as_ref().map(|f| f.clone().export_as(style)).unwrap_or_else(|| Flag::Okay.to_string());
+    let payee = txn.payee.as_ref().map(|s| s.as_str().to_owned()).unwrap_or_default();
+    let narration = txn.narration.as_ref().map(|s| s.as_str().to_owned());
+    let tags: Vec<String> = txn.tags.iter().cloned().collect();
+    let links: Vec<String> = txn.links.iter().cloned().collect();
+    let metas = meta_entities(&txn.meta);
+    let written_postings: Vec<serde_json::Value> = txn
+        .written_postings()
+        .into_iter()
+        .map(|posting| {
+            let (amount, currency) = match &posting.units {
+                Some(units) => (Some(zhang_core::utils::plain_decimal(&units.number)), Some(units.commodity.clone())),
+                None => (None, None),
+            };
+            serde_json::json!({
+                "account": posting.account.name(),
+                "amount": amount,
+                "currency": currency,
+                "cost": posting.cost.map(|cost| cost.export_as(style)),
+                "price": posting.price.map(|price| price.export_as(style)),
+                "comment": posting.comment,
+                "flag": posting.flag.map(|flag| flag.export_as(style)),
+                "metas": meta_entities(&posting.meta),
+            })
+        })
+        .collect();
+    let raw_text = file.is_some().then(|| span_info.span.content.clone());
+    let edit_drops_text = file.is_some() && transaction_has_unexported_text(&span_info.span.content);
+    Some(serde_json::json!({
+        "id": span_info.id,
+        "version": version,
+        "file": file,
+        "date": date,
+        "has_time": has_time,
+        "flag": flag,
+        "payee": payee,
+        "narration": narration,
+        "tags": tags,
+        "links": links,
+        "metas": metas,
+        "written_postings": written_postings,
+        "raw_text": raw_text,
+        "edit_drops_text": edit_drops_text,
+    }))
 }
 
 /// The transaction directive of `ledger` read from `span`: the one starting where it starts, in its file. `None` for

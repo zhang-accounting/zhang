@@ -8,6 +8,17 @@ released independently from Zhang core via `mcp-v<VERSION>` tags.
 
 ## [Unreleased]
 
+### Added
+
+- `version` column in `transactions` results (with automatic fallback on hosts `<= 0.3.2`) and a new read-only `get_transaction(id)` tool backed by the server-side `journals.transaction` projection returning full lossless editable fields (`version`, `file`, `date`, `has_time`, `flag`, `payee`, `narration` distinguishing `null` vs `""`, `tags`, `links`, `metas`, unsplit `written_postings`, `raw_text`, and `edit_drops_text`)
+- Two-step in-place transaction edit tools `preview_edit_transaction` and `edit_transaction` under orthogonal `allowed_writes: "transaction_edit"` (distinguishing omitted top-level optional fields vs explicit `null`, requiring explicit `amount`/`currency` on postings without defaulting to operating currency, and never auto-adding `write_tag`)
+- One-step in-place transaction delete tool `delete_transaction(id, version)` under orthogonal `allowed_writes: "transaction_delete"`, strictly hidden from `tools/list` and `instructions` unless granted, with non-retryable conflict guidance when tombstone protection blocks a shifted identical twin
+
+### Changed
+
+- Declared `transaction_edit` and `transaction_delete` in `M.writes` (each orthogonal, never inherited from `transaction`) with minimum host version `0.3.3`
+- Tightened the legacy host fallback when `zhang.supported_writes` is absent (`<= 0.3.1`) to `{ "transaction", "open", "price" }` so newer write kinds are never exposed on older hosts
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

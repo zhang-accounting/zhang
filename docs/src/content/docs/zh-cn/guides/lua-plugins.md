@@ -52,7 +52,7 @@ return M
 | `router` | router 需要 | 响应请求的函数。 |
 | `analyze` | 分析器需要 | 分析账本的函数（[分析器](#分析器)）。 |
 | `analysis_abi`、`namespace`、`consumes`、`open_meta`、`diagnostics`、`tables`、`columns` | 分析器需要 | 它的清单，即[清单](/zh-cn/developers/writing-plugins/#清单)中的字段，写成 Lua 表：`analysis_abi = 1`、`consumes = { "custom:shop" }`、`tables = { { name = "items", kind = "records", columns = { … } } }`。 |
-| `writes` | 否 | 插件用 `zhang.write` 追加的指令种类，`{ "transaction", "open", "price" }`。账本所有者在 `plugin` 指令上用 `allowed_writes` 授予它们；没有声明时写入函数抛出 `unavailable: …`，没有授予时抛出 `denied: …`。 |
+| `writes` | 否 | 插件用 `zhang.write` 执行的写入种类，`{ "transaction", "open", "price", "transaction_edit", "transaction_delete" }`。账本所有者在 `plugin` 指令上用 `allowed_writes` 逐项独立授予它们；没有声明时写入函数抛出 `unavailable: …`，没有授予时抛出 `denied: …`。 |
 
 张记账加载账本时运行这个代码块以读取名字、版本、类型和分析器的清单，之后每个请求、每次分析再运行一次。每次运行都从头开始，在一个全新的解释器里：全局变量、表和 upvalue 都不会从一个请求残留到下一个请求，插件之间也不共享任何东西。
 
@@ -85,8 +85,8 @@ return M
 | `zhang.read_file(path)`、`zhang.list_dir(path)` | `allowed_paths` 对应的文件函数。无论指令授予什么，router 都没有文件访问权限，所以本版本中它们会抛出 `denied: …`。 |
 | `zhang.str(v)`、`zhang.int(v)`、`zhang.decimal(v)`、`zhang.bool(v)`、`zhang.date(v)`、`zhang.set(v)` | 一个带类型的查询参数。任何类型的 `nil` 都是 NULL。decimal 是一个[小数值](#精确小数)，由 `"12.50"` 这样的字符串或一个整数构造（Lua 浮点数会被拒绝：`decimal must be a string or an integer, got 12.5`），date 是 `"YYYY-MM-DD"` 字符串，set 是字符串列表。 |
 | `zhang.decimal.add(a, b)`、`.sub(a, b)`、`.neg(a)`、`.abs(a)`、`.cmp(a, b)`、`.sign(a)`、`.is_zero(a)`、`.sum(list)`、`.is_decimal(v)` | [小数值](#精确小数)的运算，写成函数，除小数值外也接受字符串和整数：`zhang.decimal.add("12.50", "0.5")` 是 `13.00`，`cmp` 和 `sign` 给出 `-1`、`0` 或 `1`，`sum({})` 是 `0`。 |
-| `zhang.write.preview(batch)` | 预览一批最多 50 条要追加的指令，每条是一个表，`kind = "transaction"`（字段与 `POST /api/transactions` 相同）或 `kind = "open"`（`date`、`account`、`commodities`、`booking_method`、`metas`）：对每个条目给出张记账写出的文本、它要写入的文件、被拒绝的字段和账本会报告的错误，与 `POST /api/transactions/preview` 完全一致；批次中靠前的 `open` 对它之后的交易生效。每个条目都没有问题时带有 `token`。金额是字符串：批次中任何位置出现非整数浮点数，在发送之前就抛出 `amount `12.3` must be a string (…)`，其他数字由宿主拒绝。见[写入](/zh-cn/developers/writing-plugins/#写入)。 |
-| `zhang.write.commit(batch, token)` | 用令牌提交预览过的批次，每个文件写一次，文本进入文件后返回 `{ file, bytes, entries, generation }`；请求结束后账本重新加载。把它放在请求的最后一步：它返回之后条目已经记录。批次有差异、令牌属于另一个账本代（期间发生了重新加载或提交）、令牌过期（10 分钟）、或在账本重新加载之前再次提交，都抛出 `conflict: …`：重新预览即可。某个文件无法写入时抛出 `io: …`，并指明已写入和未写入的内容。 |
+| `zhang.write.preview(batch)` | 预览一批最多 50 条追加指令（`kind = "transaction"`、`"open"` 或 `"price"`），或单条原地操作指令（`kind = "transaction_edit"` 或 `"transaction_delete"`，必填 `id` 和 `version`）：返回导出文本（改/删还含 `original_text` 与 `edit_drops_text`）、目标文件、`field_errors` 和账本错误，全部干净时签发 `token`。金额必须是字符串：任意位置的浮点数会在发送前报错，宿主也拒绝所有 JSON 数字。见[写入](/zh-cn/developers/writing-plugins/#写入)。 |
+| `zhang.write.commit(batch, token)` | 用令牌提交预览过的批次，落盘后返回 `{ file, bytes, entries, generation }`（原地编辑附带 `id` 与新 `version`，删除附带 `id`）；请求结束后账本异步重新加载。把它放在请求的最后一步。批次差异、账本代或版本不符、命中 tombstone、文件被外部修改、令牌过期（10 分钟）或重载完成前重复提交都会抛出 `conflict: …`：请重新查询并预览。文件无法写入时抛出 `io: …`。 |
 
 被宿主拒绝的调用会抛出带宿主消息的 Lua 错误：在某个位置失败的查询是 `query error at line 1, column 8: unknown column`，无法绑定的参数是 `query error: parameter :from must be a date string YYYY-MM-DD or null`，文件是 `denied: …`。不捕获的话，错误让请求以状态 500 失败；用 `pcall` 包住调用就能返回一个干净的状态：
 

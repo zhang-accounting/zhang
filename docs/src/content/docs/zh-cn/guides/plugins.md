@@ -56,7 +56,7 @@ plugin "plugins/large_expense.wasm"
 |---|---|---|
 | `allowed_hosts` | 向这些主机发送 HTTP 请求，限于服务器允许的主机。有多个主机时重复这个键。 | 无网络访问 |
 | `allowed_paths` | 读取账本中的这些文件和目录。有多个时重复这个键。 | 无文件访问 |
-| `allowed_writes` | 在处理请求时（比如一个记账助手）往你的账本文件里添加这些种类的条目：`"transaction"`、`"open"` 或 `"price"`，并且只在 `zhang serve` 以 `--plugins write`（`ZHANG_PLUGINS=write`）运行时生效。需要多种就重复这个键。 | 不能写入 |
+| `allowed_writes` | 在处理请求时（比如一个记账助手）对账本执行这些种类的写入：`"transaction"`、`"open"`、`"price"`、`"transaction_edit"` 或 `"transaction_delete"`，并且只在 `zhang serve` 以 `--plugins write`（`ZHANG_PLUGINS=write`）运行时生效。各种类彼此独立，需要多种就重复这个键。 | 不能写入 |
 | `timeout` | 每次调用最多运行这么久，不超过服务器允许的时长：整秒数（`"90"`），或带单位 `ms`、`s`、`m` 或 `h` 的数字（`"500ms"`、`"2m"`） | 60 秒，不超过服务器的限制（未设置时为 30 秒） |
 | `seed` | 不增加任何权限。可以是任意文本：它会改变插件派生随机值所用的种子。 | 默认种子 |
 
@@ -80,8 +80,8 @@ plugin "plugins/receipts.wasm"
 
 关于 `allowed_writes`：
 
-- 它只对声明了自己会写入的 router 插件生效（由插件作者决定），并且只限于你授予的种类：只获得 `"transaction"` 的插件不能开立账户。
-- 插件添加的条目经过与你在网页界面记录时完全相同的检查，写进同一个文件，并且按插件预览时的样子原样追加为文本：不修改也不删除任何内容，张记账也不会额外加入任何东西。每次写入后账本会重新加载，就像你自己写入之后一样，服务器也会为每次写入记录一行日志。
+- 它只对声明了自己会写入的 router 插件生效（由插件作者决定），并且只限于你授予的种类：每种权限完全正交独立，只获得 `"transaction"` 的插件不能开立账户，也不能修改或删除已有交易。
+- 追加类写入（`"transaction"`、`"open"`、`"price"`）经过与网页界面完全相同的检查并原样追加，不会改删既有条目；`"transaction_edit"` 和 `"transaction_delete"` 则按交易 `id` 与 `version` 带乐观锁原地替换或删除单笔交易。每次写入后账本会重新加载，服务器也会为每次写入记录一行日志。
 - 为人设计的插件会在添加之前把每个条目展示给你。只对你信任的插件授予写入。
 
 张记账无法使用的值，例如 `timeout: "soon"`，会在 `plugin` 指令上报告为 [`ParseInvalidMeta`](/zh-cn/reference/error-codes/#parseinvalidmeta) 错误，插件则使用默认值。
@@ -134,7 +134,7 @@ ZHANG_PLUGIN_ALLOWED_HOSTS=api.frankfurter.dev zhang serve /path/to/ledger
 
 - 网络访问，`allowed_hosts` 中服务器也允许的主机的公网地址除外；
 - 读取文件，`allowed_paths` 在账本根目录内授予的除外；
-- 写入文件，包括你的账本文件，在服务器允许写入时 `allowed_writes` 授予的那几种追加除外；
+- 写入文件，包括你的账本文件，在服务器允许写入时 `allowed_writes` 授予的那几种账本写入除外；
 - 运行超过 `timeout`；
 - 使用超过服务器允许的内存：每个插件实例 256 MiB，除非 `zhang serve` 的环境变量 `ZHANG_PLUGIN_MAX_MEMORY` 设置了其他大小（例如 `512MiB`）。
 

@@ -89,6 +89,13 @@ where
     /// this append wrote of the files it did not write are taken out again ([`AppendError::taken_out`]): the ledger
     /// stays as loadable as it was
     fn append_files(&self, ledger: &Ledger, directives: Vec<Directive>) -> Result<Vec<String>, AppendError> {
+        self.append_files_recorded(ledger, directives).map(|appended| appended.files)
+    }
+
+    /// Like [`DataSource::append_files`], also returning the `(path, start_offset, raw_bytes)` of each appended
+    /// directive in the post-BOM file text so callers can derive the exact reloaded `(id, version)` without reading
+    /// storage again.
+    fn append_files_recorded(&self, ledger: &Ledger, directives: Vec<Directive>) -> Result<AppendedFiles, AppendError> {
         let untouched = AppendError::untouched;
         // every text first, so an export that fails writes nothing
         let mut files: Vec<AppendedFile> = vec![];
@@ -119,13 +126,22 @@ where
             };
         }
         let mut written = vec![];
+        let mut entries = vec![];
         for (index, file) in files.iter().enumerate() {
             if let Err(error) = self.save(ledger, file.path.clone(), &file.content(|_| true)) {
                 return Err(take_out_includes(self, ledger, &files, index, written, error));
             }
             written.push(file.path.clone());
+            // Mirror `AppendedFile::content`: each directive is preceded by `\n` and followed by `\n`
+            // in the post-BOM UTF-8 text indexed by `SpanInfo::start`.
+            let mut offset = file.original.as_ref().map(|it| it.text.len()).unwrap_or(0);
+            for (text, _) in &file.texts {
+                let start = offset + 1;
+                entries.push((file.path.clone(), start, text.clone()));
+                offset = start + text.len() + 1;
+            }
         }
-        Ok(written)
+        Ok(AppendedFiles { files: written, entries })
     }
 
     /// The content of the file at `path`, relative to the ledger root and written with `/`, that a write is about to
@@ -372,6 +388,14 @@ pub fn dangling_includes(dangling: &[(String, String)]) -> String {
         .map(|(main, file)| format!("{main} still includes {file}, which was not written: take that include out of {main}"))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// What [`DataSource::append_files_recorded`] wrote: the ledger-relative paths written in order, and each appended
+/// directive's `(path, start_offset, raw_bytes)` in post-BOM text coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendedFiles {
+    pub files: Vec<String>,
+    pub entries: Vec<(String, usize, Vec<u8>)>,
 }
 
 /// a file an append writes: its path within the ledger, its text when the append read it (none when it is not there),

@@ -7,7 +7,7 @@ sidebar:
 
 [MCP](https://modelcontextprotocol.io/) (the Model Context Protocol) is how AI assistants such as Claude Code, Claude.ai and other LLM clients call tools. `zhang-mcp` is Zhang's MCP server, a [Lua plugin](/guides/lua-plugins/) built into Zhang: two lines in your ledger turn it on, with no file to download or copy. Once declared, an assistant can answer questions like "how much did I spend on food last month" or "what is my net worth" by running the same queries the web UI runs, and, if you allow it, record an entry you describe after showing you exactly what it will write.
 
-Reading is the default and needs nothing else. Writing is off until the server allows plugins to write and you grant it (below); even then the plugin can only append entries, never edit or delete anything, and a well-behaved client asks you before each one.
+Reading is the default and needs nothing else. Writing is off until the server allows plugins to write and you grant each kind you want (below): append grants (`"transaction"`, `"open"`, `"price"`) only add new entries, while in-place `"transaction_edit"` and `"transaction_delete"` are granted independently (and stay hidden unless explicitly granted). A well-behaved client asks you before each write.
 
 ## Install
 
@@ -33,8 +33,8 @@ The settings of the `plugin` directive:
 | `timeout` | how long one request may run, see [Using Plugins](/guides/plugins/#grant-capabilities) | 30 seconds, the server's cap (`ZHANG_PLUGIN_MAX_TIMEOUT`, which the operator may raise); `"20s"` is plenty |
 | `allowed_origins` | browser origins (`scheme://host[:port]`) allowed to call the endpoint, comma-separated (`"https://ledger.example.com, http://localhost:5173"`) or the key repeated. Without it, only a page served by Zhang itself on `localhost` or `127.0.0.1` may call it; a Zhang behind a domain or a reverse proxy lists that address here | none |
 | `max_rows` | the most rows any tool returns | `"1000"` |
-| `write_tag` | the tag `add_transaction` puts on every entry it records, so you can find them later; `""` disables it | `"mcp"` |
-| `allowed_writes` | Zhang's own grant, one line per kind: `"transaction"`, `"open"` and `"price"`. With any, on a server run with `--plugins write`, the write tools are listed; see [Recording entries](#recording-entries) | none |
+| `write_tag` | the tag `add_transaction` puts on every new entry it records, so you can find them later (`edit_transaction` does not auto-add it); `""` disables it | `"mcp"` |
+| `allowed_writes` | Zhang's own grant, one line per kind: `"transaction"`, `"open"`, `"price"`, `"transaction_edit"` and `"transaction_delete"`. Each kind is orthogonal; see [Recording entries](#recording-entries) | none |
 
 ### Run your own copy
 
@@ -110,12 +110,12 @@ The MCP endpoint URL stays `POST /api/plugins/zhang-mcp/mcp` — clients do not 
 |---|---|---|
 | New or improved read tools, BQL queries, output formatting, validation, tool descriptions & instructions | Yes | No |
 | MCP protocol updates or transport fixes | Yes | No |
-| New write tools built on existing write kinds (`transaction`, `open`, `price`) | Yes | No |
+| New write tools built on existing write kinds (`transaction`, `open`, `price`, `transaction_edit`, `transaction_delete`) | Yes | No |
 | New `WriteKind` directive types (e.g. future `balance` or `note` writes) | No | Yes |
 | New built-in queries (`zhang.query_builtin`), new BQL functions, or new `zhang.*` Lua host APIs | No | Yes |
 | Changes to forwarded HTTP headers or host capability enforcement | No | Yes |
 
-On a Zhang older than the Lua plugin runtime (such as 0.2.x), loading the ledger fails outright with an error naming the script or a missing host function. On a Zhang with the Lua runtime that lacks `zhang.query_builtin` (Lua API version 1), requests return HTTP `501` naming the minimum Zhang version required. On newer hosts that report `zhang.supported_writes`, a newer `mcp.lua` automatically hides write tools whose kind the host does not support yet instead of failing on tool calls (while Zhang `0.3.1` and earlier seamlessly fall back to listing all write tools). A Zhang released before `zhang:mcp` was built in answers `plugin "zhang:mcp"` with `"plugin module not found: zhang:mcp"`; run a file copy there.
+On a Zhang older than the Lua plugin runtime (such as 0.2.x), loading the ledger fails outright with an error naming the script or a missing host function. On a Zhang with the Lua runtime that lacks `zhang.query_builtin` (Lua API version 1), requests return HTTP `501` naming the minimum Zhang version required. On newer hosts that report `zhang.supported_writes`, a newer `mcp.lua` automatically hides write tools whose kind the host does not support yet instead of failing on tool calls (while Zhang `0.3.1` and earlier fall back strictly to `transaction`, `open` and `price`, keeping newer edit/delete/detail tools hidden). A Zhang released before `zhang:mcp` was built in answers `plugin "zhang:mcp"` with `"plugin module not found: zhang:mcp"`; run a file copy there.
 
 ## Connect a client
 
@@ -180,7 +180,8 @@ The assistant is told what the ledger is, that amounts are exact decimals, to re
 | `net_worth` | the net worth at the end of a day (default today): units per currency and the value in one currency | `report.net_worth`, the figure of the report page |
 | `spending` | what a subtree (default `Expenses`) took from `from` to `to`, grouped by account, by month or by currency | `report.account_totals` and two queries of the plugin's own |
 | `journal` | the postings of an account and its sub-accounts with the running balance, paged | `accounts.journal_page` |
-| `transactions` | the transactions matching a keyword, a payee, tags and a date range, newest first | a query of the plugin's own over `#transactions` |
+| `transactions` | the transactions matching a keyword, a payee, tags and a date range, newest first (including `version`) | a query of the plugin's own over `#transactions` |
+| `get_transaction` | full lossless editable fields of one transaction by `id` (`version`, `file`, `date`, `has_time`, `narration`, unsplit `written_postings`, `raw_text`, `edit_drops_text`) | server-side `journals.transaction` projection |
 | `payees` | every payee, sorted | `journals.payees` |
 | `errors` | the ledger's errors with their source text, paged | `journals.errors` |
 | `prices` | the latest price of each commodity (or one) in a currency, as the valuations use it | `commodities.latest_prices` / `commodities.latest_price` |
@@ -188,6 +189,9 @@ The assistant is told what the ledger is, that amounts are exact decimals, to re
 | `add_transaction` | appends the transaction previewed with that `token` | the same append as the web UI |
 | `open_account` | appends an `open` directive, in one call; nothing when the account is already open with those commodities | the same append |
 | `add_price` | appends a `price` directive recording a commodity exchange rate, in one call; both commodities must already be defined | the same append |
+| `preview_edit_transaction` | previews an in-place edit by `id` + `version`, showing `original_text`, replacement `text`, `edit_drops_text` and a `token`; hidden unless `transaction_edit` is granted | the same validation as `PUT /api/transactions/{id}` preview |
+| `edit_transaction` | replaces the transaction previewed with that `token` in place and returns its new `version`; hidden unless `transaction_edit` is granted | in-place file replacement with optimistic locking |
+| `delete_transaction` | deletes one transaction in place by `id` + `version` (with tombstone protection); strictly hidden unless `transaction_delete` is granted | in-place file removal with optimistic locking |
 
 The named queries are the [built-in queries](/reference/builtin-queries/) of the app, run by name, so an answer here is the answer the web UI shows. Every result is returned both as text and as structured JSON with the cell encoding of `POST /api/query`: decimals and dates are strings, amounts are `{number, currency}`. A query that fails comes back as a tool error naming the line and column, which the assistant uses to correct itself. The write tools exist only when the directive grants writes and the server allows them.
 
@@ -200,12 +204,14 @@ Zhang's grant in the `plugin` directive:
 ```zhang
 plugin "zhang:mcp"
   timeout: "20s"
-  allowed_writes: "transaction"     ; Zhang lets this plugin append transactions
-  allowed_writes: "open"            ; ... and open directives
-  allowed_writes: "price"           ; ... and price directives
+  allowed_writes: "transaction"       ; Zhang lets this plugin append transactions
+  allowed_writes: "open"              ; ... and open directives
+  allowed_writes: "price"             ; ... and price directives
+  allowed_writes: "transaction_edit"  ; optional: edit existing transactions in place
+  allowed_writes: "transaction_delete"; optional: delete existing transactions in place
 ```
 
-`allowed_writes` is the same kind of line as `allowed_paths` or `allowed_hosts`. Without it, or on a server that runs plugins read-only, the write tools are not even listed, so a read-only deployment never shows them to the model; a grant the server does not allow is reported on the directive as [`PluginCapabilityReduced`](/reference/error-codes/#plugincapabilityreduced). With one kind granted, every write tool is listed, and a tool of the kind not granted answers with the exact line to add. The grant is the same for the built-in plugin and for a copy; grant it to a copy only when you trust the copy's code: see the [capabilities](/reference/directives/plugin/) of the `plugin` directive.
+`allowed_writes` is the same kind of line as `allowed_paths` or `allowed_hosts`. Each kind is granted independently: `"transaction"` never implies `"transaction_edit"` or `"transaction_delete"`. Without any grant, or on a server that runs plugins read-only, no write tool is listed; a grant the server does not allow is reported on the directive as [`PluginCapabilityReduced`](/reference/error-codes/#plugincapabilityreduced). When any write kind is granted, the append tools are listed (and an ungranted append kind answers with the exact line to add), while `preview_edit_transaction`/`edit_transaction` and `delete_transaction` remain hidden from both `tools/list` and `instructions` unless their respective kind (`"transaction_edit"` or `"transaction_delete"`) is granted. The grant is the same for the built-in plugin and for a copy; grant it to a copy only when you trust the copy's code: see the [capabilities](/reference/directives/plugin/) of the `plugin` directive.
 
 How a transaction gets recorded:
 
@@ -218,6 +224,13 @@ The token is valid for ten minutes and for one ledger state: anything written in
 Accounts are never created on the fly. When the preview reports `AccountDoesNotExist`, the assistant is told to ask you, then open the account explicitly with `open_account` (which a client also asks you to approve) and preview again. `open_account` writes nothing when the account is already open with the same commodities.
 
 Exchange rates are recorded with `add_price` in one call (taking `date`, `currency`, positive decimal string `amount`, optional `quote_currency` defaulting to the operating currency, and optional `metas`), subject to your client's approval prompt. Both `currency` and `quote_currency` must already be defined in the ledger at that date (`commodity` directive or `operating_currency`), or the write is refused before anything is written.
+
+Editing and deleting existing transactions (when `"transaction_edit"` / `"transaction_delete"` are granted):
+
+- Always call `get_transaction(id)` first to inspect the full lossless fields, `version` (64-char hex SHA-256 of the source text), `raw_text`, and `edit_drops_text`.
+- Editing uses two steps (`preview_edit_transaction` → `edit_transaction`, both requiring `id` and `version`): omitting an optional top-level field keeps its original value, passing `null` clears it, and `write_tag` is not auto-added. `postings` replaces the full posting list: every posting must pass `amount` (a decimal string with explicit `currency`, never defaulting to the operating currency) or `amount: null` for the one inferred posting. Only postings matched to an original posting inherit omitted `cost`/`price`/`comment`/`flag`/`metas`—when renaming a posting's `account` (or changing amounts on an account that has multiple postings), pass all of that posting's fields explicitly so nothing is dropped. Preview returns both `original_text` and replacement `text` plus `edit_drops_text` so you can verify no comment is accidentally lost before confirming.
+- Deleting uses one step (`delete_transaction(id, version)`, marked `destructiveHint: true`) after inspecting the transaction; tombstones protect identical adjacent transactions from accidental duplicate deletion. Note: if two identical transactions sit next to each other and one is deleted, the twin that shifts into its place is protected by a 24-hour (or until restart) tombstone and cannot be edited or deleted via MCP during that window—edit the twin in the web UI, or delete it directly in the ledger file instead.
+- Both edits (when text length changes) and deletes shift byte offsets and recompute the `id`s of later transactions in the same file. Commits trigger an asynchronous reload, so re-query before operating on another transaction and retry after re-querying if a follow-up hits `conflict`.
 
 ## Limits
 
@@ -245,7 +258,7 @@ Exchange rates are recorded with `add_price` in one call (taking `date`, `curren
 ## Security
 
 - Everything a tool returns, payees, narrations and metadata included, is sent to the assistant's model. Only connect a client whose provider you trust with your ledger.
-- With sign-in disabled, anyone who can reach the port can read the ledger through this endpoint, as through the rest of the API, and, with writes on, append to it. Enable sign-in, or bind Zhang to localhost.
-- Writes are additive only: nothing can be edited or deleted through this server, every entry is validated like one typed in the web UI, and the file is chosen by your ledger's own policy. The token ties a commit to the exact text that was previewed; the tag marks the entries; Zhang's log records every commit.
+- With sign-in disabled, anyone who can reach the port can read the ledger through this endpoint, as through the rest of the API, and, with writes on, modify the ledger according to the granted `allowed_writes` kinds (including editing or deleting transactions when granted). Enable sign-in, or bind Zhang to localhost.
+- Writes are capability-gated per kind (`transaction`, `open`, `price`, `transaction_edit`, `transaction_delete`): append grants can never edit or delete existing entries, and destructive edit/delete tools are hidden unless explicitly granted. Every write is validated like the web UI, protected by optimistic locking (`token`, plus `version`, `get_unchanged`, and tombstones for edits/deletes), and logged by Zhang.
 - The plugin cannot reach the network and cannot read files; it holds no credentials (Zhang never passes the `Authorization` header to a plugin).
 - A web page cannot call the endpoint with your browser's session: the `Origin` check refuses every page except one served by Zhang itself on `localhost` and those you listed in `allowed_origins`, so a malicious site cannot reach a Zhang on your machine through DNS rebinding.

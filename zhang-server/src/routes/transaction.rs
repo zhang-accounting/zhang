@@ -284,15 +284,49 @@ fn original_posting<'a>(original: &'a [Posting], requested: &[(&str, Option<&Amo
     }
 }
 
+/// Fill in `posting.metas` from the matched original posting whenever a plugin edit omitted
+/// `metas` on that posting (as opposed to passing `null` or `[]` to clear it), so omitted fields
+/// stay preserved across edits while bare metadata forms are kept by [`metas_from_request`].
+pub(crate) fn inherit_omitted_posting_metas(payload: &mut CreateTransactionRequest, omitted: &[bool], ledger: &Ledger, original: &Transaction) {
+    let rules = validate::Rules::of(ledger);
+    let units = payload
+        .postings
+        .iter()
+        .map(|posting| posting.unit.as_ref().and_then(|unit| units_of(unit, &rules, ledger).ok().flatten()))
+        .collect_vec();
+    let written = original.written_postings();
+    let requested = payload
+        .postings
+        .iter()
+        .zip(&units)
+        .map(|(posting, units)| (posting.account.as_str(), units.as_ref()))
+        .collect_vec();
+    let inherited: Vec<Option<Vec<MetaRequest>>> = requested
+        .iter()
+        .zip(omitted)
+        .map(|(req, &is_omitted)| {
+            is_omitted.then(|| {
+                original_posting(&written, &requested, *req)
+                    .map(|orig| orig.meta.clone().pairs().into_iter().map(|(key, value)| MetaRequest { key, value }).collect())
+            })?
+        })
+        .collect();
+    for (posting, metas) in payload.postings.iter_mut().zip(inherited) {
+        if let Some(metas) = metas {
+            posting.metas = Some(metas);
+        }
+    }
+}
+
 /// The file the stored transaction at `span` is edited in, as the data source names it. A transaction in no file of
 /// the ledger (#476) — one a plugin made, whose span names no file, one the ledger did not load, or no text — is
 /// [`ServerError::PluginTransaction`]: slicing a file by its span would panic, or edit another directive's text.
-fn editable_file(ledger: &Ledger, span: &TransactionInfoDomain) -> ServerResult<String> {
+pub(crate) fn editable_file(ledger: &Ledger, span: &TransactionInfoDomain) -> ServerResult<String> {
     loaded_file(ledger, &span.span).ok_or_else(|| ServerError::PluginTransaction(span.id.clone()))
 }
 
 /// The transaction directive the stored transaction at `span` was read from.
-fn original_transaction<'a>(ledger: &'a Ledger, span: &TransactionInfoDomain) -> Option<&'a Transaction> {
+pub(crate) fn original_transaction<'a>(ledger: &'a Ledger, span: &TransactionInfoDomain) -> Option<&'a Transaction> {
     journals::written_transaction(ledger, &span.span)
 }
 
@@ -378,7 +412,7 @@ fn written_transaction(ledger: &Ledger, id: Option<Uuid>) -> WrittenTransactionE
 /// its place and its id; and when they name a version of the transaction at its id the server deleted or replaced
 /// lately ([`crate::tombstones`]), as another one written alike took its place and its id, a twin which the request,
 /// sent again or sent with the write that removed the first, must not write.
-fn check_version(span: &TransactionInfoDomain, versions: Option<&[String]>, reload_sender: &ReloadSender) -> ServerResult<()> {
+pub(crate) fn check_version(span: &TransactionInfoDomain, versions: Option<&[String]>, reload_sender: &ReloadSender) -> ServerResult<()> {
     let Some(versions) = versions else { return Ok(()) };
     let current = journals::transaction_version(&span.span);
     let Some(current) = current.filter(|current| versions.contains(current)) else {
@@ -405,7 +439,7 @@ fn check_version(span: &TransactionInfoDomain, versions: Option<&[String]>, relo
 /// update that sent the transaction back as it was moved the `time` the original had before them. Where the original
 /// has `time` among its metadata, the time is written there ([`written_time_place`]); otherwise, and in a zhang ledger,
 /// which writes the time on the date, as the exporter writes it.
-fn time_in_its_place(directive: Directive, original: &str, ledger: &Ledger) -> Directive {
+pub(crate) fn time_in_its_place(directive: Directive, original: &str, ledger: &Ledger) -> Directive {
     let Directive::Transaction(mut transaction) = directive else {
         return directive;
     };
@@ -588,7 +622,7 @@ pub async fn upload_transaction_document(
 }
 
 /// the id of a transaction a request names; a 400 naming it when it is no id
-fn transaction_id(id: &str) -> ServerResult<Uuid> {
+pub(crate) fn transaction_id(id: &str) -> ServerResult<Uuid> {
     Uuid::from_str(id).map_err(|_| ServerError::InvalidInput(format!("{id:?} is not the id of a transaction")))
 }
 
@@ -747,7 +781,7 @@ pub async fn delete_single_transaction(
 /// the padding a `pad` books, or a `balance` with a pad, has the place of that directive. Its documents are written
 /// to that directive's text, which is what an upload to it does; replacing the text, or removing it, would drop the
 /// directive, with every padding it books and, for a `balance`, its assertion.
-fn written_as_transaction(ledger: &Ledger, span: &TransactionInfoDomain) -> ServerResult<()> {
+pub(crate) fn written_as_transaction(ledger: &Ledger, span: &TransactionInfoDomain) -> ServerResult<()> {
     let place = (&span.span.filename, span.span_start);
     let other = ledger
         .directives
@@ -775,7 +809,7 @@ fn written_as_transaction(ledger: &Ledger, span: &TransactionInfoDomain) -> Serv
 ///   ends, with its line
 /// - after a line of text, such as a comment, only the directive's lines go: a comment above an entry is not known to
 ///   be about it, and stays with the separation after it
-fn remove_directive_text(text: &mut String, start: usize, end: usize) {
+pub(crate) fn remove_directive_text(text: &mut String, start: usize, end: usize) {
     /// whether `line`, with its line ending, holds nothing but whitespace
     fn blank(line: &str) -> bool {
         line.trim_matches([' ', '\t', '\r', '\n']).is_empty()

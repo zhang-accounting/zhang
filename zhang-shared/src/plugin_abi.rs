@@ -510,10 +510,10 @@ pub struct DeclaredCapabilities {
     pub writes: Vec<String>,
 }
 
-/// A kind of directive a plugin may append: the value of an `allowed_writes` meta, of `writes` in
+/// A kind of directive a plugin may write: the value of an `allowed_writes` meta, of `writes` in
 /// [`DeclaredCapabilities`], and of `kind` in each entry of a [`WriteBatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum WriteKind {
     /// a transaction, written as `POST /api/transactions` takes one
     Transaction,
@@ -521,13 +521,24 @@ pub enum WriteKind {
     Open,
     /// a `price` of a commodity
     Price,
+    /// an in-place edit of an existing transaction, by `id` and `version`
+    TransactionEdit,
+    /// an in-place deletion of an existing transaction, by `id` and `version`
+    TransactionDelete,
 }
 
 impl WriteKind {
     /// every kind, in the order the docs list them
-    pub const ALL: [WriteKind; 3] = [WriteKind::Transaction, WriteKind::Open, WriteKind::Price];
+    pub const ALL: [WriteKind; 5] = [
+        WriteKind::Transaction,
+        WriteKind::Open,
+        WriteKind::Price,
+        WriteKind::TransactionEdit,
+        WriteKind::TransactionDelete,
+    ];
 
-    /// the kind named `name` exactly as it is written on the wire: `transaction`, `open` or `price`
+    /// the kind named `name` exactly as it is written on the wire: `transaction`, `open`, `price`,
+    /// `transaction_edit` or `transaction_delete`
     pub fn parse(name: &str) -> Option<WriteKind> {
         WriteKind::ALL.into_iter().find(|kind| kind.name() == name)
     }
@@ -538,6 +549,8 @@ impl WriteKind {
             WriteKind::Transaction => "transaction",
             WriteKind::Open => "open",
             WriteKind::Price => "price",
+            WriteKind::TransactionEdit => "transaction_edit",
+            WriteKind::TransactionDelete => "transaction_delete",
         }
     }
 }
@@ -578,11 +591,13 @@ pub struct WriteBatch {
 /// One directive of a [`WriteBatch`], typed: a plugin written in Rust builds these and the SDK sends them as the JSON
 /// above. The host reads each entry leniently by its `kind`, so a plugin in another language writes the same objects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WriteDirective {
     Transaction(TransactionWrite),
     Open(OpenWrite),
     Price(PriceWrite),
+    TransactionEdit(TransactionEditWrite),
+    TransactionDelete(TransactionDeleteWrite),
 }
 
 /// A transaction to append, as `POST /api/transactions` takes one.
@@ -621,8 +636,45 @@ pub struct PostingWrite {
     /// the comment at the end of the posting line, without the `;`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// the flag of the posting, written before its account, e.g. `!`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metas: Option<Vec<MetaWrite>>,
+}
+
+/// An existing transaction to replace in place, identified by `id` and `version`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransactionEditWrite {
+    /// the UUID of the transaction to replace
+    pub id: String,
+    /// the 64-character lowercase hex SHA-256 version of the transaction's source text
+    pub version: String,
+    /// the ledger's wall-clock date and time, `2026-10-13` or `2026-10-13T08:30:00`
+    pub datetime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narration: Option<String>,
+    /// `*` or `!`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
+    pub postings: Vec<PostingWrite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metas: Option<Vec<MetaWrite>>,
+}
+
+/// An existing transaction to delete in place, identified by `id` and `version`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransactionDeleteWrite {
+    /// the UUID of the transaction to delete
+    pub id: String,
+    /// the 64-character lowercase hex SHA-256 version of the transaction's source text
+    pub version: String,
 }
 
 /// The units of a [`PostingWrite`]: an amount with its number as a string, or the text as the ledger writes it
@@ -724,19 +776,34 @@ pub struct WritePreviewEntry {
     /// field error on `commodities`. A plugin opens only accounts the ledger never opened
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub already_open: Option<bool>,
+    /// a `transaction_edit` or `transaction_delete`: the UUID of the targeted transaction
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// a `transaction_edit` or `transaction_delete`: the original source text of the transaction as loaded from its file
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_text: Option<String>,
+    /// a `transaction_edit`: whether rewriting the transaction from its directive drops unexported comments or text
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_drops_text: Option<bool>,
 }
 
 /// What `zhang_write_commit` answers inside `Ok`: the text is in the file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteCommitted {
-    /// the file the first directive was appended to, by its path within the ledger
+    /// the file the first directive was written to, by its path within the ledger
     pub file: String,
-    /// how many bytes were appended to the ledger's files, the framing newlines and any `include` line counted
+    /// how many bytes were written (or removed for a delete) in the ledger's files
     pub bytes: usize,
-    /// how many directives were appended
+    /// how many directives were applied
     pub entries: usize,
     /// the generation of the ledger after the commit: every token minted before is void
     pub generation: u64,
+    /// a `transaction_edit` or `transaction_delete`: the UUID of the targeted transaction
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// a `transaction_edit`: the new 64-character lowercase hex version of the updated transaction
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// Request headers carrying the user's credentials for zhang itself, or for a proxy in front of it. A plugin sits
