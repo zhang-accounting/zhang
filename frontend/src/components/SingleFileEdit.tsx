@@ -354,6 +354,7 @@ export default function SingleFileEdit({ path, line, lineSeq, onDirtyChange, onS
       zhangEditorExtension({
         client: workerClient,
         dialect,
+        filePath: path,
         isMac,
         syntaxSourceLabel,
         hoverLabels,
@@ -376,6 +377,7 @@ export default function SingleFileEdit({ path, line, lineSeq, onDirtyChange, onS
       isMac,
       onFormatShortcut,
       onHistoryChange,
+      path,
       syntaxSourceLabel,
       workerClient,
     ],

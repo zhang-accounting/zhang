@@ -138,6 +138,8 @@ export interface ZhangLanguageOptions {
   client: EditorWorkerClient;
   /** Active dialect, or `null` while waiting for the first `/api/info` response (defers analysis). */
   dialect: LedgerDialect | null;
+  /** Path of the currently edited file, used for same-file unsaved Go-to-Definition fallback. */
+  filePath?: string;
   /** Whether the host platform is macOS (`Cmd+Click` vs `Ctrl+Click` for Go to Definition). */
   isMac?: boolean;
   /** Localized source label shown for real-time Wasm syntax diagnostics. */
@@ -176,6 +178,7 @@ export interface ZhangLanguageOptions {
 export function zhangEditorExtension({
   client,
   dialect,
+  filePath,
   isMac = false,
   syntaxSourceLabel,
   hoverLabels,
@@ -188,6 +191,26 @@ export function zhangEditorExtension({
   onDefinitionNotFound,
   debounceMs = 40,
 }: ZhangLanguageOptions): Extension {
+  let latestSymbols: { doc: string; symbols: readonly WasmDocumentSymbol[] } | null = null;
+
+  const getLiveSymbols = async (docText: string): Promise<readonly WasmDocumentSymbol[]> => {
+    if (dialect === null) return [];
+    if (latestSymbols && latestSymbols.doc === docText) {
+      return latestSymbols.symbols;
+    }
+    try {
+      const symbols = await client.documentSymbols(docText, dialect, client.nextVersion());
+      if (symbols) {
+        latestSymbols = { doc: docText, symbols };
+        onSymbolsChange?.(symbols);
+        return symbols;
+      }
+    } catch {
+      // Keep editor responsive if worker fails.
+    }
+    return [];
+  };
+
   const highlightPlugin = ViewPlugin.fromClass(
     class {
       decorations: DecorationSet = Decoration.none;
@@ -337,12 +360,13 @@ export function zhangEditorExtension({
             })
             .catch(() => {});
 
-          if (onSymbolsChange) {
+          if (onSymbolsChange || onGoToDefinition) {
             void client
               .documentSymbols(source, activeDialect, targetVersion)
               .then((symbols) => {
                 if (!symbols || this.destroyed || targetVersion !== this.version) return;
-                onSymbolsChange(symbols);
+                latestSymbols = { doc: source, symbols };
+                onSymbolsChange?.(symbols);
               })
               .catch(() => {});
           }
@@ -377,6 +401,7 @@ export function zhangEditorExtension({
         this.clearTimer();
         this.pendingResult = null;
         this.pendingFolding = null;
+        latestSymbols = null;
       }
     },
     {
@@ -404,11 +429,21 @@ export function zhangEditorExtension({
   ];
 
   if (hoverLabels) {
-    extensions.push(zhangHoverExtension({ client, dialect, labels: hoverLabels }));
+    extensions.push(zhangHoverExtension({ client, dialect, labels: hoverLabels, getLiveSymbols }));
   }
 
   if (onGoToDefinition) {
-    extensions.push(zhangDefinitionExtension({ client, dialect, isMac, onGoToDefinition, onDefinitionNotFound }));
+    extensions.push(
+      zhangDefinitionExtension({
+        client,
+        dialect,
+        filePath,
+        getLiveSymbols,
+        isMac,
+        onGoToDefinition,
+        onDefinitionNotFound,
+      }),
+    );
   }
 
   const shortcuts = [];

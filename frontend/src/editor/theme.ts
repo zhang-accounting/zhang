@@ -335,5 +335,3 @@ export function createZhangEditorTheme(isDark: boolean): Extension {
     { dark: isDark },
   );
 }
-
-export const ZHANG_EDITOR_THEME = createZhangEditorTheme(false);

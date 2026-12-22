@@ -156,6 +156,22 @@ export function filterDocumentSymbols(symbols: readonly WasmDocumentSymbol[], qu
 
 export type OutlineKeyAction = { type: 'ignore' } | { type: 'move'; index: number } | { type: 'select'; index: number } | { type: 'close' };
 
+export interface PointerPosition {
+  clientX: number;
+  clientY: number;
+}
+
+/**
+ * Decides whether a `mousemove` over an outline row reflects genuine pointer motion rather than a
+ * synthetic mouse event fired as `scrollIntoView` shifts rows underneath a stationary cursor.
+ */
+export function shouldFollowOutlinePointer(lastPointer: PointerPosition | null, next: PointerPosition): { shouldUpdate: boolean; pointer: PointerPosition } {
+  if (lastPointer !== null && lastPointer.clientX === next.clientX && lastPointer.clientY === next.clientY) {
+    return { shouldUpdate: false, pointer: lastPointer };
+  }
+  return { shouldUpdate: true, pointer: { clientX: next.clientX, clientY: next.clientY } };
+}
+
 /**
  * Computes the keyboard action for the outline filter input while ignoring IME composition events
  * (`isComposing` or `keyCode === 229`) so confirming CJK candidates with Enter never triggers a jump.
@@ -184,6 +200,150 @@ export function resolveOutlineKeyAction(
 }
 
 const ACCOUNT_ROOT_RE = /^(?:Assets|Liabilities|Equity|Income|Expenses):/;
+const ACCOUNT_NAME_RE = /^(?:Assets|Liabilities|Equity|Income|Expenses)(?::[^":(), \t\n\r]+)+$/;
+const COMMODITY_NAME_RE = /^[A-Za-z][A-Za-z0-9._'-]*$/;
+const DATED_PREFIX_RE = /^\s*\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?\s+$/;
+const COMMODITY_DIRECTIVE_PREFIX_RE = /^\s*\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?\s+commodity\s+$/;
+
+export interface ExtractedSymbol {
+  kind: 'account' | 'commodity';
+  name: string;
+  start: number;
+  end: number;
+}
+
+function isAccountSpanChar(ch: string): boolean {
+  return !/["(), \t\n\r]/.test(ch);
+}
+
+function isCommoditySpanChar(ch: string): boolean {
+  return /[A-Za-z0-9._'-]/.test(ch);
+}
+
+/**
+ * Extracts a syntactically valid account or commodity token under `pos` while ignoring comments,
+ * non-commodity quoted strings, tags, links, metadata keys, and directive keywords. Used as a
+ * same-file fallback when the saved `LedgerContext` does not yet contain a newly added unsaved
+ * `open` or `commodity` directive in the current buffer.
+ */
+export function extractDefinitionSymbolAtPos(doc: LineDocLike, pos: number, dialect: LedgerDialect): ExtractedSymbol | null {
+  const line = doc.lineAt(pos);
+  const lineText = line.text;
+  const offset = pos - line.from;
+  if (offset < 0 || offset > lineText.length) return null;
+
+  const trimmed = lineText.trimStart();
+  if (trimmed === '' || trimmed.startsWith(';') || trimmed.startsWith('//') || trimmed.startsWith('#')) {
+    return null;
+  }
+  if (dialect === 'beancount' && trimmed.startsWith('*')) {
+    return null;
+  }
+
+  let codeEnd = lineText.length;
+  let inQuotes = false;
+  let quoteStart = -1;
+  let cursorQuote: { start: number; end: number } | null = null;
+  for (let i = 0; i < lineText.length; i++) {
+    const ch = lineText[i];
+    if (inQuotes) {
+      if (ch === '\\' && i + 1 < lineText.length) {
+        i++;
+        continue;
+      }
+      if (ch === '"') {
+        const quoteEnd = i + 1;
+        if (offset >= quoteStart && offset <= quoteEnd) {
+          cursorQuote = { start: quoteStart, end: quoteEnd };
+        }
+        inQuotes = false;
+        quoteStart = -1;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      quoteStart = i;
+      continue;
+    }
+    if ((i === 0 || /\s/.test(lineText[i - 1])) && (ch === ';' || (ch === '/' && lineText[i + 1] === '/'))) {
+      codeEnd = i;
+      break;
+    }
+  }
+  if (inQuotes && offset >= quoteStart) {
+    return null;
+  }
+  if (offset > codeEnd) {
+    return null;
+  }
+
+  const codeText = lineText.slice(0, codeEnd);
+
+  if (cursorQuote) {
+    const beforeQuote = codeText.slice(0, cursorQuote.start);
+    if (!COMMODITY_DIRECTIVE_PREFIX_RE.test(beforeQuote)) {
+      return null;
+    }
+    const inner = codeText.slice(cursorQuote.start + 1, cursorQuote.end - 1);
+    if (!COMMODITY_NAME_RE.test(inner)) return null;
+    return {
+      kind: 'commodity',
+      name: inner,
+      start: line.from + cursorQuote.start,
+      end: line.from + cursorQuote.end,
+    };
+  }
+
+  // Account tokens take precedence so segments such as `Assets:USD` are never matched as commodities.
+  let accStart = offset;
+  let accEnd = offset;
+  if (offset < codeText.length && isAccountSpanChar(codeText[offset])) {
+    while (accStart > 0 && isAccountSpanChar(codeText[accStart - 1])) accStart--;
+    while (accEnd < codeText.length && isAccountSpanChar(codeText[accEnd])) accEnd++;
+  } else if (offset > 0 && isAccountSpanChar(codeText[offset - 1])) {
+    while (accStart > 0 && isAccountSpanChar(codeText[accStart - 1])) accStart--;
+  }
+  if (accEnd > accStart) {
+    const accText = codeText.slice(accStart, accEnd);
+    if (ACCOUNT_NAME_RE.test(accText)) {
+      return {
+        kind: 'account',
+        name: accText,
+        start: line.from + accStart,
+        end: line.from + accEnd,
+      };
+    }
+  }
+
+  let commStart = offset;
+  let commEnd = offset;
+  if (offset < codeText.length && isCommoditySpanChar(codeText[offset])) {
+    while (commStart > 0 && isCommoditySpanChar(codeText[commStart - 1])) commStart--;
+    while (commEnd < codeText.length && isCommoditySpanChar(codeText[commEnd])) commEnd++;
+  } else if (offset > 0 && isCommoditySpanChar(codeText[offset - 1])) {
+    while (commStart > 0 && isCommoditySpanChar(codeText[commStart - 1])) commStart--;
+  }
+  if (commEnd <= commStart) return null;
+
+  const commText = codeText.slice(commStart, commEnd);
+  if (!COMMODITY_NAME_RE.test(commText)) return null;
+
+  const before = codeText.slice(0, commStart);
+  if (before.trim() === '' || DATED_PREFIX_RE.test(before)) return null;
+
+  const prevChar = commStart > 0 ? codeText[commStart - 1] : undefined;
+  const nextChar = commEnd < codeText.length ? codeText[commEnd] : undefined;
+  if (prevChar !== undefined && !/[\s,({[]/.test(prevChar)) return null;
+  if (nextChar !== undefined && !/[\s,)}\];]/.test(nextChar)) return null;
+
+  return {
+    kind: 'commodity',
+    name: commText,
+    start: line.from + commStart,
+    end: line.from + commEnd,
+  };
+}
 
 /**
  * Resolves the live 1-based definition line of an account (`open`) or commodity (`commodity`) from
@@ -201,6 +361,47 @@ export function resolveLiveSymbolLine(symbolText: string, symbols: readonly Wasm
     }
   }
   return null;
+}
+
+/** Resolves a same-file `WasmDefinition` from an extracted symbol and the live buffer symbols. */
+export function resolveLiveDefinitionFromSymbols(
+  candidate: ExtractedSymbol,
+  currentFile: string,
+  symbols: readonly WasmDocumentSymbol[],
+): { def: WasmDefinition; symbolText: string } | null {
+  const targetKind = candidate.kind === 'account' ? 'open' : 'commodity';
+  for (let i = symbols.length - 1; i >= 0; i--) {
+    const symbol = symbols[i];
+    if (symbol.kind === targetKind && symbol.name === candidate.name) {
+      return {
+        def: {
+          start: candidate.start,
+          end: candidate.end,
+          file: currentFile,
+          line: symbol.start_line,
+        },
+        symbolText: candidate.name,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Same-file Go-to-Definition fallback for unsaved `open` / `commodity` directives that are present
+ * in the current buffer's live `document_symbols` but not yet in the saved `LedgerContext`.
+ */
+export function resolveDefinitionFallbackAtPos(
+  doc: LineDocLike,
+  pos: number,
+  dialect: LedgerDialect,
+  currentFile: string,
+  symbols: readonly WasmDocumentSymbol[],
+): { def: WasmDefinition; symbolText: string } | null {
+  if (symbols.length === 0) return null;
+  const candidate = extractDefinitionSymbolAtPos(doc, pos, dialect);
+  if (!candidate) return null;
+  return resolveLiveDefinitionFromSymbols(candidate, currentFile, symbols);
 }
 
 export type DefinitionTarget =
@@ -451,10 +652,11 @@ export interface HoverExtensionOptions {
   client: EditorWorkerClient;
   dialect: LedgerDialect | null;
   labels: HoverLabels;
+  getLiveSymbols?: (docText: string) => Promise<readonly WasmDocumentSymbol[]>;
 }
 
 /** CodeMirror 6 hover tooltip extension backed by `zhang-editor-wasm`'s `hover`. */
-export function zhangHoverExtension({ client, dialect, labels }: HoverExtensionOptions): Extension {
+export function zhangHoverExtension({ client, dialect, labels, getLiveSymbols }: HoverExtensionOptions): Extension {
   return hoverTooltip(
     async (view, pos) => {
       if (dialect === null || view.composing || !view.dom.isConnected) return null;
@@ -471,7 +673,15 @@ export function zhangHoverExtension({ client, dialect, labels }: HoverExtensionO
           if (!view.dom.isConnected || view.composing || view.state.doc.toString() !== docText) {
             return null;
           }
-          hasDefinition = def !== null;
+          if (def !== null) {
+            hasDefinition = true;
+          } else if (getLiveSymbols) {
+            const liveSymbols = await getLiveSymbols(docText).catch(() => []);
+            if (!view.dom.isConnected || view.composing || view.state.doc.toString() !== docText) {
+              return null;
+            }
+            hasDefinition = resolveLiveSymbolLine(result.content.name, liveSymbols) !== null;
+          }
         }
         const docLength = view.state.doc.length;
         const start = Math.max(0, Math.min(result.start, docLength));
@@ -535,6 +745,8 @@ function computeMissRange(view: EditorView, pos: number): { from: number; to: nu
 export interface DefinitionExtensionOptions {
   client: EditorWorkerClient;
   dialect: LedgerDialect | null;
+  filePath?: string;
+  getLiveSymbols?: (docText: string) => Promise<readonly WasmDocumentSymbol[]>;
   isMac: boolean;
   onGoToDefinition: (def: WasmDefinition, symbolText: string, view: EditorView) => void;
   onDefinitionNotFound?: () => void;
@@ -543,8 +755,33 @@ export interface DefinitionExtensionOptions {
 /**
  * CodeMirror 6 Go-to-Definition extension supporting both `Cmd+Click` (macOS) / `Ctrl+Click`
  * (other platforms) with throttled modifier-hover link preview and `F12` at the cursor.
+ * Falls back to the current buffer's live `document_symbols` for unsaved `open`/`commodity`
+ * directives when the saved `LedgerContext` returns `null`.
  */
-export function zhangDefinitionExtension({ client, dialect, isMac, onGoToDefinition, onDefinitionNotFound }: DefinitionExtensionOptions): Extension {
+export function zhangDefinitionExtension({
+  client,
+  dialect,
+  filePath,
+  getLiveSymbols,
+  isMac,
+  onGoToDefinition,
+  onDefinitionNotFound,
+}: DefinitionExtensionOptions): Extension {
+  const resolveDefinitionAt = async (docText: string, doc: LineDocLike, pos: number): Promise<{ def: WasmDefinition; symbolText: string } | null> => {
+    if (dialect === null) return null;
+    const def = await client.definition(docText, dialect, pos, client.nextVersion(), DEFINITION_TIMEOUT_MS);
+    if (def) {
+      const start = Math.max(0, Math.min(def.start, docText.length));
+      const end = Math.max(start, Math.min(def.end, docText.length));
+      return { def, symbolText: docText.slice(start, end) };
+    }
+    if (!filePath || !getLiveSymbols) return null;
+    const candidate = extractDefinitionSymbolAtPos(doc, pos, dialect);
+    if (!candidate) return null;
+    const symbols = await getLiveSymbols(docText);
+    return resolveLiveDefinitionFromSymbols(candidate, filePath, symbols);
+  };
+
   const defPlugin = ViewPlugin.fromClass(
     class {
       private readonly view: EditorView;
@@ -553,7 +790,7 @@ export function zhangDefinitionExtension({ client, dialect, isMac, onGoToDefinit
       private throttleTimer: ReturnType<typeof setTimeout> | null = null;
       private pendingPos: number | null = null;
       private lastChecked: { doc: string; pos: number } | null = null;
-      private cachedHover: { doc: string; def: WasmDefinition } | null = null;
+      private cachedHover: { doc: string; def: WasmDefinition; symbolText: string } | null = null;
       private cachedMiss: { doc: string; from: number; to: number } | null = null;
       private hasDecoration = false;
 
@@ -593,7 +830,8 @@ export function zhangDefinitionExtension({ client, dialect, isMac, onGoToDefinit
 
       private queryHoverDefinition(pos: number) {
         if (dialect === null || this.destroyed || this.view.composing || !this.view.dom.isConnected) return;
-        const docText = this.view.state.doc.toString();
+        const doc = this.view.state.doc;
+        const docText = doc.toString();
         if (this.cachedHover && this.cachedHover.doc === docText && pos >= this.cachedHover.def.start && pos <= this.cachedHover.def.end) {
           return;
         }
@@ -609,12 +847,11 @@ export function zhangDefinitionExtension({ client, dialect, isMac, onGoToDefinit
         }
         this.lastChecked = { doc: docText, pos };
         const seq = ++this.hoverSeq;
-        void client
-          .definition(docText, dialect, pos, client.nextVersion(), DEFINITION_TIMEOUT_MS)
-          .then((def) => {
+        void resolveDefinitionAt(docText, doc, pos)
+          .then((resolved) => {
             if (this.destroyed || seq !== this.hoverSeq || !this.view.dom.isConnected) return;
             if (this.view.state.doc.toString() !== docText) return;
-            if (!def) {
+            if (!resolved) {
               this.cachedHover = null;
               const miss = computeMissRange(this.view, pos);
               this.cachedMiss = { doc: docText, from: miss.from, to: miss.to };
@@ -625,9 +862,9 @@ export function zhangDefinitionExtension({ client, dialect, isMac, onGoToDefinit
               return;
             }
             this.cachedMiss = null;
-            this.cachedHover = { doc: docText, def };
+            this.cachedHover = { doc: docText, def: resolved.def, symbolText: resolved.symbolText };
             this.hasDecoration = true;
-            this.view.dispatch({ effects: setDefinitionLinkEffect.of({ from: def.start, to: def.end }) });
+            this.view.dispatch({ effects: setDefinitionLinkEffect.of({ from: resolved.def.start, to: resolved.def.end }) });
           })
           .catch(() => {
             this.clearLink();
@@ -671,10 +908,10 @@ export function zhangDefinitionExtension({ client, dialect, isMac, onGoToDefinit
         const pos = this.view.posAtCoords({ x: event.clientX, y: event.clientY });
         if (pos === null) return false;
 
-        const docText = this.view.state.doc.toString();
+        const doc = this.view.state.doc;
+        const docText = doc.toString();
         if (this.cachedHover && this.cachedHover.doc === docText && pos >= this.cachedHover.def.start && pos <= this.cachedHover.def.end) {
-          const def = this.cachedHover.def;
-          const symbolText = this.view.state.doc.sliceString(def.start, def.end);
+          const { def, symbolText } = this.cachedHover;
           event.preventDefault();
           this.clearLink();
           onGoToDefinition(def, symbolText, this.view);
@@ -682,14 +919,12 @@ export function zhangDefinitionExtension({ client, dialect, isMac, onGoToDefinit
         }
 
         // Direct Cmd/Ctrl+Click without prior hover: resolve asynchronously and jump if a definition exists.
-        void client
-          .definition(docText, dialect, pos, client.nextVersion(), DEFINITION_TIMEOUT_MS)
-          .then((def) => {
-            if (!def || this.destroyed || !this.view.dom.isConnected) return;
+        void resolveDefinitionAt(docText, doc, pos)
+          .then((resolved) => {
+            if (!resolved || this.destroyed || !this.view.dom.isConnected) return;
             if (this.view.state.doc.toString() !== docText) return;
-            const symbolText = this.view.state.doc.sliceString(def.start, def.end);
             this.clearLink();
-            onGoToDefinition(def, symbolText, this.view);
+            onGoToDefinition(resolved.def, resolved.symbolText, this.view);
           })
           .catch(() => {});
         return false;
@@ -729,15 +964,14 @@ export function zhangDefinitionExtension({ client, dialect, isMac, onGoToDefinit
         key: 'F12',
         run: (view) => {
           if (dialect === null || view.composing || !view.dom.isConnected) return false;
-          const docText = view.state.doc.toString();
+          const doc = view.state.doc;
+          const docText = doc.toString();
           const pos = view.state.selection.main.head;
-          void client
-            .definition(docText, dialect, pos, client.nextVersion(), DEFINITION_TIMEOUT_MS)
-            .then((def) => {
+          void resolveDefinitionAt(docText, doc, pos)
+            .then((resolved) => {
               if (!view.dom.isConnected || view.state.doc.toString() !== docText) return;
-              if (def) {
-                const symbolText = view.state.doc.sliceString(def.start, def.end);
-                onGoToDefinition(def, symbolText, view);
+              if (resolved) {
+                onGoToDefinition(resolved.def, resolved.symbolText, view);
               } else {
                 onDefinitionNotFound?.();
               }

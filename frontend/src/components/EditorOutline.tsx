@@ -1,7 +1,7 @@
 import { ListTree, Search } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { filterDocumentSymbols, resolveOutlineKeyAction } from '@/editor/lsp';
+import { filterDocumentSymbols, type PointerPosition, resolveOutlineKeyAction, shouldFollowOutlinePointer } from '@/editor/lsp';
 import type { WasmDocumentSymbol } from '@/editor/protocol';
 import { cn } from '@/lib/utils';
 import { Button } from './ui/button';
@@ -47,6 +47,7 @@ export function EditorOutline({ symbols, open, onOpenChange, onSelectLine, disab
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<Array<HTMLLIElement | null>>([]);
+  const lastPointerRef = useRef<PointerPosition | null>(null);
   const listboxId = useId();
 
   const filtered = useMemo(() => filterDocumentSymbols(symbols, query), [symbols, query]);
@@ -55,6 +56,7 @@ export function EditorOutline({ symbols, open, onOpenChange, onSelectLine, disab
     if (open) {
       setQuery('');
       setActiveIndex(0);
+      lastPointerRef.current = null;
       queueMicrotask(() => inputRef.current?.focus());
     }
   }, [open]);
@@ -150,7 +152,16 @@ export function EditorOutline({ symbols, open, onOpenChange, onSelectLine, disab
                   <button
                     type="button"
                     onClick={() => selectSymbol(symbol)}
-                    onMouseEnter={() => setActiveIndex(index)}
+                    onMouseMove={(event) => {
+                      const next = shouldFollowOutlinePointer(lastPointerRef.current, {
+                        clientX: event.clientX,
+                        clientY: event.clientY,
+                      });
+                      lastPointerRef.current = next.pointer;
+                      if (next.shouldUpdate && index !== activeIndex) {
+                        setActiveIndex(index);
+                      }
+                    }}
                     className={cn(
                       'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors outline-none',
                       selected ? 'bg-sidebar-accent text-sidebar-accent-foreground' : 'hover:bg-muted',

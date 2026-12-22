@@ -1,22 +1,28 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { EditorState } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
 import {
   buildHoverDom,
+  extractDefinitionSymbolAtPos,
   filterDocumentSymbols,
   findFoldRangeForLine,
   foldingRangesField,
   isDefinitionModifier,
   isExactCompletionMatch,
   mapFoldingRangesThroughChanges,
+  resolveDefinitionFallbackAtPos,
   resolveDefinitionTarget,
   resolveLiveSymbolLine,
   resolveOutlineKeyAction,
   setFoldingRangesEffect,
+  shouldFollowOutlinePointer,
   shouldTriggerCompletion,
   toCodeMirrorCompletionResult,
+  zhangDefinitionExtension,
 } from './lsp.ts';
-import type { WasmCompletionList, WasmDocumentSymbol, WasmFoldingRange } from './protocol.ts';
+import type { WasmCompletionList, WasmDefinition, WasmDocumentSymbol, WasmFoldingRange } from './protocol.ts';
+import type { EditorWorkerClient } from './worker-client.ts';
 
 test('shouldTriggerCompletion guards IME composition and blank/indented whitespace while allowing explicit trigger', () => {
   const state = EditorState.create({
@@ -181,6 +187,190 @@ test('resolveOutlineKeyAction ignores IME composition Enter and wraps ArrowUp/Ar
   assert.deepEqual(resolveOutlineKeyAction({ key: 'ArrowUp', isComposing: false }, 0, 5), { type: 'move', index: 4 });
   assert.deepEqual(resolveOutlineKeyAction({ key: 'Enter', isComposing: false }, 2, 5), { type: 'select', index: 2 });
   assert.deepEqual(resolveOutlineKeyAction({ key: 'Escape', isComposing: false }, 2, 5), { type: 'close' });
+});
+
+test('shouldFollowOutlinePointer ignores stationary pointer events during keyboard scrolling and follows real movement', () => {
+  let activeIndex = 0;
+  let lastPointer = null;
+
+  // First pointer move onto row 2 updates activeIndex and records coordinates.
+  let step = shouldFollowOutlinePointer(lastPointer, { clientX: 420, clientY: 260 });
+  lastPointer = step.pointer;
+  if (step.shouldUpdate) activeIndex = 2;
+  assert.equal(activeIndex, 2);
+  assert.deepEqual(lastPointer, { clientX: 420, clientY: 260 });
+
+  // Keyboard navigation moves activeIndex to row 15; scrollIntoView slides row 9 under the stationary pointer.
+  activeIndex = 15;
+  step = shouldFollowOutlinePointer(lastPointer, { clientX: 420, clientY: 260 });
+  lastPointer = step.pointer;
+  if (step.shouldUpdate) activeIndex = 9;
+  assert.equal(step.shouldUpdate, false);
+  assert.equal(activeIndex, 15, 'stationary pointer at unchanged coordinates must not steal keyboard selection');
+
+  // Once the user genuinely moves the pointer to new coordinates, selection follows normally.
+  step = shouldFollowOutlinePointer(lastPointer, { clientX: 421, clientY: 260 });
+  lastPointer = step.pointer;
+  if (step.shouldUpdate) activeIndex = 9;
+  assert.equal(step.shouldUpdate, true);
+  assert.equal(activeIndex, 9);
+  assert.deepEqual(lastPointer, { clientX: 421, clientY: 260 });
+});
+
+test('resolveDefinitionFallbackAtPos resolves unsaved open/commodity definitions and rejects comments, strings, and unknown symbols', () => {
+  const docText = [
+    '2026-04-12 commodity NEWCOIN',
+    '2026-04-12 open Assets:新钱包:活期 NEWCOIN,CNY',
+    '2026-04-12 open Assets:Bank;Sub CNY',
+    '; Assets:新钱包:活期 10 NEWCOIN',
+    '2026-04-12 * "Assets:新钱包:活期" "paid 10 NEWCOIN" #NEWCOIN ^NEWCOIN',
+    '  NEWCOIN: "meta"',
+    '  Assets:新钱包:活期 10 NEWCOIN',
+    '  Assets:Bank;Sub -10 CNY ; NEWCOIN',
+    '  Assets:NeverOpened 5 UNKNOWN',
+  ].join('\n');
+  const state = EditorState.create({ doc: docText });
+  const symbols: WasmDocumentSymbol[] = [
+    { kind: 'commodity', name: 'NEWCOIN', detail: null, date: '2026-04-12', start: 0, end: 30, header_end: 30, start_line: 1, end_line: 1 },
+    { kind: 'open', name: 'Assets:新钱包:活期', detail: 'NEWCOIN,CNY', date: '2026-04-12', start: 31, end: 76, header_end: 76, start_line: 2, end_line: 2 },
+    { kind: 'open', name: 'Assets:Bank;Sub', detail: 'CNY', date: '2026-04-12', start: 77, end: 112, header_end: 112, start_line: 3, end_line: 3 },
+  ];
+
+  // Unsaved CJK account on posting line 7 resolves to live `open` line 2.
+  const line7 = state.doc.line(7);
+  const accPos = line7.from + line7.text.indexOf('Assets:新钱包:活期') + 8;
+  const accResolved = resolveDefinitionFallbackAtPos(state.doc, accPos, 'zhang', 'main.zhang', symbols);
+  assert.ok(accResolved);
+  assert.equal(accResolved.symbolText, 'Assets:新钱包:活期');
+  assert.equal(accResolved.def.file, 'main.zhang');
+  assert.equal(accResolved.def.line, 2);
+
+  // Unsaved commodity on posting line 7 resolves to live `commodity` line 1.
+  const commPos = line7.from + line7.text.indexOf('NEWCOIN') + 2;
+  const commResolved = resolveDefinitionFallbackAtPos(state.doc, commPos, 'zhang', 'main.zhang', symbols);
+  assert.ok(commResolved);
+  assert.equal(commResolved.symbolText, 'NEWCOIN');
+  assert.equal(commResolved.def.file, 'main.zhang');
+  assert.equal(commResolved.def.line, 1);
+
+  // Unsaved account with semicolon in Zhang on line 8 resolves to line 3; trailing `; NEWCOIN` comment does NOT resolve.
+  const line8 = state.doc.line(8);
+  const semiAccPos = line8.from + line8.text.indexOf('Assets:Bank;Sub') + 11;
+  const semiResolved = resolveDefinitionFallbackAtPos(state.doc, semiAccPos, 'zhang', 'main.zhang', symbols);
+  assert.ok(semiResolved);
+  assert.equal(semiResolved.symbolText, 'Assets:Bank;Sub');
+  assert.equal(semiResolved.def.line, 3);
+  const trailingCommentPos = line8.from + line8.text.lastIndexOf('NEWCOIN') + 2;
+  assert.equal(resolveDefinitionFallbackAtPos(state.doc, trailingCommentPos, 'zhang', 'main.zhang', symbols), null);
+
+  // Commodity inside comma-separated `open` currency list on line 2 resolves to line 1.
+  const line2 = state.doc.line(2);
+  const openCommPos = line2.from + line2.text.indexOf('NEWCOIN') + 1;
+  const openCommResolved = resolveDefinitionFallbackAtPos(state.doc, openCommPos, 'zhang', 'main.zhang', symbols);
+  assert.ok(openCommResolved);
+  assert.equal(openCommResolved.def.line, 1);
+
+  // Full-line comment (line 4), quoted strings / tags / links (line 5), metadata key (line 6) all return null.
+  const line4 = state.doc.line(4);
+  assert.equal(resolveDefinitionFallbackAtPos(state.doc, line4.from + 10, 'zhang', 'main.zhang', symbols), null);
+  const line5 = state.doc.line(5);
+  assert.equal(resolveDefinitionFallbackAtPos(state.doc, line5.from + line5.text.indexOf('Assets:新钱包:活期') + 3, 'zhang', 'main.zhang', symbols), null);
+  assert.equal(resolveDefinitionFallbackAtPos(state.doc, line5.from + line5.text.indexOf('paid 10 NEWCOIN') + 9, 'zhang', 'main.zhang', symbols), null);
+  assert.equal(resolveDefinitionFallbackAtPos(state.doc, line5.from + line5.text.indexOf('#NEWCOIN') + 3, 'zhang', 'main.zhang', symbols), null);
+  assert.equal(resolveDefinitionFallbackAtPos(state.doc, line5.from + line5.text.indexOf('^NEWCOIN') + 3, 'zhang', 'main.zhang', symbols), null);
+  const line6 = state.doc.line(6);
+  assert.equal(resolveDefinitionFallbackAtPos(state.doc, line6.from + line6.text.indexOf('NEWCOIN') + 2, 'zhang', 'main.zhang', symbols), null);
+
+  // Undefined account and undefined commodity on line 9 return null (so F12 shows "not found").
+  const line9 = state.doc.line(9);
+  assert.equal(resolveDefinitionFallbackAtPos(state.doc, line9.from + 6, 'zhang', 'main.zhang', symbols), null);
+  assert.equal(resolveDefinitionFallbackAtPos(state.doc, line9.from + line9.text.indexOf('UNKNOWN') + 2, 'zhang', 'main.zhang', symbols), null);
+
+  // Beancount `*` heading comment line is ignored.
+  const beanState = EditorState.create({ doc: '* Assets:NewBank NEWCOIN\n' });
+  assert.equal(extractDefinitionSymbolAtPos(beanState.doc, 6, 'beancount'), null);
+});
+
+test('zhangDefinitionExtension F12 falls back to live symbols for unsaved open/commodity and notifies when missing', async () => {
+  const { GlobalRegistrator } = await import('@happy-dom/global-registrator');
+  GlobalRegistrator.register();
+
+  try {
+    const docText = [
+      '2026-04-12 commodity NEWCOIN',
+      '2026-04-12 open Assets:UnsavedWallet NEWCOIN',
+      '2026-04-12 * "Test"',
+      '  Assets:UnsavedWallet 10 NEWCOIN',
+      '  Assets:Missing 10 NOPE',
+    ].join('\n');
+    const liveSymbols: WasmDocumentSymbol[] = [
+      { kind: 'commodity', name: 'NEWCOIN', detail: null, date: '2026-04-12', start: 0, end: 28, header_end: 28, start_line: 1, end_line: 1 },
+      { kind: 'open', name: 'Assets:UnsavedWallet', detail: 'NEWCOIN', date: '2026-04-12', start: 29, end: 73, header_end: 73, start_line: 2, end_line: 2 },
+    ];
+    let ver = 1;
+    const mockClient = {
+      nextVersion: () => ver++,
+      definition: async () => null,
+    } as unknown as EditorWorkerClient;
+
+    const jumped: Array<{ def: WasmDefinition; symbolText: string }> = [];
+    let notFoundCount = 0;
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const view = new EditorView({
+      parent: host,
+      state: EditorState.create({
+        doc: docText,
+        extensions: [
+          zhangDefinitionExtension({
+            client: mockClient,
+            dialect: 'zhang',
+            filePath: 'main.zhang',
+            getLiveSymbols: async () => liveSymbols,
+            isMac: false,
+            onGoToDefinition: (def, symbolText) => jumped.push({ def, symbolText }),
+            onDefinitionNotFound: () => {
+              notFoundCount += 1;
+            },
+          }),
+        ],
+      }),
+    });
+
+    const pressF12At = async (pos: number) => {
+      view.dispatch({ selection: { anchor: pos } });
+      view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'F12', bubbles: true, cancelable: true }));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    };
+
+    const line4 = view.state.doc.line(4);
+    await pressF12At(line4.from + line4.text.indexOf('Assets:UnsavedWallet') + 8);
+    assert.equal(jumped.length, 1);
+    assert.equal(jumped[0].symbolText, 'Assets:UnsavedWallet');
+    assert.equal(jumped[0].def.file, 'main.zhang');
+    assert.equal(jumped[0].def.line, 2);
+
+    await pressF12At(line4.from + line4.text.indexOf('NEWCOIN') + 2);
+    assert.equal(jumped.length, 2);
+    assert.equal(jumped[1].symbolText, 'NEWCOIN');
+    assert.equal(jumped[1].def.file, 'main.zhang');
+    assert.equal(jumped[1].def.line, 1);
+
+    const line5 = view.state.doc.line(5);
+    await pressF12At(line5.from + line5.text.indexOf('Assets:Missing') + 8);
+    assert.equal(jumped.length, 2);
+    assert.equal(notFoundCount, 1);
+
+    await pressF12At(line5.from + line5.text.indexOf('NOPE') + 2);
+    assert.equal(jumped.length, 2);
+    assert.equal(notFoundCount, 2);
+
+    view.destroy();
+    host.remove();
+  } finally {
+    await GlobalRegistrator.unregister();
+  }
 });
 
 test('foldingRangesField maps folding ranges through document edits and resolves per-line fold spans', () => {
