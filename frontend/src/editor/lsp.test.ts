@@ -170,13 +170,14 @@ test('shouldInterceptCompletionTab intercepts active and pending completable sta
   assert.equal(shouldInterceptCompletionTab('pending', false, true, true), false);
 });
 
-test('zhangCompletionExtension Tab accepts during pending re-query without falling through to line indentation', async () => {
+test('zhangCompletionExtension Tab accepts during pending re-query and falls back to indent when no candidate applies', async () => {
   const { GlobalRegistrator } = await import('@happy-dom/global-registrator');
   GlobalRegistrator.register();
 
   try {
     let ver = 1;
     let indentFallbackCalls = 0;
+    const delayedResolvers: Array<(list: WasmCompletionList) => void> = [];
     const mockClient = {
       nextVersion: () => ver++,
       complete: async (source: string) => {
@@ -186,6 +187,19 @@ test('zhangCompletionExtension Tab accepts during pending re-query without falli
             to: source.length,
             is_incomplete: false,
             items: [{ label: 'Assets:Checking', kind: 'account', detail: 'CNY', insert_text: 'Assets:Checking' }],
+          } satisfies WasmCompletionList;
+        }
+        if (source.includes('; note-one1')) {
+          return new Promise<WasmCompletionList>((resolve) => {
+            delayedResolvers.push(resolve);
+          });
+        }
+        if (source.includes('10 CNY')) {
+          return {
+            from: source.indexOf('CNY'),
+            to: source.length,
+            is_incomplete: false,
+            items: [{ label: 'CNY', kind: 'commodity', detail: 'operating currency', insert_text: 'CNY' }],
           } satisfies WasmCompletionList;
         }
         if (source.includes('Assets:None1')) {
@@ -222,7 +236,11 @@ test('zhangCompletionExtension Tab accepts during pending re-query without falli
               key: 'Tab',
               run: (v) => {
                 indentFallbackCalls += 1;
-                v.dispatch({ changes: { from: 0, to: 0, insert: '  ' } });
+                const line = v.state.doc.lineAt(v.state.selection.main.head);
+                v.dispatch({
+                  changes: { from: line.from, to: line.from, insert: '  ' },
+                  selection: { anchor: v.state.selection.main.head + 2 },
+                });
                 return true;
               },
             },
@@ -230,9 +248,10 @@ test('zhangCompletionExtension Tab accepts during pending re-query without falli
         ],
       }),
     });
+    view.focus();
 
-    // Type 'e' -> transitions autocomplete into `pending` (before CM6's 100ms activateOnTypingDelay),
-    // then immediately press Tab at 0ms.
+    // 1. Type 'e' -> transitions autocomplete into `pending` (before CM6's 100ms activateOnTypingDelay),
+    // then immediately press Tab at 0ms -> accepts Assets:Checking without indenting.
     view.dispatch({
       changes: { from: 11, to: 11, insert: 'e' },
       selection: { anchor: 12 },
@@ -244,7 +263,7 @@ test('zhangCompletionExtension Tab accepts during pending re-query without falli
     assert.equal(indentFallbackCalls, 0, 'Tab during pending completion must never fall through to line indent');
     assert.equal(view.state.doc.toString(), '  Assets:Checking');
 
-    // When a pending completion has zero candidates, Tab still does not indent the line.
+    // 2. Pending Tab with empty candidates falls back to line indentation when doc/selection/focus are unchanged.
     view.dispatch({
       changes: { from: 0, to: view.state.doc.length, insert: '  Assets:None' },
       selection: { anchor: 13 },
@@ -258,16 +277,68 @@ test('zhangCompletionExtension Tab accepts during pending re-query without falli
     await new Promise((resolve) => setTimeout(resolve, 25));
 
     assert.equal(indentFallbackCalls, 0);
-    assert.equal(view.state.doc.toString(), '  Assets:None1');
+    assert.equal(view.state.doc.toString(), '    Assets:None1');
+    assert.equal(view.state.selection.main.head, 16);
 
-    // On a blank line (no completion pending/active), Tab still falls through to normal indentation.
+    // Second immediate Tab after fallback indentation hits default indent keymap without swallowing.
+    view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    assert.equal(indentFallbackCalls, 1);
+    assert.equal(view.state.doc.toString(), '      Assets:None1');
+
+    // 3. Pending Tab on an exact-match suppressed token (e.g. `10 CNY`) falls back to line indentation.
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: '  Expenses:Food 10 CN' },
+      selection: { anchor: 21 },
+    });
+    view.dispatch({
+      changes: { from: 21, to: 21, insert: 'Y' },
+      selection: { anchor: 22 },
+      userEvent: 'input.type',
+    });
+    view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(view.state.doc.toString(), '    Expenses:Food 10 CNY');
+
+    // 4. Pending Tab where user keeps typing before async complete returns empty -> must NOT indent late.
+    delayedResolvers.length = 0;
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: '; note-one' },
+      selection: { anchor: 10 },
+    });
+    view.dispatch({
+      changes: { from: 10, to: 10, insert: '1' },
+      selection: { anchor: 11 },
+      userEvent: 'input.type',
+    });
+    view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(delayedResolvers.length, 1, 'expected pending complete call');
+    // User types '!' before complete finishes.
+    view.dispatch({
+      changes: { from: 11, to: 11, insert: '!' },
+      selection: { anchor: 12 },
+      userEvent: 'input.type',
+    });
+    delayedResolvers[0]({ from: 11, to: 11, is_incomplete: false, items: [] });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(view.state.doc.toString(), '; note-one1!', 'must not apply late indentation after user typed more text');
+
+    // 5. On a blank line (no completion pending/active), Tab still falls through to normal indentation.
     view.dispatch({
       changes: { from: 0, to: view.state.doc.length, insert: '' },
       selection: { anchor: 0 },
     });
     view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
-    assert.equal(indentFallbackCalls, 1);
+    assert.equal(indentFallbackCalls, 2);
     assert.equal(view.state.doc.toString(), '  ');
+
+    // 6. With a non-empty selection, Tab falls through to range indentation even if completion was pending.
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: 'Assets:Ch' },
+      selection: { anchor: 0, head: 9 },
+    });
+    view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    assert.equal(indentFallbackCalls, 3);
 
     view.destroy();
     host.remove();

@@ -12,7 +12,7 @@ import {
   moveCompletionSelection,
   pickedCompletion,
 } from '@codemirror/autocomplete';
-import { foldGutter, foldKeymap, foldService } from '@codemirror/language';
+import { foldGutter, foldKeymap, foldService, indentUnit } from '@codemirror/language';
 import { type ChangeDesc, type Extension, Prec, StateEffect, StateField } from '@codemirror/state';
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, hoverTooltip, keymap } from '@codemirror/view';
 import { normalizeLedgerFilePath } from './diagnostics.ts';
@@ -485,12 +485,32 @@ export function shouldInterceptCompletionTab(
 }
 
 /**
+ * Indents the cursor's line by one `indentUnit` (matching `@codemirror/commands`'s `indentMore`
+ * for an empty cursor), used when a `pending` completion `Tab` resolves with no applicable item.
+ */
+function indentSelectionLine(view: EditorView): void {
+  const { state } = view;
+  if (state.readOnly) return;
+  const unit = state.facet(indentUnit);
+  const pos = state.selection.main.head;
+  const line = state.doc.lineAt(pos);
+  view.dispatch(
+    state.update({
+      changes: { from: line.from, insert: unit },
+      selection: { anchor: pos + unit.length },
+      userEvent: 'input.indent',
+    }),
+  );
+}
+
+/**
  * CodeMirror 6 async completion extension backed by `zhang-editor-wasm`'s `complete`.
  *
  * Uses `selectOnOpen: false` so pressing `Enter` while typing a new tag, account, or completed
  * commodity inserts a normal newline instead of silently rewriting the ledger; users press `Tab` to
- * accept the top match (including during fast keystroke re-queries when the popup is `pending`) or
- * `ArrowDown`/`ArrowUp` + `Enter` to pick a specific item.
+ * accept the top match (including during fast keystroke re-queries when the popup is `pending`,
+ * falling back to line indentation if no candidate applies) or `ArrowDown`/`ArrowUp` + `Enter` to
+ * pick a specific item.
  */
 export function zhangCompletionExtension({ client, dialect }: CompletionExtensionOptions): Extension {
   let pendingTabSeq = 0;
@@ -527,18 +547,29 @@ export function zhangCompletionExtension({ client, dialect }: CompletionExtensio
     }
 
     // Completion is still re-querying (`pending`) or temporarily disabled after a fast keystroke:
-    // consume `Tab` immediately so it never falls through to line indentation, then resolve and
-    // apply the top fresh candidate for the current cursor text.
+    // consume `Tab` immediately so it never indents prematurely, apply the top fresh candidate if
+    // one exists, and fall back to line indentation when no candidate applies and state is unchanged.
     const docText = view.state.doc.toString();
     const pos = selection.head;
     const seq = ++pendingTabSeq;
     const version = client.nextVersion();
+
+    const fallbackIndentIfUnchanged = () => {
+      if (seq !== pendingTabSeq || !view.dom.isConnected || view.composing) return;
+      closeCompletion(view);
+      if (!view.hasFocus || view.state.doc.toString() !== docText) return;
+      const curSel = view.state.selection.main;
+      if (!curSel.empty || curSel.head !== pos) return;
+      indentSelectionLine(view);
+    };
+
     void client
       .complete(docText, dialect, pos, version, COMPLETION_TIMEOUT_MS)
       .then((list) => {
         if (seq !== pendingTabSeq || !view.dom.isConnected || view.composing) return;
-        if (view.state.doc.toString() !== docText || view.state.selection.main.head !== pos) return;
-        if (list && list.items.length > 0) {
+        const curSel = view.state.selection.main;
+        if (view.state.doc.toString() !== docText || !curSel.empty || curSel.head !== pos) return;
+        if (list && list.items.length > 0 && !isExactCompletionMatch(list, docText)) {
           const item = list.items[0];
           const from = Math.max(0, Math.min(list.from, docText.length));
           const to = Math.max(from, Math.min(list.to, docText.length));
@@ -553,14 +584,14 @@ export function zhangCompletionExtension({ client, dialect }: CompletionExtensio
               ...insertCompletionText(view.state, item.insert_text, from, to),
               annotations: pickedCompletion.of(completion),
             });
+            closeCompletion(view);
+            return;
           }
         }
-        closeCompletion(view);
+        fallbackIndentIfUnchanged();
       })
       .catch(() => {
-        if (seq === pendingTabSeq && view.dom.isConnected) {
-          closeCompletion(view);
-        }
+        fallbackIndentIfUnchanged();
       });
     return true;
   };
