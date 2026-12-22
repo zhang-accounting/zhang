@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-22
+
+### Added
+
+- **Host in-place transaction edit and delete capabilities (`WriteKind::TransactionEdit` & `WriteKind::TransactionDelete`)**:
+  router plugins can now declare orthogonal `transaction_edit` and `transaction_delete` write capabilities under
+  `allowed_writes` (never inherited from `transaction`) to preview and commit single-directive in-place edits and
+  deletes, enforced with optimistic locking (`id` + `version`), tombstone conflict protection, tagged HMAC preview
+  tokens, bare-meta and time-placement preservation, and idempotency-key checks (#937)
+- **`version` column on `#transactions` and `#entries`**: BQL queries over `#transactions` and `#entries` now expose
+  the transaction `version` digest for optimistic concurrency checks (#937)
+- **Built-in `journals.transaction` query**: new read-only server-side projection returning lossless single-transaction
+  editable detail (`version`, `file`, `date`, `has_time`, `flag`, `payee`, `narration` distinguishing `null` vs `""`,
+  `tags`, `links`, `metas`, unsplit `written_postings`, `raw_text`, and `edit_drops_text`) (#937)
+
+### Changed
+
+- **Bundled `zhang-mcp` updated to `0.5.0`**: adds `version` to `transactions`, read-only `get_transaction`, two-step
+  `preview_edit_transaction` / `edit_transaction`, and one-step `delete_transaction` (see `plugins/mcp/CHANGELOG.md`
+  for full details) (#937)
+
 ## [0.3.2] - 2026-12-15
 
 > **Note on release tracks:** Zhang core (`v0.3.2`, binaries and `docker.io/kilerd/zhang` images) and the official
@@ -2141,6 +2162,7 @@ The other commits since 0.2.0 are refactors, tests, CI and dependency updates wi
 - Remove filter condition
 - Remove useless in-memory options and configs store
 
+[0.3.3]: https://github.com/zhang-accounting/zhang/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/zhang-accounting/zhang/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/zhang-accounting/zhang/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/zhang-accounting/zhang/compare/v0.2.0...v0.3.0
