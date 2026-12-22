@@ -315,6 +315,19 @@ async fn the_language_features_read_it() {
     assert_eq!((commodity.file.as_str(), commodity.line), ("main.zhang", 6));
 }
 
+/// Converting `EditorContextEntity` directly into `zhang_lsp::LedgerContext` matches the JSON wire format.
+#[test]
+fn direct_conversion_matches_json_snapshot() {
+    use zhang_server::editor_context::EditorContextEntity;
+
+    let loaded = ledger("zhang", "2024-01-01 budget Food CNY\n").ledger().expect("the ledger loads");
+    let entity = EditorContextEntity::of(&loaded).expect("editor context");
+    let json = serde_json::to_string(&entity).expect("serialize editor context");
+    let from_json = LedgerContext::from_json(&json).expect("parse editor context");
+    let direct = LedgerContext::from(entity);
+    assert_eq!(direct, from_json);
+}
+
 /// `zhang-lsp` lists the options itself, as it cannot depend on `zhang-core`: it has every one the core reads.
 #[test]
 fn every_builtin_option_is_completed() {

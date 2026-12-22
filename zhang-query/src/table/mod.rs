@@ -41,7 +41,7 @@ mod accounts;
 mod cache;
 mod directives;
 mod entries;
-mod errors;
+pub mod errors;
 mod lookups;
 mod postings;
 mod prices;

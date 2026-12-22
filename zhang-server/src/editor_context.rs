@@ -246,3 +246,75 @@ impl<'a> Definitions<'a> {
         })
     }
 }
+
+impl From<EditorDefinitionEntity> for zhang_lsp::Location {
+    fn from(definition: EditorDefinitionEntity) -> Self {
+        Self {
+            file: definition.file,
+            line: u32::try_from(definition.line).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+impl From<EditorPriceEntity> for zhang_lsp::PriceSymbol {
+    fn from(price: EditorPriceEntity) -> Self {
+        Self {
+            date: price.date.to_string(),
+            number: zhang_shared::decimal::plain_decimal(&price.number),
+            commodity: price.commodity,
+        }
+    }
+}
+
+impl From<EditorAccountEntity> for zhang_lsp::AccountSymbol {
+    fn from(account: EditorAccountEntity) -> Self {
+        let status = match account.status {
+            AccountStatus::Open => zhang_lsp::AccountStatus::Open,
+            AccountStatus::Close => zhang_lsp::AccountStatus::Close,
+        };
+        let balances = account
+            .balances
+            .into_iter()
+            .map(|amount| zhang_lsp::AmountSymbol {
+                number: zhang_shared::decimal::plain_decimal(&amount.number),
+                commodity: amount.commodity,
+            })
+            .collect();
+        Self {
+            name: account.name,
+            status,
+            open_date: account.open_date.map(|date| date.to_string()),
+            close_date: account.close_date.map(|date| date.to_string()),
+            alias: account.alias,
+            currencies: account.currencies,
+            balances,
+            definition: account.definition.map(Into::into),
+        }
+    }
+}
+
+impl From<EditorCommodityEntity> for zhang_lsp::CommoditySymbol {
+    fn from(commodity: EditorCommodityEntity) -> Self {
+        Self {
+            name: commodity.name,
+            precision: commodity.precision,
+            latest_price: commodity.latest_price.map(Into::into),
+            definition: commodity.definition.map(Into::into),
+        }
+    }
+}
+
+impl From<EditorContextEntity> for zhang_lsp::LedgerContext {
+    fn from(entity: EditorContextEntity) -> Self {
+        Self {
+            operating_currency: entity.operating_currency,
+            accounts: entity.accounts.into_iter().map(Into::into).collect(),
+            commodities: entity.commodities.into_iter().map(Into::into).collect(),
+            payees: entity.payees,
+            tags: entity.tags,
+            links: entity.links,
+            meta_keys: entity.meta_keys,
+            budgets: entity.budgets,
+        }
+    }
+}

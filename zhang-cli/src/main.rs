@@ -19,6 +19,7 @@ use zhang_server::ServeConfig;
 use crate::opendal::OpendalDataSource;
 
 mod allocator;
+pub mod lsp;
 pub mod opendal;
 pub mod plugin;
 
@@ -38,6 +39,9 @@ pub enum Opts {
 
     /// install or fetch pinned HTTPS remote plugins
     Plugin(plugin::PluginOpts),
+
+    /// start the Language Server Protocol server over stdio
+    Lsp(lsp::LspOpts),
 }
 
 #[derive(Debug, Clone, PartialEq, clap::ValueEnum)]
@@ -189,6 +193,10 @@ impl Opts {
                 }
             }
             Opts::Plugin(opts) => plugin::run(opts).await.map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
+            Opts::Lsp(opts) => spawn_blocking(move || lsp::run_stdio(opts))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
         }
     }
 }
@@ -311,6 +319,7 @@ fn quiet_noisy_targets(filter: &str) -> String {
 fn init_logger() {
     let filter = log_filter(std::env::var("ZHANG_LOG").ok().as_deref(), std::env::var("RUST_LOG").ok().as_deref());
     let mut logger = env_logger::Builder::new();
+    logger.target(env_logger::Target::Stderr);
     logger.parse_filters(&filter);
     // colours only when stderr is a terminal (never in a pipe or a container's log), unless `RUST_LOG_STYLE` says
     // `always` or `never`; `NO_COLOR` is honoured
@@ -399,6 +408,16 @@ fn main() -> ExitCode {
     allocator::install();
     init_logger();
     let opts = Opts::parse();
+
+    if let Opts::Lsp(lsp_opts) = opts {
+        return match lsp::run_stdio(lsp_opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     // the runtime `#[tokio::main]` builds, shut down with a deadline: dropped, it would wait for the blocking work still
     // running however long it takes, past the grace of a stop
