@@ -209,12 +209,6 @@ impl<'a> Analyzer<'a> {
             self.push_error_slice(content, "expected valid account name (e.g. `Assets:Cash`)");
         } else if self.dialect == Dialect::Zhang && content.starts_with('*') {
             self.push_error_slice(content, "expected posting account after `*` flag (`*` is not a comment in zhang)");
-        } else if let Ok((after, _)) = meta_key(content) {
-            if after.trim_start_matches([' ', '\t']).starts_with(':') {
-                let _ = self.parse_key_value(content);
-            } else {
-                self.push_error_slice(content, "expected posting, metadata (`key: value`), or comment");
-            }
         } else {
             self.push_error_slice(content, "expected posting, metadata (`key: value`), or comment");
         }

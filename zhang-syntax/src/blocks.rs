@@ -1,12 +1,13 @@
 //! Lossless line and top-level block slicing over ledger source text.
 //!
 //! Splitting input into logical lines (keeping valid multi-line quoted strings
-//! intact while respecting dialect comment positions, transaction `#` flags,
-//! account names containing `;`, and unterminated-quote recovery) and grouping
-//! indented continuations into top-level blocks lets the analyzer recover
-//! cleanly from syntax errors and lets the formatter pass broken blocks,
+//! intact while respecting dialect comment positions, transaction/posting `#`
+//! flags, account names containing `;`, and unterminated-quote recovery) and
+//! grouping indented continuations into top-level blocks lets the analyzer
+//! recover cleanly from syntax errors and lets the formatter pass broken blocks,
 //! comments, and blank lines through verbatim.
 
+use crate::analyze::directives::DatedKeyword;
 use crate::lex::{account_name_raw, date_hour_raw, date_only_raw, datetime_raw, transaction_flag_raw, Dialect};
 
 /// A single logical line slice in the source text, preserving exact byte ranges
@@ -84,15 +85,16 @@ impl Block<'_> {
     }
 }
 
-/// Stateful lossless logical-line splitter running in O(n) worst-case time.
+/// Stateful lossless logical-line splitter with O(n) unterminated-quote recovery.
 struct LineSplitter<'a> {
     source: &'a str,
     base_offset: usize,
     dialect: Dialect,
-    /// If an unterminated quote scan already reached EOF without finding any
-    /// unescaped `"`, cache the starting byte beyond which no closing `"` exists
-    /// so repeated `\"` lines stay strictly O(n).
-    no_unescaped_quote_from: Option<usize>,
+    /// Byte span `(from, before)` in which an earlier quote scan already proved
+    /// that any quote opened inside `[from, before)` runs through escaped quotes
+    /// and fails at `before` (either EOF or a later line's opening `"word"`).
+    /// Reusing this span keeps repeated `\"` lines strictly O(n).
+    unterminated_span: Option<(usize, usize)>,
 }
 
 impl<'a> LineSplitter<'a> {
@@ -101,7 +103,7 @@ impl<'a> LineSplitter<'a> {
             source,
             base_offset,
             dialect,
-            no_unescaped_quote_from: None,
+            unterminated_span: None,
         }
     }
 
@@ -128,15 +130,17 @@ impl<'a> LineSplitter<'a> {
             return self.physical_line(line_start, start_line_no);
         }
 
-        // Skip leading date + optional transaction flag (such as `#`) so a `#` flag
-        // before a multi-line quoted narration is never misclassified as a comment.
-        let mut i = self.skip_header_date_and_flag(line_start, first_non_space);
+        // Skip leading date + transaction flag (`#`) or indented posting flag (`#`)
+        // + account so `#` flags before multi-line strings are never treated as comments.
+        let mut i = self.skip_leading_flag_prefix(line_start, first_non_space);
+        let variadic_directive = is_variadic_bare_arg_directive(&self.source[first_non_space..]);
         let mut line_no = start_line_no;
         let mut in_quote = false;
         let mut quote_open_pos = 0usize;
         let mut escaped = false;
         let mut in_comment = false;
         let mut brace_depth = 0usize;
+        let mut cur_phys_line_start = line_start;
 
         while i < bytes.len() {
             let b = bytes[i];
@@ -151,15 +155,17 @@ impl<'a> LineSplitter<'a> {
             if in_quote {
                 if escaped {
                     escaped = false;
+                    if b == b'\n' {
+                        line_no += 1;
+                        cur_phys_line_start = i + 1;
+                    }
                     i += 1;
                 } else if b == b'\\' {
                     escaped = true;
                     i += 1;
                 } else if b == b'"' {
-                    // On a later physical line, a `"` immediately followed by a word char
-                    // (e.g. `"next"` or `"https://..."`) is the opening quote of another
-                    // string, meaning the earlier quote on `start_line_no` was unclosed.
                     if line_no > start_line_no && !is_valid_after_closing_quote(bytes, i + 1) {
+                        self.record_unterminated_span(quote_open_pos + 1, cur_phys_line_start);
                         return self.physical_line(line_start, start_line_no);
                     }
                     in_quote = false;
@@ -167,6 +173,7 @@ impl<'a> LineSplitter<'a> {
                 } else {
                     if b == b'\n' {
                         line_no += 1;
+                        cur_phys_line_start = i + 1;
                     }
                     i += 1;
                 }
@@ -184,7 +191,7 @@ impl<'a> LineSplitter<'a> {
 
             match b {
                 b'"' => {
-                    if self.no_unescaped_quote_from.is_some_and(|from| i + 1 >= from) {
+                    if self.is_known_unterminated(i) {
                         return self.physical_line(line_start, start_line_no);
                     }
                     in_quote = true;
@@ -200,7 +207,7 @@ impl<'a> LineSplitter<'a> {
                     i += 1;
                 }
                 b'\n' => return self.finish_line(line_start, start_line_no, i, line_no + 1),
-                _ if self.starts_inline_comment(line_start, i, brace_depth) => {
+                _ if self.starts_inline_comment(line_start, i, brace_depth, variadic_directive) => {
                     in_comment = true;
                     i += 1;
                 }
@@ -209,10 +216,7 @@ impl<'a> LineSplitter<'a> {
         }
 
         if in_quote {
-            self.no_unescaped_quote_from = Some(match self.no_unescaped_quote_from {
-                Some(prev) => prev.min(quote_open_pos + 1),
-                None => quote_open_pos + 1,
-            });
+            self.record_unterminated_span(quote_open_pos + 1, bytes.len());
             return self.physical_line(line_start, start_line_no);
         }
 
@@ -228,6 +232,16 @@ impl<'a> LineSplitter<'a> {
         (line, bytes.len(), line_no)
     }
 
+    fn is_known_unterminated(&self, quote_pos: usize) -> bool {
+        self.unterminated_span.is_some_and(|(from, before)| quote_pos >= from && quote_pos < before)
+    }
+
+    fn record_unterminated_span(&mut self, from: usize, before: usize) {
+        if from < before {
+            self.unterminated_span = Some((from, before));
+        }
+    }
+
     fn is_whole_line_comment(&self, line_start: usize, first_non_space: usize) -> bool {
         if first_non_space >= self.source.len() {
             return false;
@@ -239,22 +253,14 @@ impl<'a> LineSplitter<'a> {
         if first_non_space == line_start {
             return true;
         }
-        // Indented line starting with a posting flag (`* ` in both dialects, `# ` in beancount)
-        // followed by a real account name is a posting, not a whole-line comment.
-        let mut chars = rest.chars();
-        if let Some(first) = chars.next() {
-            if self.dialect.is_posting_flag_char(first) {
-                let after = chars.as_str();
-                if after.starts_with([' ', '\t']) && account_name_raw(after.trim_start_matches([' ', '\t'])).is_ok() {
-                    return false;
-                }
-            }
-        }
-        true
+        self.indented_posting_after_flag(first_non_space).is_none()
     }
 
-    fn skip_header_date_and_flag(&self, line_start: usize, first_non_space: usize) -> usize {
-        if first_non_space != line_start {
+    fn skip_leading_flag_prefix(&self, line_start: usize, first_non_space: usize) -> usize {
+        if first_non_space > line_start {
+            if let Some(after_posting_acct) = self.indented_posting_after_flag(first_non_space) {
+                return after_posting_acct;
+            }
             return line_start;
         }
         let line = &self.source[line_start..];
@@ -279,19 +285,43 @@ impl<'a> LineSplitter<'a> {
         after_date_pos
     }
 
+    /// If an indented line starts with a dialect-valid posting flag (`*` in both
+    /// dialects, `#` in beancount) followed by whitespace and a valid account name,
+    /// return the byte offset right after that account name.
+    fn indented_posting_after_flag(&self, first_non_space: usize) -> Option<usize> {
+        let rest = self.source.get(first_non_space..)?;
+        let mut chars = rest.chars();
+        let first = chars.next()?;
+        if !self.dialect.is_posting_flag_char(first) {
+            return None;
+        }
+        let after_flag = chars.as_str();
+        let ws_len = after_flag.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+        if ws_len == 0 {
+            return None;
+        }
+        let acct_start = &after_flag[ws_len..];
+        let (_, acct) = account_name_raw(acct_start).ok()?;
+        Some(first_non_space + first.len_utf8() + ws_len + acct.len())
+    }
+
     fn at_token_start(&self, line_start: usize, pos: usize) -> bool {
         pos == line_start || matches!(self.source.as_bytes()[pos - 1], b' ' | b'\t')
     }
 
-    fn starts_inline_comment(&self, line_start: usize, pos: usize, brace_depth: usize) -> bool {
+    fn starts_inline_comment(&self, line_start: usize, pos: usize, brace_depth: usize, variadic_directive: bool) -> bool {
         let bytes = self.source.as_bytes();
         let b = bytes[pos];
         let after_delim = pos == line_start || matches!(bytes[pos - 1], b' ' | b'\t' | b'"' | b'}' | b')');
         if b == b';' || (b == b'/' && bytes.get(pos + 1) == Some(&b'/')) {
             return after_delim;
         }
-        if b == b'#' && brace_depth == 0 && pos > line_start && matches!(bytes[pos - 1], b' ' | b'\t') {
-            return matches!(bytes.get(pos + 1), Some(b' ' | b'\t' | b'\r' | b'\n') | None);
+        if b == b'#' && brace_depth == 0 && after_delim {
+            let space_after = matches!(bytes.get(pos + 1), Some(b' ' | b'\t' | b'\r' | b'\n') | None);
+            // Outside `{...}` and after skipping header/posting flags, `#` starts a comment
+            // (or transaction/note `#tag` after which no valid quoted string can follow),
+            // except bare `#word` arguments on variadic `custom`/`plugin` directives.
+            return space_after || !variadic_directive;
         }
         false
     }
@@ -336,6 +366,21 @@ impl<'a> LineSplitter<'a> {
         };
         (line, next_pos, next_line_no)
     }
+}
+
+/// Whether `trimmed_line` is a `plugin` or `date custom` directive that accepts
+/// arbitrary bare `#word` arguments before a later quoted string.
+fn is_variadic_bare_arg_directive(trimmed_line: &str) -> bool {
+    if trimmed_line.starts_with("plugin") && trimmed_line[6..].starts_with([' ', '\t']) {
+        return true;
+    }
+    if let Some(after_date) = strip_date_shape_prefix(trimmed_line) {
+        let rest = after_date.trim_start_matches([' ', '\t']);
+        if let Some(after_custom) = rest.strip_prefix("custom") {
+            return after_custom.starts_with([' ', '\t']);
+        }
+    }
+    false
 }
 
 /// Characters that may legally appear immediately after a closing `"` in any
@@ -436,11 +481,6 @@ enum BodyMode {
 }
 
 /// Decide how indented lines following a top-level header attach to its block.
-///
-/// Any line starting with a date-like prefix (`YYYY-...`, even while the user is
-/// mid-edit on the date like `2026-04- * "Coffee"` or `2026-02-30 * ...`) keeps
-/// its indented postings attached so editing the header never causes cascading
-/// `unexpected indented line` diagnostics or drops posting highlighting.
 fn top_level_body_mode(line: &str, dialect: Dialect) -> BodyMode {
     if line.starts_with("plugin") && line[6..].starts_with([' ', '\t']) {
         return BodyMode::Metable;
@@ -484,22 +524,5 @@ pub(crate) fn starts_with_dated_keyword(rest: &str, dialect: Dialect) -> bool {
     if !after.is_empty() && !after.starts_with([' ', '\t']) {
         return false;
     }
-    matches!(
-        kw,
-        "open"
-            | "close"
-            | "note"
-            | "balance"
-            | "pad"
-            | "document"
-            | "price"
-            | "event"
-            | "query"
-            | "commodity"
-            | "custom"
-            | "budget"
-            | "budget-add"
-            | "budget-transfer"
-            | "budget-close"
-    )
+    DatedKeyword::parse(kw).is_some()
 }

@@ -71,3 +71,53 @@ fn every_valid_beancount_fixture_has_zero_syntax_diagnostics_and_preserves_ast_a
 
     assert!(checked >= 20, "expected to verify >= 20 real beancount fixtures, only checked {checked}");
 }
+
+#[test]
+fn backend_rejected_beancount_inputs_produce_syntax_diagnostics() {
+    let invalid_cases = [
+        "2026-04-12 09:30 open Assets:Bank\n",
+        "2026-04-12 open Assets:Bank\n  at: 2026-04-12 09:30\n",
+        "2026-02-30 open Assets:Bank\n",
+        "2026-04-12 balance Assets:Bank 100 USD with pad Equity:Opening\n",
+        "2026-04-12 budget Food USD\n",
+        "2026-04-12 open Assets:Broker AAPL \"UNKNOWN\"\n",
+        "option \"title\" \"\\uZZZZ\"\n",
+        "option \"title\" \"\\u中文\"\n",
+        "option \"title\" \"unterminated\n",
+        "2026-04-12 * \"Empty txn\"\n",
+        "2026-04-12 * \"Missing comm\"\n  Expenses:Food 10\n",
+        "2026-04-12 * \"Bad cost\"\n  Assets:Broker 1 AAPL {,}\n",
+        "2026-04-12 * \"Compound total\"\n  Assets:Broker 1 AAPL {{10 # 2 USD}}\n",
+        "2026-04-12 * \"Div zero\"\n  Expenses:Food (10 / 0) USD\n",
+        "2026-04-12 open Assets:Bank\n  ratio: 1/0\n",
+    ];
+
+    for input in invalid_cases {
+        assert!(parse(input, None).is_err(), "expected beancount backend to reject: {input:?}");
+        let diags = diagnostics(input, Dialect::Beancount);
+        assert!(!diags.is_empty(), "zhang-syntax missed error on backend-rejected beancount input: {input:?}");
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().and_then(Path::parent).expect("workspace root");
+    let mut files = Vec::new();
+    collect_beancount_files(&manifest_dir.join("tests"), &mut files);
+    collect_beancount_files(&root.join("examples"), &mut files);
+    collect_beancount_files(&root.join("integration-tests"), &mut files);
+    for path in files {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Err(err) = parse(&content, None) {
+            if err.message.contains("number out of range") {
+                continue;
+            }
+            let diags = diagnostics(&content, Dialect::Beancount);
+            assert!(
+                !diags.is_empty(),
+                "zhang-syntax missed diagnostic on malformed beancount fixture {} (backend: {err})",
+                path.display()
+            );
+        }
+    }
+}

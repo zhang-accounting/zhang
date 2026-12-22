@@ -72,6 +72,11 @@ fn reports_invalid_dates_escapes_div_zero_and_cost_errors() {
     let d_meta_div = diagnostics("2026-04-12 open Assets:Bank\n  ratio: 1/0\n", Dialect::Zhang);
     assert_eq!(d_meta_div.len(), 1, "{d_meta_div:?}");
     assert!(d_meta_div[0].message.contains("division by zero"));
+
+    // Bare datetime metadata (`2026-04-12 09:30`) is rejected by the backend because space ends a bare value.
+    let d_meta_dt = diagnostics("2026-04-12 open Assets:Bank\n  at: 2026-04-12 09:30\n", Dialect::Zhang);
+    assert_eq!(d_meta_dt.len(), 1, "{d_meta_dt:?}");
+    assert_eq!(d_meta_dt[0].line, 2);
 }
 
 #[test]

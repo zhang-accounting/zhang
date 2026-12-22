@@ -92,7 +92,7 @@ fn passes_broken_blocks_through_verbatim_while_formatting_valid_neighbors() {
 
 #[test]
 fn preserves_multiline_strings_after_hash_flag_and_semicolon_account_and_quoted_time() {
-    // M1-A: `#` transaction flag before a multi-line narration containing blank spaces and an `open` line.
+    // `#` transaction flag before a multi-line narration containing blank spaces and an `open` line.
     let hash_multiline = "2026-04-12 # \"a\nb\n   \n2026-04-13   open   Assets:X\nc\"\n  Assets:Bank 1 CNY\n";
     let res_a = analyze(hash_multiline, Dialect::Zhang);
     assert!(res_a.diagnostics.is_empty(), "{:?}", res_a.diagnostics);
@@ -103,7 +103,7 @@ fn preserves_multiline_strings_after_hash_flag_and_semicolon_account_and_quoted_
     );
     assert_eq!(fmt_a, format(&fmt_a, Dialect::Zhang, FormatOptions::default()));
 
-    // M1-B: account name containing `;` before a multi-line string.
+    // Account name containing `;` before a multi-line string.
     let semi_acct = "2026-04-12   note   Assets:A;b   \"line1\n   \nline2\"\n";
     let res_b = analyze(semi_acct, Dialect::Zhang);
     assert!(res_b.diagnostics.is_empty(), "{:?}", res_b.diagnostics);
@@ -111,7 +111,7 @@ fn preserves_multiline_strings_after_hash_flag_and_semicolon_account_and_quoted_
     assert_eq!(fmt_b, "2026-04-12 note Assets:A;b \"line1\n   \nline2\"\n");
     assert_eq!(fmt_b, format(&fmt_b, Dialect::Zhang, FormatOptions::default()));
 
-    // M1-C: beancount trailing quoted `"time": "10:00"` at posting indent stays at 2 spaces.
+    // Beancount trailing quoted `"time": "10:00"` at posting indent stays at 2 spaces.
     let quoted_time = "\
 2026-04-12 * \"Coffee\"
   Expenses:Food 10 USD
@@ -126,6 +126,41 @@ fn preserves_multiline_strings_after_hash_flag_and_semicolon_account_and_quoted_
         "quoted trailing time key was wrongly indented:\n{fmt_c}"
     );
     assert_eq!(fmt_c, format(&fmt_c, Dialect::Beancount, FormatOptions::default()));
+
+    // Beancount `#` posting flag with a multi-line lot label inside `{...}`.
+    let bean_hash_lot = "2026-04-12 * \"Buy\"\n  # Assets:Broker 1 AAPL {\"lot\n   \n2026-04-13   open   Assets:X\nend\"}\n  Assets:Cash -100 USD\n";
+    let res_d = analyze(bean_hash_lot, Dialect::Beancount);
+    assert!(res_d.diagnostics.is_empty(), "{:?}", res_d.diagnostics);
+    let fmt_d = format(bean_hash_lot, Dialect::Beancount, FormatOptions::default());
+    assert!(
+        fmt_d.contains("{\"lot\n   \n2026-04-13   open   Assets:X\nend\"}"),
+        "beancount # flag multi-line lot label was altered:\n{fmt_d}"
+    );
+    assert_eq!(fmt_d, format(&fmt_d, Dialect::Beancount, FormatOptions::default()));
+
+    // Multi-line string followed on its closing line by a `#word` comment containing an odd quote.
+    let hash_word_comment = "option \"title\" \"line1\nline2\" #note with \"odd quote\n2026-04-12   open   Assets:Bank\n";
+    let res_e = analyze(hash_word_comment, Dialect::Zhang);
+    assert!(res_e.diagnostics.is_empty(), "{:?}", res_e.diagnostics);
+    let fmt_e = format(hash_word_comment, Dialect::Zhang, FormatOptions::default());
+    assert_eq!(
+        fmt_e,
+        "option \"title\" \"line1\nline2\"  #note with \"odd quote\n2026-04-12 open Assets:Bank\n"
+    );
+    assert_eq!(fmt_e, format(&fmt_e, Dialect::Zhang, FormatOptions::default()));
+}
+
+#[test]
+fn format_range_tracks_line_numbers_across_escaped_newlines_in_strings() {
+    // Line 1..2: option with `\<newline>` inside the quoted string.
+    // Line 3: first open (must stay unformatted).
+    // Line 4: second open (target of format_range(4, 4)).
+    let input = "option \"title\" \"a\\\nb\"\n2026-01-01   open   Assets:A\n2026-01-02   open   Assets:B\n";
+    let formatted = format_range(input, Dialect::Zhang, 4, 4, FormatOptions::default());
+    assert_eq!(
+        formatted,
+        "option \"title\" \"a\\\nb\"\n2026-01-01   open   Assets:A\n2026-01-02 open Assets:B\n"
+    );
 }
 
 #[test]
@@ -205,14 +240,19 @@ fn formats_2000_lines_with_bare_numeric_and_date_meta_under_5ms_in_release() {
 
 #[test]
 fn repeated_unterminated_escaped_quotes_scale_linearly() {
-    let mut input = String::with_capacity(16_000);
-    for _ in 0..4_000 {
-        input.push_str("\"\\\n");
+    let mut eof_case = String::with_capacity(24_000);
+    for _ in 0..8_000 {
+        eof_case.push_str("\\\"\n");
     }
-    let t0 = Instant::now();
-    let res = analyze(&input, Dialect::Zhang);
-    let elapsed = t0.elapsed();
-    assert!(!res.diagnostics.is_empty());
+    let mut word_case = eof_case.clone();
+    word_case.push_str("\"word\"\n");
+
     let limit_ms = if cfg!(debug_assertions) { 500 } else { 50 };
-    assert!(elapsed.as_millis() < limit_ms, "escaped quote lines took {:?}", elapsed);
+    for input in [&eof_case, &word_case] {
+        let t0 = Instant::now();
+        let res = analyze(input, Dialect::Zhang);
+        let elapsed = t0.elapsed();
+        assert!(!res.diagnostics.is_empty());
+        assert!(elapsed.as_millis() < limit_ms, "escaped quote lines took {:?}", elapsed);
+    }
 }

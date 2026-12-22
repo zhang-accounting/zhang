@@ -5,13 +5,13 @@ use nom::combinator::recognize;
 
 use super::{Analyzer, DirectivePart, ParsedBlock, ParsedDirective, ParsedMetaLine, Reported};
 use crate::blocks::Block;
-use crate::lex::{account_name_raw, booking_method_raw, commodity_name_raw, date_raw, meta_key, unquote_string_raw, Dialect};
+use crate::lex::{account_name_raw, booking_method_raw, commodity_name_raw, date_only_raw, is_valid_date_str, meta_key, unquote_string_raw, Dialect};
 use crate::string::quoted_string_raw;
 use crate::tokens::TokenKind;
 
 /// All dated directive keywords recognized by zhang and beancount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DatedKeyword {
+pub(crate) enum DatedKeyword {
     Open,
     Close,
     Note,
@@ -30,7 +30,7 @@ enum DatedKeyword {
 }
 
 impl DatedKeyword {
-    fn parse(word: &str) -> Option<Self> {
+    pub(crate) fn parse(word: &str) -> Option<Self> {
         match word {
             "open" => Some(Self::Open),
             "close" => Some(Self::Close),
@@ -723,8 +723,8 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        if let Ok((after, date_str)) = date_raw(self.dialect, i) {
-            if is_bare_end(after) {
+        if let Ok((after, date_str)) = date_only_raw(i) {
+            if is_valid_date_str(date_str) && is_bare_end(after) {
                 self.emit_slice(date_str, TokenKind::Date);
                 return Ok((after, date_str));
             }
