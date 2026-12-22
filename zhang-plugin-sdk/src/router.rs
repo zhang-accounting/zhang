@@ -30,8 +30,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 pub use zhang_shared::plugin_abi::{
-    Encoding as BodyEncoding, LedgerInfo, MetaWrite, OpenWrite, PostingWrite, PriceWrite, QueryParam as Param, Request, Response, TransactionWrite, UnitWrite,
-    WriteBatch, WriteCommitted, WriteDirective, WriteKind, WritePreview, WritePreviewEntry,
+    Encoding as BodyEncoding, LedgerInfo, MetaWrite, OpenWrite, PostingWrite, PriceWrite, QueryParam as Param, Request, Response, TransactionDeleteWrite,
+    TransactionEditWrite, TransactionWrite, UnitWrite, WriteBatch, WriteCommitted, WriteDirective, WriteKind, WritePreview, WritePreviewEntry,
 };
 
 use crate::abi;
@@ -346,7 +346,10 @@ mod test {
 mod write_test {
     use serde_json::json;
 
-    use super::{batch, MetaWrite, OpenWrite, PostingWrite, PriceWrite, TransactionWrite, UnitWrite, WriteDirective, WritePreview};
+    use super::{
+        batch, MetaWrite, OpenWrite, PostingWrite, PriceWrite, TransactionDeleteWrite, TransactionEditWrite, TransactionWrite, UnitWrite, WriteDirective,
+        WriteKind, WritePreview,
+    };
     use crate::error::{host_result, HostErrorKind};
 
     #[test]
@@ -439,6 +442,48 @@ mod write_test {
                 .unwrap_err()
                 .kind,
             HostErrorKind::Io
+        );
+    }
+
+    #[test]
+    fn should_encode_transaction_edit_and_delete_in_snake_case() {
+        assert_eq!(serde_json::to_value(WriteKind::TransactionEdit).unwrap(), json!("transaction_edit"));
+        assert_eq!(serde_json::to_value(WriteKind::TransactionDelete).unwrap(), json!("transaction_delete"));
+        assert_eq!(serde_json::to_value(WriteKind::Transaction).unwrap(), json!("transaction"));
+        assert_eq!(serde_json::to_value(WriteKind::Open).unwrap(), json!("open"));
+        assert_eq!(serde_json::to_value(WriteKind::Price).unwrap(), json!("price"));
+
+        let edit = vec![WriteDirective::TransactionEdit(TransactionEditWrite {
+            id: "00000000-0000-0000-0000-000000000001".into(),
+            version: "a".repeat(64),
+            datetime: "2026-10-13".into(),
+            payee: Some("Blue Bottle".into()),
+            postings: vec![PostingWrite {
+                account: "Assets:Cash".into(),
+                flag: Some("!".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })];
+        let encoded: serde_json::Value = serde_json::from_slice(&batch(&edit, Some("tok")).unwrap()).unwrap();
+        assert_eq!(encoded["directives"][0]["kind"], "transaction_edit");
+        assert_eq!(encoded["directives"][0]["id"], "00000000-0000-0000-0000-000000000001");
+        assert_eq!(encoded["directives"][0]["postings"][0]["flag"], "!");
+
+        let delete = vec![WriteDirective::TransactionDelete(TransactionDeleteWrite {
+            id: "00000000-0000-0000-0000-000000000001".into(),
+            version: "b".repeat(64),
+        })];
+        let encoded: serde_json::Value = serde_json::from_slice(&batch(&delete, None).unwrap()).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "directives": [{
+                    "kind": "transaction_delete",
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "version": "b".repeat(64),
+                }]
+            })
         );
     }
 }

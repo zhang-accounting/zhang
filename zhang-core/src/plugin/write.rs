@@ -160,6 +160,15 @@ pub fn batch_kinds(batch: &WriteBatch) -> Result<Vec<WriteKind>, HostError> {
         }
         kinds.push(kind);
     }
+    if kinds.len() > 1
+        && kinds
+            .iter()
+            .any(|kind| matches!(kind, WriteKind::TransactionEdit | WriteKind::TransactionDelete))
+    {
+        return Err(invalid(
+            "a transaction_edit or transaction_delete directive must be the only directive in its batch".to_owned(),
+        ));
+    }
     Ok(kinds)
 }
 
@@ -322,6 +331,8 @@ mod test {
                 bytes: 0,
                 entries: batch.directives.len(),
                 generation: 8,
+                id: None,
+                version: None,
             })
         }
     }
@@ -377,6 +388,45 @@ mod test {
             preview(Some(&prices), &batch(json!([{"kind": "price", "currency": "JPY", "amount": "0.0475"}])))["Ok"]["file"],
             "writer:1"
         );
+        // transaction_edit and transaction_delete are granted and checked orthogonally
+        let edits = call(&[WriteKind::TransactionEdit], &[WriteKind::TransactionEdit]);
+        assert_eq!(preview(Some(&edits), &batch(json!([{"kind": "transaction_edit"}])))["Ok"]["file"], "writer:1");
+        let deletes = call(&[WriteKind::TransactionDelete], &[WriteKind::TransactionDelete]);
+        assert_eq!(
+            preview(Some(&deletes), &batch(json!([{"kind": "transaction_delete"}])))["Ok"]["file"],
+            "writer:1"
+        );
+    }
+
+    #[test]
+    fn transaction_grant_does_not_imply_edit_or_delete_and_edit_delete_are_single_directive_batches() {
+        let all = WriteKind::ALL;
+        // granting `transaction` alone never grants `transaction_edit` or `transaction_delete`
+        let tx_only = call(&all, &[WriteKind::Transaction]);
+        let (kind, message) = error(preview(Some(&tx_only), &batch(json!([{"kind": "transaction_edit"}]))));
+        assert_eq!(kind, "denied");
+        assert!(message.contains("allowed_writes: \"transaction_edit\""), "{message}");
+        let (kind, message) = error(preview(Some(&tx_only), &batch(json!([{"kind": "transaction_delete"}]))));
+        assert_eq!(kind, "denied");
+        assert!(message.contains("allowed_writes: \"transaction_delete\""), "{message}");
+
+        // granting `transaction_edit` alone never grants `transaction_delete`
+        let edit_only = call(&all, &[WriteKind::TransactionEdit]);
+        let (kind, message) = error(preview(Some(&edit_only), &batch(json!([{"kind": "transaction_delete"}]))));
+        assert_eq!(kind, "denied");
+        assert!(message.contains("allowed_writes: \"transaction_delete\""), "{message}");
+
+        // edit and delete cannot be mixed with other directives in one batch
+        let full = call(&all, &all);
+        for mixed in [
+            json!([{"kind": "transaction_edit"}, {"kind": "open"}]),
+            json!([{"kind": "transaction_delete"}, {"kind": "transaction_delete"}]),
+            json!([{"kind": "transaction"}, {"kind": "transaction_delete"}]),
+        ] {
+            let (kind, message) = error(preview(Some(&full), &batch(mixed)));
+            assert_eq!(kind, "invalid");
+            assert!(message.contains("must be the only directive in its batch"), "{message}");
+        }
     }
 
     #[test]
@@ -464,7 +514,7 @@ mod test {
         assert_eq!(invalid(json!([{"kind": 1}])), "directives[0].kind is 1, not a string");
         assert_eq!(
             invalid(json!([{"kind": "balance"}])),
-            "directives[0] has the kind \"balance\", which is not one of transaction, open, price"
+            "directives[0] has the kind \"balance\", which is not one of transaction, open, price, transaction_edit, transaction_delete"
         );
         assert_eq!(
             invalid(json!([{"kind": "transaction", "postings": [{"account": "a"}, {"account": "b", "unit": {"number": 4.5, "commodity": "USD"}}]}])),

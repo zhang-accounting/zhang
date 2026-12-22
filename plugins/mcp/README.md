@@ -1,8 +1,9 @@
 # zhang-mcp
 
 An [MCP](https://modelcontextprotocol.io/) server for a zhang ledger, as one Lua script: `mcp.lua`. It gives an AI
-assistant (Claude Code, Claude.ai, the MCP Inspector, any Streamable HTTP client) twelve read tools over the queries
-the app runs, and, when you turn writes on, four tools that record transactions, account opens and commodity prices.
+assistant read tools over the queries the app runs (including `get_transaction` for lossless editable details) and,
+when you grant write capabilities, tools to append transactions, account opens and commodity prices, and optionally
+edit or delete existing transactions in place.
 It runs inside zhang's Lua plugin runtime: nothing to build, nothing to install.
 
 ## Install
@@ -28,6 +29,9 @@ plugin "zhang:mcp"
   allowed_writes: "transaction"
   allowed_writes: "open"
   allowed_writes: "price"
+  ; Optional, granted independently:
+  ; allowed_writes: "transaction_edit"
+  ; allowed_writes: "transaction_delete"
 ```
 
 The bundled copy is this file as it was when your zhang was built (`include_bytes!` in
@@ -66,7 +70,7 @@ To upgrade `zhang-mcp` independently (without rebuilding or restarting Zhang) or
 
 - **`.lua`-only upgrade**: new or updated read tools, BQL queries, argument validation, output shaping, tool
   descriptions/instructions, MCP protocol revisions, and new write tools reusing existing write kinds (`transaction`,
-  `open`, `price`).
+  `open`, `price`, `transaction_edit`, `transaction_delete`).
 - **Requires upgrading Zhang core**: new `WriteKind` directive types, new built-in queries or BQL functions, new
   `zhang.*` host functions, or HTTP header forwarding changes.
 

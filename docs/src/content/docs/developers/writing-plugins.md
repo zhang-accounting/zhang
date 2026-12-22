@@ -570,9 +570,9 @@ The host functions of this page are the `zhang` table (`zhang.query`, `zhang.que
 
 ## Writes
 
-A router may append transactions, `open`s and `price`s to the ledger, in two steps, when two switches are on: the plugin
+A router may append transactions, `open`s and `price`s — or edit and delete existing transactions in place — in two steps, when two switches are on: the plugin
 **declares** the kinds it writes (`writes:` in `plugin!`, the `capabilities` export), and the ledger owner **grants**
-them on the `plugin` directive with [`allowed_writes`](/reference/directives/plugin/#capabilities). Without the
+them independently on the `plugin` directive with [`allowed_writes`](/reference/directives/plugin/#capabilities). Without the
 declaration the write functions answer `unavailable`; without the grant, or for a kind not granted, `denied`.
 
 ```rust
@@ -605,12 +605,19 @@ fn route(request: Request) -> Result<Response, Error> {
 }
 ```
 
-1. **Preview.** `write_preview` takes a batch of up to 50 directives, each a `transaction` exactly as
-   `POST /api/transactions` takes one (without an `idempotency-key` meta, the one that API writes its
-   `Idempotency-Key` header under), an `open` (`date`, `account`, `commodities`, `booking_method`, `metas`), or a
-   `price` (`PriceWrite`: `date`, `currency`, positive decimal string `amount`, optional `quote_currency` defaulting
-   to the ledger's `operating_currency`, and `metas`).
-   Zhang validates them in order, an `open` earlier in the batch counting for the transactions after it, with the
+1. **Preview.** `write_preview` takes either a batch of up to 50 append directives (`transaction`, `open`, `price`) or
+   a single in-place directive (`transaction_edit` / `TransactionEditWrite` or `transaction_delete` /
+   `TransactionDeleteWrite`; mixing edit/delete with other directives in one batch is refused as `invalid`). Each
+   `transaction` is read as `POST /api/transactions` reads one (without an `idempotency-key` meta, which that API
+   writes its `Idempotency-Key` header under); each `open` takes `date`, `account`, `commodities`, `booking_method`,
+   `metas`; each `price` (`PriceWrite`) takes `date`, `currency`, positive decimal string `amount`, optional
+   `quote_currency` defaulting to `operating_currency`, and `metas`. Both `transaction_edit` and `transaction_delete`
+   require the target transaction's UUID `id` and 64-char lowercase hex `version` (checked against the current source
+   text and tombstones), refuse plugin-synthesized and `pad`/`balance` padding transactions, and return `id` and
+   `original_text` in the preview entry (plus `edit_drops_text` for edits; on edits, an existing `idempotency-key` may
+   be preserved unchanged, omitted optional fields keep their original values while explicit `null` clears them, and
+   `Ledger::check_transaction_with` checks the edited transaction in place).
+   Zhang validates append batches in order, an `open` earlier in the batch counting for the transactions after it, with the
    checks of `POST /api/transactions/preview`: for each entry, the text as the ledger's format writes it (the one a
    commit appends, byte for byte), the file it goes to by the `directive_output_path` option, the fields refused
    (`field_errors`), what the transaction is unbalanced by, and the errors the ledger would report, such as
@@ -779,3 +786,4 @@ Where they work:
 | the `Analyzer` type (`manifest`, `analyze`), `zhang_convert`, analyzers in Lua, `zhang.max_memory` | 0.3.0 |
 | `WriteKind::Price` (`allowed_writes: "price"`, `PriceWrite`) | 0.3.1 |
 | `zhang.host_version`, `zhang.supported_writes` | 0.3.2 |
+| `WriteKind::TransactionEdit` (`"transaction_edit"`), `WriteKind::TransactionDelete` (`"transaction_delete"`), `journals.transaction` builtin, `#transactions.version` / `#entries.version` | 0.3.3 |

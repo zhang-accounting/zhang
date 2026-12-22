@@ -90,7 +90,7 @@ plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/z
 |---|---|---|
 | `allowed_hosts` | 向这些主机发送 HTTP 请求，限于服务器允许的主机。多个主机就重复这个键。 | 不能访问网络 |
 | `allowed_paths` | 以只读方式访问账本中的这些文件和目录。多个就重复这个键。 | 不能访问文件 |
-| `allowed_writes` | 通过 router 插件的预览和提交，向账本追加这些种类的指令：`"transaction"`、`"open"` 或 `"price"`。需要多种就重复这个键。仅在服务器允许写入时（`ZHANG_PLUGINS=write`）生效。 | 不能写入 |
+| `allowed_writes` | 通过 router 插件的预览和提交，对账本执行这些种类的写入：`"transaction"`、`"open"`、`"price"`、`"transaction_edit"` 或 `"transaction_delete"`。各类权限正交独立，需要多种就重复这个键。仅在服务器允许写入时（`ZHANG_PLUGINS=write`）生效。 | 不能写入 |
 | `timeout` | 对插件的一次调用最多可以运行多久，不超过服务器允许的时长。 | 60 秒，不超过服务器的限制（未设置时为 30 秒） |
 | `seed` | 不授予任何东西。任意文本，混入插件生成随机值所用的种子。 | 无 |
 | `stage` | 插件在加载账本时运行的阶段：`"booked"`，在张记账完成记账之后；或 `"raw"`，在记账之前。 | `"booked"` |
@@ -109,10 +109,10 @@ plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/z
 同时获得 `allowed_paths` 和 `allowed_hosts` 的插件，可以把它读到的内容发送到你的机器之外。插件本来就会收到整个账本，所以只有对你在这两方面都信任的插件，才同时授予文件和主机。
 :::
 
-**`allowed_writes`**：每个值是插件可以追加的一种指令：`"transaction"`、`"open"` 或 `"price"`。它只对声明了自己会写入该种类的插件生效（插件的 `capabilities` 导出；Lua 脚本的 `writes` 表），并且只在插件作为 router 处理请求时生效。插件先预览一批指令，张记账用与 `POST /api/transactions/preview` 完全相同的方式校验它们，按 `POST /api/transactions` 的方式写入由 `directive_output_path` 选项选定的文件；然后插件用预览给出的令牌提交同一批指令。其他值会报告为 [`ParseInvalidMeta`](/zh-cn/reference/error-codes/#parseinvalidmeta)，并且不授予任何东西。宿主函数见[写入](/zh-cn/developers/writing-plugins/#写入)；每个插件申请的（`writes_requested`）和被授予的（`writes_granted`）写入种类见 `GET /api/plugins`。
+**`allowed_writes`**：每个值是插件可以执行的一种写入：`"transaction"`、`"open"`、`"price"`、`"transaction_edit"` 或 `"transaction_delete"`。各类权限完全正交独立（授予 `"transaction"` 绝不会自动授予 `"transaction_edit"` 或 `"transaction_delete"`）。它只对声明了自己会写入该种类的插件生效（插件的 `capabilities` 导出；Lua 脚本的 `writes` 表），并且只在插件作为 router 处理请求时生效。追加类指令与 `POST /api/transactions/preview` 同样校验并写入 `directive_output_path` 选定的文件；`"transaction_edit"` 与 `"transaction_delete"` 须为单条指令批次，按 `id` 和 `version` 受乐观锁与 tombstone 保护地原地改删账本文件中的交易。其他值会报告为 [`ParseInvalidMeta`](/zh-cn/reference/error-codes/#parseinvalidmeta)，并且不授予任何东西。宿主函数见[写入](/zh-cn/developers/writing-plugins/#写入)；每个插件申请的（`writes_requested`）和被授予的（`writes_granted`）写入种类见 `GET /api/plugins`。
 
 :::danger[写入]
-获得 `allowed_writes` 的插件可以往你的账本里添加条目。它不能修改或删除任何内容。行为良好的插件会在提交之前把每个条目展示给你，但张记账无法检查它是否这样做了：预览令牌只阻止在预览之后已经变化的账本上提交，而插件可以在一个请求里预览并提交。只对你信任的插件授予它。
+获得 `allowed_writes` 的插件可以按授予的种类修改你的账本（`"transaction"`/`"open"`/`"price"` 仅追加，`"transaction_edit"`/`"transaction_delete"` 支持原地改删）。行为良好的插件会在提交之前把改动展示给你，但张记账无法检查它是否这样做了：预览令牌只阻止在预览之后已经变化的账本上提交，而插件可以在一个请求里预览并提交。请按最小权限原则仅对你信任的插件授予所需种类。
 :::
 
 **`timeout`**：整数秒（`"90"`），或者带单位 `ms`、`s`、`m` 或 `h` 的整数（`"500ms"`、`"30s"`、`"2m"`）。它必须大于零，且不超过一天。无效的值会报告为 [`ParseInvalidMeta`](/zh-cn/reference/error-codes/#parseinvalidmeta)，插件使用默认值。如果一个键重复出现，以它的最后一个值为准。
