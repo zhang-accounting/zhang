@@ -466,6 +466,17 @@ test('dialect comment prefixes (# and beancount *) preserve errors without miscl
   assert.equal(mapServerErrorsToDiagnostics([errBal], `${balanceLine} # inline\n`, (e) => e.error_type, 'Ledger', true, 'zhang').length, 1);
   assert.equal(mapServerErrorsToDiagnostics([errBal], `${balanceLine} * inline\n`, (e) => e.error_type, 'Ledger', true, 'beancount').length, 1);
 
+  // Non-transaction directives (e.g. balance/note/close/pad) cannot have postings, so indented `#`/`*`
+  // comments whose body starts with an account name must still be treated as comments in beancount.
+  assert.equal(
+    mapServerErrorsToDiagnostics([errBal], `${balanceLine}\n  # Assets:Cash recounted by hand\n`, (e) => e.error_type, 'Ledger', true, 'beancount').length,
+    1,
+  );
+  assert.equal(
+    mapServerErrorsToDiagnostics([errBal], `${balanceLine}\n  * Assets:Cash recounted by hand\n`, (e) => e.error_type, 'Ledger', true, 'beancount').length,
+    1,
+  );
+
   // Guard: indented `# Assets:...` (beancount posting flag) and `* Assets:...` (both dialects) are real postings, not comments.
   const incompleteMetro = '2026-04-11 * "Metro" "Commute"\n  Expenses:Transit 100.00 CNY';
   const errIncomplete: LedgerError = {

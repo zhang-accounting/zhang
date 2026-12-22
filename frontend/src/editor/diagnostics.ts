@@ -89,6 +89,36 @@ function lineTextAt(docText: string, doc: DiagnosticDoc, lineNumber: number): st
  */
 const INDENTED_FLAGGED_POSTING_RE = /^[#*][ \t]+(?:Assets|Liabilities|Equity|Income|Expenses)(?::[^":(), \t\n\r]+)+/;
 
+const DATED_DIRECTIVE_KEYWORDS = new Set([
+  'open',
+  'close',
+  'note',
+  'balance',
+  'pad',
+  'document',
+  'price',
+  'event',
+  'query',
+  'commodity',
+  'custom',
+  'budget',
+  'budget-add',
+  'budget-transfer',
+  'budget-close',
+]);
+
+const DATE_PREFIX_RE = /^\d{4}-\d{1,2}-\d{1,2}(?:[ \t]+\d{1,2}:\d{2}(?::\d{2})?)?[ \t]+/;
+
+/** Whether `firstLine` begins a transaction header (the only top-level entry that can take postings). */
+function isTransactionHeader(firstLine: string): boolean {
+  const match = DATE_PREFIX_RE.exec(firstLine);
+  if (!match) return false;
+  const rest = firstLine.slice(match[0].length);
+  const wordEnd = rest.search(/[ \t]/);
+  const word = wordEnd === -1 ? rest : rest.slice(0, wordEnd);
+  return word.length > 0 && !DATED_DIRECTIVE_KEYWORDS.has(word);
+}
+
 function matchesLineEndOrComment(actualLine: string, expectedLine: string, dialect: LedgerDialect): boolean {
   if (actualLine === expectedLine) return true;
   if (!actualLine.startsWith(expectedLine)) return false;
@@ -110,20 +140,20 @@ function matchesLineEndOrComment(actualLine: string, expectedLine: string, diale
  * Whether an indented non-blank line (`trimmed`) is a whole-line comment in `dialect`, matching
  * `Dialect::comment_prefix` + `indented_posting_after_flag` in `zhang-syntax`:
  * - `;` and `//` are always comments.
- * - `#` is always a comment in `zhang`, and a comment in `beancount` unless followed by whitespace
- *   and an account name (a `#`-flagged posting).
- * - `*` is a comment only in `beancount` unless followed by whitespace and an account name (a
- *   `*`-flagged posting).
+ * - `#` is always a comment in `zhang`, and a comment in `beancount` unless inside a transaction
+ *   and followed by whitespace and an account name (a `#`-flagged posting).
+ * - `*` is a comment only in `beancount` unless inside a transaction and followed by whitespace
+ *   and an account name (a `*`-flagged posting).
  */
-function isIndentedCommentLine(trimmed: string, dialect: LedgerDialect): boolean {
+function isIndentedCommentLine(trimmed: string, dialect: LedgerDialect, isTransaction: boolean): boolean {
   if (trimmed.startsWith(';') || trimmed.startsWith('//')) {
     return true;
   }
   if (trimmed.startsWith('#')) {
-    return dialect === 'zhang' || !INDENTED_FLAGGED_POSTING_RE.test(trimmed);
+    return dialect === 'zhang' || !isTransaction || !INDENTED_FLAGGED_POSTING_RE.test(trimmed);
   }
   if (dialect === 'beancount' && trimmed.startsWith('*')) {
-    return !INDENTED_FLAGGED_POSTING_RE.test(trimmed);
+    return !isTransaction || !INDENTED_FLAGGED_POSTING_RE.test(trimmed);
   }
   return false;
 }
@@ -133,7 +163,7 @@ function isIndentedCommentLine(trimmed: string, dialect: LedgerDialect): boolean
  * continue immediately after `startLine`, meaning the directive in `docText` extends past the
  * matched `source` block.
  */
-function hasDirectiveContinuationBody(docText: string, doc: DiagnosticDoc, startLine: number, dialect: LedgerDialect): boolean {
+function hasDirectiveContinuationBody(docText: string, doc: DiagnosticDoc, startLine: number, dialect: LedgerDialect, isTransaction: boolean): boolean {
   for (let lineNum = startLine; lineNum <= doc.lines; lineNum++) {
     const line = lineTextAt(docText, doc, lineNum);
     if (line.length === 0 || (line[0] !== ' ' && line[0] !== '\t')) {
@@ -143,7 +173,10 @@ function hasDirectiveContinuationBody(docText: string, doc: DiagnosticDoc, start
     if (trimmed === '') {
       return false;
     }
-    if (isIndentedCommentLine(trimmed, dialect)) {
+    if (isIndentedCommentLine(trimmed, dialect, isTransaction)) {
+      if (!isTransaction) {
+        return false;
+      }
       continue;
     }
     return true;
@@ -164,12 +197,13 @@ function matchesSourceAtLine(
   }
   const firstLine = lineTextAt(docText, doc, lineNumber);
   const colOffset = column > 1 ? Math.min(column - 1, firstLine.length) : 0;
+  const isTransaction = isTransactionHeader(sourceLines[0]);
 
   if (sourceLines.length === 1) {
     if (!matchesLineEndOrComment(firstLine.slice(colOffset), sourceLines[0], dialect)) {
       return false;
     }
-    return column > 1 || !hasDirectiveContinuationBody(docText, doc, lineNumber + 1, dialect);
+    return column > 1 || !hasDirectiveContinuationBody(docText, doc, lineNumber + 1, dialect, isTransaction);
   }
 
   if (firstLine.slice(colOffset) !== sourceLines[0]) {
@@ -184,7 +218,7 @@ function matchesSourceAtLine(
   if (!matchesLineEndOrComment(lastLine, sourceLines[sourceLines.length - 1], dialect)) {
     return false;
   }
-  return column > 1 || !hasDirectiveContinuationBody(docText, doc, lineNumber + sourceLines.length, dialect);
+  return column > 1 || !hasDirectiveContinuationBody(docText, doc, lineNumber + sourceLines.length, dialect, isTransaction);
 }
 
 /**
