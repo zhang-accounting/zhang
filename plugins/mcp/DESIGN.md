@@ -156,8 +156,8 @@ failure so non-local backends without file watchers refresh their snapshot), sig
 payloads into the HMAC token, and update tombstones on commit (adding `old_version` and immediately removing
 `new_version` on edits to prevent false `A → B → A` conflicts under asynchronous reload; appends also clear matching
 tombstones for newly appended directives). When a tombstone blocks a shifted identical twin transaction, the host
-returns a dedicated non-retryable tombstone conflict and `mcp.lua` directs the caller to the web UI or ledger file
-rather than suggesting a retry. Edit validation preserves the distinction between omitted optional top-level keys (keep
+returns a dedicated non-retryable tombstone conflict and `mcp.lua` directs the caller to edit it in the web UI or
+delete it directly in the ledger file rather than suggesting a retry. Edit validation preserves the distinction between omitted optional top-level keys (keep
 original) and explicit `null` (clear), passes `null` through to the host, does not auto-add `write_tag`, and treats
 `postings` as full-list replacement requiring explicit `amount` (`null` to infer) and explicit `currency` whenever
 `amount` is given (never silently falling back to the operating currency); only matched postings inherit omitted

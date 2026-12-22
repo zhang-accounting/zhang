@@ -1316,7 +1316,7 @@ local function with_host(run, conflict_remedy, preview_name, commit_name)
   local kind, message = host_failure(result)
   if kind == "conflict" then
     if message:find("tombstone:", 1, true) then
-      tool_error("the ledger refused this operation due to tombstone protection (" .. message .. "). Do not retry with the same id and version; ask the user to edit or delete this twin transaction in the web UI or directly in the ledger file")
+      tool_error("the ledger refused this operation due to tombstone protection (" .. message .. "). Do not retry with the same id and version; ask the user to edit this twin transaction in the web UI, or delete it directly in the ledger file")
     end
     if conflict_remedy then
       tool_error("the ledger changed or is reloading (" .. message .. "): " .. conflict_remedy)

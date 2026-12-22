@@ -322,7 +322,7 @@ async fn delete_twin_records_tombstone_and_blocks_duplicate_delete_of_shifted_tw
     assert_eq!(kind, "conflict");
     assert!(message.starts_with("tombstone:"), "{message}");
     assert!(message.contains("deleted or replaced lately"), "{message}");
-    assert!(message.contains("web UI"), "{message}");
+    assert!(message.contains("edit it in the web UI, or delete it directly in the ledger file"), "{message}");
     assert!(
         !message.contains("If-Match"),
         "plugin error should not suggest REST If-Match workaround: {message}"

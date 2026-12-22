@@ -219,7 +219,7 @@ token 的有效期是十分钟，并且只对一个账本状态有效：在此�
 
 - 修改或删除前先调用 `get_transaction(id)` 读取完整无损的原字段、`version`（源文本 64 位小写 SHA-256）、`raw_text` 与 `edit_drops_text`。
 - 修改走双步流程（`preview_edit_transaction` → `edit_transaction`，均必填 `id` 与 `version`）：省略可选顶层字段表示保留原值，显式传入 `null` 表示清除字段，且编辑时不会自动追加 `write_tag`（`#mcp`）。`postings` 为整组替换：每条分录必须写明 `amount`（带显式 `currency` 的小数字符串，编辑绝不默认使用记账本位币），或显式传 `amount: null` 表示由账本推算；只有能匹配到原分录的条目才会继承省略的 `cost`/`price`/`comment`/`flag`/`metas`，因此修改账户名（或修改同一账户多条分录的金额）时必须带全该分录的所有字段以免丢失。预览同时返回 `original_text` 与新 `text` 以及 `edit_drops_text` 告警，便于确认后再提交。
-- 删除走单步流程（`delete_transaction(id, version)`，带 `destructiveHint: true`），并通过 tombstone 机制防止相同文本的相邻交易被误删。注意：若两笔内容完全相同的交易相邻且已删除其中一笔，顶上同一位置的孪生交易会在 24 小时内（或服务重启前）受 tombstone 保护，期间无法经 MCP 修改或删除，请在网页界面或账本文件中直接处理。
+- 删除走单步流程（`delete_transaction(id, version)`，带 `destructiveHint: true`），并通过 tombstone 机制防止相同文本的相邻交易被误删。注意：若两笔内容完全相同的交易相邻且已删除其中一笔，顶上同一位置的孪生交易会在 24 小时内（或服务重启前）受 tombstone 保护，期间无法经 MCP 修改或删除，请在网页界面中编辑，或在账本文件中直接删除。
 - 无论修改（文本长度变化时）还是删除，都会偏移同一文件后续交易的字节偏移量并导致其 `id` 重算；同时提交后会异步重载账本，操作其他交易前须重新查询，遇到 `conflict` 时稍候重查再试。
 
 ## 限制

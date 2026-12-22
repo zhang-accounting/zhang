@@ -91,7 +91,7 @@ fn check_plugin_version(span: &TransactionInfoDomain, id: Uuid, version: &str, r
             format!(
                 "tombstone: a transaction with identical content at {id} was deleted or replaced lately, and another \
                  transaction written alike took its place and its id, so nothing was written. Retrying with the same \
-                 id and version will not succeed; edit or delete that twin transaction in the web UI or ledger file directly"
+                 id and version will not succeed; edit it in the web UI, or delete it directly in the ledger file"
             ),
         ));
     }

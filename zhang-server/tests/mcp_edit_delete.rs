@@ -583,6 +583,9 @@ async fn mcp_delete_and_readd_same_transaction_clears_tombstone_and_twin_error_f
     let err_msg = error_text(&router, "delete_transaction", json!({"id": first_twin_id, "version": twin_ver})).await;
     assert!(err_msg.contains("tombstone"), "{err_msg}");
     assert!(err_msg.contains("Do not retry"), "{err_msg}");
-    assert!(err_msg.contains("web UI"), "{err_msg}");
+    assert!(
+        err_msg.contains("edit this twin transaction in the web UI, or delete it directly in the ledger file"),
+        "{err_msg}"
+    );
     assert!(!err_msg.contains("wait briefly"), "must not tell model to retry: {err_msg}");
 }
