@@ -5,7 +5,9 @@ use nom::combinator::recognize;
 
 use super::{Analyzer, DirectivePart, ParsedBlock, ParsedDirective, ParsedMetaLine, Reported};
 use crate::blocks::LogicalLine;
-use crate::lex::{account_name_raw, booking_method_raw, commodity_name_raw, date_only_raw, is_valid_date_str, meta_key, unquote_string_raw, Dialect};
+use crate::lex::{
+    account_name_raw, booking_method_raw, commodity_name_raw, date_only_raw, is_valid_date_str, meta_key, unquote_string_raw, zhang_comment_prefix, Dialect,
+};
 use crate::string::quoted_string_raw;
 use crate::tokens::TokenKind;
 
@@ -746,7 +748,19 @@ impl<'a> Analyzer<'a> {
 
         if let Ok((after, date_str)) = date_only_raw(i) {
             let trimmed_after = after.trim_start_matches([' ', '\t']);
-            if is_valid_date_str(date_str) && is_bare_end(after) && (trimmed_after.is_empty() || self.dialect.comment_prefix(trimmed_after).is_ok()) {
+            // In beancount, `*` followed by an expression atom (`2`, `-2`, `(1+2)`) after a
+            // date-shaped literal is parsed by the backend as arithmetic (`2026-01-01 * 2`),
+            // not a date + `*` inline comment; let `parse_number_expr` handle those cases.
+            let is_comment_tail = if trimmed_after.is_empty() || zhang_comment_prefix(trimmed_after).is_ok() {
+                true
+            } else if self.dialect == Dialect::Beancount {
+                trimmed_after
+                    .strip_prefix('*')
+                    .is_some_and(|after_star| !matches!(after_star.trim_start_matches([' ', '\t']).as_bytes().first(), Some(b'0'..=b'9' | b'-' | b'(')))
+            } else {
+                false
+            };
+            if is_valid_date_str(date_str) && is_bare_end(after) && is_comment_tail {
                 self.emit_slice(date_str, TokenKind::Date);
                 return Ok((after, date_str));
             }

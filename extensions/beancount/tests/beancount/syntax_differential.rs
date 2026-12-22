@@ -78,6 +78,7 @@ fn every_valid_beancount_fixture_has_zero_syntax_diagnostics_and_preserves_ast_a
         "2026-04-01 * \"京东\" \"显示器\"\n  Expenses:数码 1000 CNY;屏27\"\n  Expenses:大件 2000 CNY;屏32\"\n  Assets:现金\n",
         "2026-04-01 * \"京东\" \"显示器\"\n  Expenses:数码 1000 CNY*屏27\"\n  Expenses:大件 2000 CNY * 屏32\"\n  Assets:券商 10 * 2 USD {\"lot\n2\"}\n  Assets:股票 1.*2 X {1 USD, \"l1\n  l2\"}\n  Assets:现金\n",
         "2026-04-01 !^link\n  Assets:Cash 10 USD\n",
+        "2026-01-01 open Assets:Cash\n  入住: 2026-01-01 * 2\n  备注: 2026-01-01 * comment\n  复核: 2026-01-01 * 2 * comment\n",
     ];
     for input in valid_edge_cases {
         let before: Vec<BeancountDirective> = parse(input, None).expect("beancount parses").into_iter().map(|s| s.data).collect();
@@ -109,6 +110,10 @@ fn backend_rejected_beancount_inputs_produce_syntax_diagnostics() {
         "plugin \"beancount.plugins.auto\" ; see: docs\n",
         "2026-01-01 custom \"fava-option\" \"language\" \"zh\" ; note: 界面语言\n",
         "2026-04-01 * \"京东\" \"显示器\"\n  Expenses:数码 1000 CNY;屏27\"\n  Expenses:大件 2000;屏32\"\n  Assets:现金\n",
+        "2026-01-01 open Assets:Cash\n  入住: 2026-01-01 * 2 个晚上\n",
+        "2026-01-01 open Assets:Cash\n  入住: 2026-01-01 * -2 个晚上\n",
+        "2026-01-01 open Assets:Cash\n  入住: 2026-01-01 * (1 + 2) 个晚上\n",
+        "2026-01-01 open Assets:Cash\n  括号: (1 + 2) * comment\n",
         "2026-04-12 open Assets:Bank\n  备注:\u{3000}中文\n",
         "2026-04-12 open Assets:Bank\n  备注:\u{00a0}中文\n",
         "2026-04-12 09:30 open Assets:Bank\n",

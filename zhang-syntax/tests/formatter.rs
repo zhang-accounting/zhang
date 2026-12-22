@@ -337,6 +337,17 @@ fn flush_inline_comments_with_odd_quotes_stay_single_line_and_idempotent() {
     assert!(analyze(adjacent, Dialect::Zhang).diagnostics.is_empty());
     let once = format(adjacent, Dialect::Zhang, FormatOptions::default());
     assert_eq!(once, format(&once, Dialect::Zhang, FormatOptions::default()));
+
+    // Beancount date-shaped bare metadata followed by `* 2` is arithmetic in the backend and
+    // must keep its single space rather than being split as a `*` inline comment.
+    let bean_date_mul = "2026-01-01 open Assets:Cash\n  入住: 2026-01-01 * 2\n  备注: 2026-01-01 * comment\n";
+    assert!(analyze(bean_date_mul, Dialect::Beancount).diagnostics.is_empty());
+    let formatted = format(bean_date_mul, Dialect::Beancount, FormatOptions::default());
+    assert_eq!(
+        formatted,
+        "2026-01-01 open Assets:Cash\n  入住: 2026-01-01 * 2\n  备注: 2026-01-01  * comment\n"
+    );
+    assert_eq!(formatted, format(&formatted, Dialect::Beancount, FormatOptions::default()));
 }
 
 #[test]

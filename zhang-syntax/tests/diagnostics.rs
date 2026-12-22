@@ -228,6 +228,14 @@ fn spaced_comment_with_colon_on_plugin_and_custom_reports_error() {
         }
     }
 
+    // Beancount date-shaped bare meta followed by `* 2 trailing` is parsed as arithmetic + trailing junk by backend.
+    for expr in ["2026-01-01 * 2 个晚上", "2026-01-01 * -2 个晚上", "2026-01-01 * (1 + 2) 个晚上"] {
+        let src = format!("2026-04-01 open Assets:Cash\n  入住: {expr}\n");
+        let diags = diagnostics(&src, Dialect::Beancount);
+        assert_eq!(diags.len(), 1, "expr={expr:?}: {diags:?}");
+        assert_eq!(diags[0].line, 2);
+    }
+
     // Flush `!^link` and arithmetic-like date+commodity bare meta (`2026-01-01 CNY`) are valid in backend.
     assert!(diagnostics("2026-04-01 !^link\n  Assets:Cash 10 CNY\n", Dialect::Zhang).is_empty());
     assert!(diagnostics("2026-04-01 open Assets:Cash\n  k: 2026-01-01 CNY\n", Dialect::Zhang).is_empty());
