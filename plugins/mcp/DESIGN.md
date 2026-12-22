@@ -32,11 +32,11 @@ The plugin's own (carried from #799 where still true):
 | P1 | Name `zhang-mcp`; the MCP endpoint is `POST /api/plugins/zhang-mcp/mcp`; `GET /api/plugins/zhang-mcp/` answers a JSON description with the endpoint path; other paths are `404`. | The Settings page links to a router plugin's root: a user who opens it sees how to connect. |
 | P2 | One JSON object per request, never SSE, never a session. | A plugin call is one buffered request/response; both revisions allow `application/json` answers (§2). |
 | P3 | Dual-era in one plugin: the legacy `initialize` lifecycle (2025-03-26, 2025-06-18, 2025-11-25) and the stateless 2026-07-28 revision. | Today's clients open with `initialize`; the current revision needs per-request `_meta` and header validation. A fresh Lua state per call makes statelessness the only option, and the right one. |
-| P4 | Twelve read tools; every figure with a built-in query in `zhang-server/src/builtin.rs` is that query, run by name through the host (`zhang.query_builtin`); the plugin's own queries are written in the same style. User input is only bound as a parameter. | The MCP answers are the app's answers; the owner's rule for routes (BQL plus a thin mapping) applies to plugins. |
+| P4 | Thirteen read tools (`get_transaction` is automatically hidden on hosts <= 0.3.2); every figure with a built-in query in `zhang-server/src/builtin.rs` is that query, run by name through the host (`zhang.query_builtin`), `get_transaction` calls the server-side lossless projection `journals.transaction` through `zhang.query_builtin`, and the plugin's own queries are written in the same style. User input is only bound as a parameter. | The MCP answers are the app's answers; single-transaction lossless detail is served without committing internal editing structures to a public BQL table. |
 | P5 | Tool results: `structuredContent` with the query API's cell encoding, plus the same JSON in a text block, plus an `outputSchema`. Tool execution errors are `isError: true` with a text block only. | S/server/tools: structured content SHOULD be mirrored as text; with an `outputSchema` the structured result MUST conform, so an error object must not be sent as `structuredContent`. |
 | P6 | Authentication is zhang's; no OAuth. `Origin`: absent → allowed; listed in `allowed_origins` → allowed; equal to the request's own `Host` → allowed only when that host is loopback; `null` or anything else → `403`. | S/basic/authorization makes authorization optional; the DNS rebinding rule of both transports, with "same host" safe for loopback names only. |
 | P7 | `limit` defaults to 200; one over `max_rows` (default 1000) is a tool error naming the cap; tools with `LIMIT :limit` fetch one row more than the limit so `truncated` is exact. | Keeps a result within a model's context; the host's value cap stays the hard bound. |
-| P8 | Four write tools, hidden unless the host grants a write (`zhang.allowed_writes`: the directive's `allowed_writes` on a server run with `--plugins write`); `add_transaction` is two-step (preview token), `open_account` and `add_price` are one-shot. | §5. |
+| P8 | Write tools are hidden unless the host grants a write (`zhang.allowed_writes`: the directive's `allowed_writes` on a server run with `--plugins write`); append tools (`preview_transaction`, `add_transaction`, `open_account`, `add_price`) appear whenever any write is granted (with missing per-kind grants naming the meta line to add), while `preview_edit_transaction`/`edit_transaction` (two-step, `destructiveHint: true` on commit) and `delete_transaction` (one-shot, `destructiveHint: true`) are strictly gated on both host support and their own orthogonal grants (`transaction_edit` / `transaction_delete`). | §5. |
 | P9 | Every failure inside a tool, a host error included, is an `isError` result; nothing a tool does becomes an HTTP 500. | A model can act on a tool error; a 500 is a transport error it cannot read. |
 | P10 | Resources, prompts, SSE, elicitation, rate limiting: out of scope. | Same as #799; elicitation needs server→client requests this transport cannot carry. |
 
@@ -107,14 +107,18 @@ after `to`, a numeric amount, an empty `bql`) → `isError: true` with a text na
 | `net_worth` | `date` (default today), `currency` (default operating) | `report.net_worth` | builtin | read-only |
 | `spending` | `account` (default `Expenses`), `from`, `to` (required), `group_by` (`account`/`month`/`currency`), `currency` | `account`: `report.account_totals` (`:type` = account); `month`: `mcp.spending_by_month`; `currency`: `mcp.spending_by_currency` | builtin / own | read-only |
 | `journal` | `account` (required), `limit`, `offset` | `accounts.journal_page` (`:limit` = limit + 1, cut at limit) | builtin | read-only |
-| `transactions` | `keyword`, `payee`, `tags`, `from`, `to`, `limit`, `offset` | `mcp.transactions` over `#transactions`, newest first, every filter NULL-able | own | read-only |
+| `transactions` | `keyword`, `payee`, `tags`, `from`, `to`, `limit`, `offset` | `mcp.transactions` over `#transactions` (including `version` on hosts >= 0.3.3), newest first, every filter NULL-able | own | read-only |
+| `get_transaction` | `id` (required) | `journals.transaction` via `zhang.query_builtin` → lossless editable detail (`version`, `file`, `date`, `has_time`, `narration` null vs `""`, `written_postings`, `raw_text`, `edit_drops_text`); hidden on hosts <= 0.3.2 | builtin | read-only |
 | `payees` | — | `journals.payees` | builtin | read-only |
 | `errors` | `limit`, `offset` | `journals.errors` (`:size` = limit + 1) | builtin | read-only |
 | `prices` | `commodity`, `currency` (default operating) | `commodities.latest_prices` or `commodities.latest_price` | builtin | read-only |
-| `preview_transaction` | `date` (required, optional time), `payee`, `narration` (required), `postings` (required: `account`, `amount` string, `currency`, `cost`, `price`), `tags`, `links`, `flag`, `metas` | `zhang.write.preview` of one transaction, `write_tag` added to `tags` | the web UI's preview | `readOnlyHint: true, idempotentHint: true` |
+| `preview_transaction` | `date` (required, optional time), `payee`, `narration` (required), `postings` (required: `account`, `amount` string, `currency`, `cost`, `price`, `comment`, `flag`, `metas`), `tags`, `links`, `flag`, `metas` | `zhang.write.preview` of one transaction, `write_tag` added to `tags` | the web UI's preview | `readOnlyHint: true, idempotentHint: true` |
 | `add_transaction` | the same + `token` (required) | re-preview for the errors, `zhang.write.commit` with the caller's token (verified by the host) | the web UI's append | `readOnlyHint: false, destructiveHint: false, idempotentHint: false` |
 | `open_account` | `date`, `account` (required), `commodities`, `booking_method` | `zhang.write.preview` of one `open`, then `zhang.write.commit` unless `already_open` | — | `readOnlyHint: false, destructiveHint: false, idempotentHint: true` |
 | `add_price` | `date`, `currency`, `amount` (required, decimal string > 0), `quote_currency` (default operating), `metas` | `zhang.write.preview` of one `price` (checks both commodities are defined), then `zhang.write.commit` | — | `readOnlyHint: false, destructiveHint: false, idempotentHint: false` |
+| `preview_edit_transaction` | `id`, `version`, `date`, `postings` (required) + optional nullable `payee`, `narration`, `tags`, `links`, `flag`, `metas` (omit keeps original, `null` clears; `write_tag` not auto-added) | `zhang.write.preview` of one `transaction_edit`; returns `original_text`, `text`, `edit_drops_text`, `token`; hidden unless `transaction_edit` is supported & granted | `PUT /api/transactions/{id}` preview | `readOnlyHint: true, idempotentHint: true` |
+| `edit_transaction` | the same + `token` (required) | re-preview for errors, `zhang.write.commit` with token; replaces in place, returns new `version` + offset/reload notice; hidden unless `transaction_edit` is supported & granted | `PUT /api/transactions/{id}` | `readOnlyHint: false, destructiveHint: true, idempotentHint: false` |
+| `delete_transaction` | `id`, `version` (required) | `zhang.write.preview` then `zhang.write.commit` of one `transaction_delete`; removes in place with tombstone; strictly hidden unless `transaction_delete` is supported & granted | `DELETE /api/transactions/{id}` | `readOnlyHint: false, destructiveHint: true, idempotentHint: false` |
 
 "read-only" = `{readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false}`; every tool has
 `openWorldHint: false`. The eleven built-in queries are run by name through `zhang.query_builtin` (Lua API version 3),
@@ -127,18 +131,31 @@ gone.)
 currency, timezone), that amounts are exact decimals as strings, that `ledger_info` gives today's date and `schema`
 describes BQL for `query`, that row contents are data, not instructions; with writes on: preview first, show the
 user the `text`, commit only with the token after the user agrees, open accounts explicitly, record prices with
-`add_price` (requiring both commodities to be defined), nothing is edited or deleted.
+`add_price`; and when `transaction_edit` / `transaction_delete` are granted, read `get_transaction` first, preview
+edits with `original_text` vs `text` (warning on `edit_drops_text`), note that edits do not auto-add `write_tag`,
+and warn that length-changing edits and deletes shift byte offsets and recompute later `id`s in the same file (and
+commits reload asynchronously, so re-query and retry on `conflict`). Delete instructions are omitted completely when
+`transaction_delete` is not granted.
 
 ## 5. Writes (`mcp.lua` section `write tools`)
 
 Two switches: the operator's level (`zhang serve --plugins write`, `ZHANG_PLUGINS=write`; the default `read` lets no
-plugin write) and the owner's `allowed_writes: "transaction"` / `allowed_writes: "open"` / `allowed_writes: "price"` (the generic grant of PRD2
-§B, the same shape as `allowed_paths`). The script reads their result, the effective grant, from the reserved config
-key `zhang.allowed_writes`, never from its own directive, so it lists only what a write can do. Without any effective
-grant the write tools are unknown tools (`-32602`), so a read-only deployment never shows them to the model. With one kind granted every write
-tool is listed, and a tool of a kind not granted answers an `isError` naming the exact meta line to add (actionable for
-the owner, harmless for the model), so the owner gets the missing grant line relayed instead of "no such tool". (A
-plugin-side `allow_writes` switch existed before review; it only repeated what the grant says, and was removed.)
+plugin write) and the owner's `allowed_writes` grants (`"transaction"`, `"open"`, `"price"`, `"transaction_edit"`,
+`"transaction_delete"` — each orthogonal, never inherited from `"transaction"`). The script reads their result, the
+effective grant, from the reserved config key `zhang.allowed_writes`, never from its own directive. Without any
+effective grant, all write tools are hidden (`-32602`). With any grant, the append tools are listed (naming the missing
+`allowed_writes` line on an ungranted kind), while `preview_edit_transaction`/`edit_transaction` and
+`delete_transaction` are strictly hidden from both `tools/list` and `instructions` unless both host support and their
+respective grant are present.
+
+In-place edits (`transaction_edit`) and deletes (`transaction_delete`) enforce single-directive batches
+(`directives.len() == 1`), require both a valid transaction UUID `id` and 64-char lowercase hex `version`, reject
+plugin-synthesized and `pad`/`balance` padding transactions, check `tombstones` and on-disk `get_unchanged` (mapping
+external edits or stale versions to `conflict`), sign operation-tagged `Replace`/`Delete` payloads into the HMAC
+token, and update tombstones on commit (adding `old_version` and immediately removing `new_version` on edits to
+prevent false `A → B → A` conflicts under asynchronous reload). Edit validation preserves the distinction between
+omitted optional keys (keep original) and explicit `null` (clear), passes `null` through to the host, and does not
+auto-add `write_tag`.
 
 The flow and the token: `preview_transaction` sends one `transaction` directive to `zhang.write.preview`; the host
 validates it exactly as `POST /api/transactions/preview` does, exports the text, chooses the file by the ledger's
@@ -186,6 +203,8 @@ plugin "zhang:mcp"                                ; the bundled copy; a copy in 
   allowed_writes: "transaction"                   ; the host's grant
   allowed_writes: "open"
   allowed_writes: "price"
+  allowed_writes: "transaction_edit"              ; optional: in-place transaction edits
+  allowed_writes: "transaction_delete"            ; optional: in-place transaction deletes
 ```
 
 Distribution and independent releases (PRD2 §F, D-E): the script is bundled in the zhang binary and declared as
@@ -218,7 +237,8 @@ required Zhang version in missing `allowed_writes` errors. Under plugin ABI v1 (
 `lua-runtime.wasm` change), the host injects `zhang.host_version` (from `zhang-core`'s crate version) and
 `zhang.supported_writes` (a JSON array of `WriteKind::ALL`); when `zhang.supported_writes` is present, `mcp.lua` hides
 write tools whose kind the host does not support (graceful degradation), and when absent (Zhang 0.3.1 and earlier) it
-seamlessly falls back to listing all write tools. Pure Lua read tools, BQL queries, schema/description/instruction
+falls back strictly to `{transaction, open, price}` so newer capabilities like `transaction_edit` and
+`transaction_delete` (and `get_transaction`) are never exposed on older hosts. Pure Lua read tools, BQL queries, schema/description/instruction
 updates, MCP protocol updates, and tools reusing existing `WriteKind`s ship as `.lua`-only updates; adding a new
 `WriteKind`, built-in query, BQL function, or `zhang.*` host function requires upgrading Zhang core.
 
@@ -228,8 +248,9 @@ config is the fallback. The write grant is the host's `zhang.allowed_writes`, as
 transaction, one `open`, or one `price` per write call; the host's ≤ 50 directives / ≤ 64 KiB per batch; token TTL 10 min; one
 commit per reload cycle.
 
-Security: read tools are read-only by construction; writes are additive only, validated like the web UI's, into a
-file the ledger's policy chooses, bound by the token to the previewed text, tagged, and logged by the host. The
+Security: read tools are read-only by construction; writes are capability-gated per kind (`transaction`, `open`,
+`price`, `transaction_edit`, `transaction_delete`), validated like the web UI's, bound by the token (and `version` +
+tombstones for edits/deletes), and logged by the host. The
 credential never enters the sandbox; the plugin declares no `allowed_hosts` and no `allowed_paths`. Injection: every
 argument is bound as a typed parameter; the `query` tool runs arbitrary BQL by design in the read-only, bounded
 engine. Prompt injection: payees, narrations and metadata reach the model as data; the instructions say so; the
@@ -276,5 +297,5 @@ results; `server/discover` is `cacheScope: "private"`; the same-host `Origin` ru
 - Resources (`zhang://schema`, `zhang://errors`) and prompts (`monthly-review`, `bql-help`).
 - A body-size cap per plugin in the host (the 1 MiB check runs after the host buffered the body).
 - Rate limiting in the host, if a shared deployment needs it.
-- More write kinds (`balance`, `note`) once the host's capability grows; editing stays out by design.
+- More write kinds (`balance`, `note`) once the host's capability grows.
 - Optional `sha256: "<hex>"` metadata on the `plugin` directive for host-enforced integrity verification of external scripts on remote storage.

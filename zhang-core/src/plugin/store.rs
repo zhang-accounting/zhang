@@ -665,7 +665,7 @@ mod test {
             ("zhang.timeout_ms", "60000"),
             ("zhang.allowed_writes", "[]"),
             ("zhang.host_version", env!("CARGO_PKG_VERSION")),
-            ("zhang.supported_writes", r#"["transaction","open","price"]"#),
+            ("zhang.supported_writes", r#"["transaction","open","price","transaction_edit","transaction_delete"]"#),
             ("zhang.max_memory", "268435456"),
         ]
         .into_iter()

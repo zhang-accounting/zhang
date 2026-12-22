@@ -737,7 +737,7 @@ ORDER BY currency
 - **行的顺序**。没有 `ORDER BY` 时，各行按账本顺序排列，也就是 `seq` 编号的[处理顺序](#处理顺序)：先按日期，在张记账账本中再按时刻，在 beancount 账本中按 beancount 对同一天指令的排序。
 - **元数据**。每个指令表都有一列 `meta`，以文本形式给出指令的元数据：按键排序的 `key: "value"` 对，用 `, ` 分隔；没有元数据时为 `''`。`#entries`、`#transactions`、`#prices`、`#balances`、`#notes`、`#events` 和 `#commodities` 还有 `metas` 列，以[结构化的键值对](#结构化元数据)给出同样的元数据。`meta(key)`、`entry_meta(key)` 和 `any_meta(key)` 读取该行指令的某个键（在 `#accounts` 中读取其 `open` 指令），`meta_values(key)` 和 `entry_meta_values(key)` 读取该键的所有值。
 - **余额断言不是交易**。断言不记任何账；它在 `#entries` 中是一条 `balance` 记录，在 `#balances` 中是一行。加载账本时被张记账拒绝的交易也不会出现。`pad` 和 `balance ... with pad` 生成的补齐交易（标记为 `P`）与 beancount 一样算作交易。
-- **张记账扩展**。有些表有 beanquery 没有的列，下文标为*张记账扩展*：`#entries` 的 `seq`、`time`、`timestamp` 和 `metas`；`#transactions` 的 `id`、`seq`、`time`、`timestamp`、`balanced`、`errors` 和 `metas`；`#balances` 的 `actual`、`passed` 和 `pad`；`#prices`、`#balances`、`#notes`、`#events` 和 `#commodities` 共有的 [`#entries` 的列](#每条指令都有的列)中除 `date` 和 `meta` 以外的列；`#documents` 的 `source`、`path`、`transaction_id`、`seq`、`time` 和 `timestamp`；以及 `#accounts` 的 `open.time`。它们排在 beanquery 的列之后，不属于 `SELECT *`，因此 `SELECT *` 得到的列与 beanquery 相同。[postings 表](#列)有它自己的扩展列，`#budgets`、`#budget_definitions`、`#budget_events` 和 `#errors` 是张记账自己的表。
+- **张记账扩展**。有些表有 beanquery 没有的列，下文标为*张记账扩展*：`#entries` 的 `seq`、`time`、`timestamp`、`metas` 和 `version`；`#transactions` 的 `id`、`seq`、`time`、`timestamp`、`balanced`、`errors`、`metas` 和 `version`；`#balances` 的 `actual`、`passed` 和 `pad`；`#prices`、`#balances`、`#notes`、`#events` 和 `#commodities` 共有的 [`#entries` 的列](#每条指令都有的列)中除 `date` 和 `meta` 以外的列；`#documents` 的 `source`、`path`、`transaction_id`、`seq`、`time` 和 `timestamp`；以及 `#accounts` 的 `open.time`。它们排在 beanquery 的列之后，不属于 `SELECT *`，因此 `SELECT *` 得到的列与 beanquery 相同。[postings 表](#列)有它自己的扩展列，`#budgets`、`#budget_definitions`、`#budget_events` 和 `#errors` 是张记账自己的表。
 
 ### 处理顺序
 
@@ -773,6 +773,7 @@ SELECT seq, date, time, type FROM #entries WHERE date = 2024-01-05 ORDER BY seq
 | `seq` | `int` | 指令在[处理顺序](#处理顺序)中的位置，从 0 开始：各行就按这个顺序排列。`ORDER BY seq DESC` 把最新的记录排在最前。张记账扩展。 |
 | `time`、`timestamp` | `str`、`int` | 指令在账本时区中的时刻（`HH:MM:SS`），与 `postings` 中相同，即写下的时刻，没有写时为午夜；在夏令时跳过该时刻的那天，向后推迟跳过时段的长度，与张记账存储的一致（纽约 2024-03-10 的 `02:30` 为 `03:30:00`，圣保罗 2018-11-04 的午夜为 `01:00:00`）；以及其日期和时间的 Unix 时间，单位为秒。张记账扩展。 |
 | `metas` | `metas` | 指令的元数据，以 `(key, value)` 对给出，见[结构化元数据](#结构化元数据)。张记账扩展，不包含在 `SELECT *` 中。 |
+| `version` | `str` | 交易源文本的小写 SHA-256 十六进制摘要，用于编辑与删除时的乐观锁校验；非交易指令及插件生成的交易为 `NULL`。张记账扩展，不包含在 `SELECT *` 中。 |
 
 ### #transactions
 
@@ -789,6 +790,7 @@ SELECT seq, date, time, type FROM #entries WHERE date = 2024-01-05 ORDER BY seq
 | `seq`、`time`、`timestamp` | `int`、`str`、`int` | 与 `postings` 中相同：交易在[处理顺序](#处理顺序)中的位置、交易的时刻和 Unix 时间。张记账扩展。 |
 | `balanced`、`errors` | `bool`、`set` | 与 `postings` 中相同：交易是否平衡，以及为它记录的错误种类。张记账扩展。 |
 | `metas` | `metas` | 交易的元数据，以 `(key, value)` 对给出，见[结构化元数据](#结构化元数据)。张记账扩展，不包含在 `SELECT *` 中。 |
+| `version` | `str` | 交易源文本的小写 SHA-256 十六进制摘要，用于编辑与删除时的乐观锁校验；插件生成的交易为 `NULL`。张记账扩展，不包含在 `SELECT *` 中。 |
 
 ### #prices、#balances、#notes、#events、#documents 和 #commodities
 

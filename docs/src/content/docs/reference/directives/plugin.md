@@ -124,7 +124,7 @@ allows ([below](#what-the-server-allows)). These metadata keys are capabilities:
 |---|---|---|
 | `allowed_hosts` | HTTP requests to these hosts, within the hosts the server allows. Repeat the key for several hosts. | no network access |
 | `allowed_paths` | Read-only access to these files and directories of the ledger. Repeat the key for several. | no file access |
-| `allowed_writes` | Appending directives of these kinds to the ledger, through a router plugin's preview and commit: `"transaction"`, `"open"` or `"price"`. Repeat the key for several. Only when the server allows writes (`ZHANG_PLUGINS=write`). | no writes |
+| `allowed_writes` | Writing directives of these kinds to the ledger, through a router plugin's preview and commit: `"transaction"`, `"open"`, `"price"`, `"transaction_edit"` or `"transaction_delete"`. Each kind is orthogonal; repeat the key for several. Only when the server allows writes (`ZHANG_PLUGINS=write`). | no writes |
 | `timeout` | How long one call into the plugin may run, at most what the server allows. | 60 seconds, at most the server's limit (30 seconds unless set) |
 | `seed` | Nothing. Any text, mixed into the seed the plugin derives its random values from. | none |
 | `stage` | Where the plugin runs while the ledger loads: `"booked"`, after Zhang has booked the transactions, or `"raw"`, before. | `"booked"` |
@@ -156,20 +156,23 @@ A plugin granted both `allowed_paths` and `allowed_hosts` can send what it reads
 receives the whole ledger, so grant files and hosts together only to a plugin you would trust with both.
 :::
 
-**`allowed_writes`.** Each value is a kind of directive the plugin may append: `"transaction"`, `"open"` or `"price"`. It only
-takes effect for a plugin that declares it writes that kind (its `capabilities` export; a Lua script's `writes`
-table), and only while the plugin handles a request as a router. The plugin previews a batch of directives, which
-Zhang validates exactly as `POST /api/transactions/preview` does and writes exactly as `POST /api/transactions` would,
-into the file the `directive_output_path` option chooses, and then commits the same batch with the preview's token.
-Any other value is reported as [`ParseInvalidMeta`](/reference/error-codes/#parseinvalidmeta) and grants nothing. See
+**`allowed_writes`.** Each value is a kind of ledger write the plugin may perform: `"transaction"`, `"open"`,
+`"price"`, `"transaction_edit"` or `"transaction_delete"`. Each kind is granted independently (`"transaction"` never
+implies `"transaction_edit"` or `"transaction_delete"`). It only takes effect for a plugin that declares it writes that
+kind (its `capabilities` export; a Lua script's `writes` table), and only while the plugin handles a request as a
+router. Append directives are validated as `POST /api/transactions/preview` and appended to the file chosen by
+`directive_output_path`; `"transaction_edit"` and `"transaction_delete"` must be single-directive batches targeting an
+existing file-backed transaction by `id` and `version`, protected by optimistic locking and tombstones. Any other value
+is reported as [`ParseInvalidMeta`](/reference/error-codes/#parseinvalidmeta) and grants nothing. See
 [writes](/developers/writing-plugins/#writes) for the host functions, and `GET /api/plugins` for what each plugin
 requested (`writes_requested`) and was granted (`writes_granted`).
 
 :::danger[Writes]
-A plugin granted `allowed_writes` can add entries to your ledger. It cannot edit or delete anything. A well-behaved
-plugin shows you every entry before it commits it, but Zhang cannot check that it did: the preview token only stops a
-commit on a ledger that changed since the preview, and a plugin can preview and commit in one request. Grant it only
-to a plugin you trust.
+A plugin granted `allowed_writes` can modify your ledger according to the kinds granted (append-only for
+`"transaction"`, `"open"`, `"price"`, or in-place editing/deletion for `"transaction_edit"` / `"transaction_delete"`).
+A well-behaved plugin shows you every change before committing it, but Zhang cannot check that it did: the preview
+token only stops a commit on a ledger that changed since the preview, and a plugin can preview and commit in one
+request. Grant only the minimum kinds needed, and only to a plugin you trust.
 :::
 
 **`timeout`.** Whole seconds (`"90"`), or a whole number with a unit `ms`, `s`, `m` or `h` (`"500ms"`, `"30s"`,

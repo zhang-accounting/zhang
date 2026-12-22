@@ -313,6 +313,18 @@ pub(super) const METAS: ColumnDef = ColumnDef::record(
      extension.",
     |_, record| metas_value(record),
 );
+pub(super) const VERSION: ColumnDef = ColumnDef::record(
+    "version",
+    DataType::Str,
+    "Lowercase SHA-256 hex digest of a transaction's source text as loaded from its file, used for optimistic locking on \
+     edits and deletes; NULL for non-transactions and transactions created by plugins. A zhang extension.",
+    |_, record| match (stored(record), directive(record)) {
+        (true, Some(spanned)) if matches!(spanned.data, Directive::Transaction(_)) => {
+            str_value(zhang_core::utils::id::transaction_version(&spanned.span).as_deref())
+        }
+        _ => Value::Null,
+    },
+);
 
 static ENTRY_COLUMNS: &[ColumnDef] = &[
     ID,
@@ -334,6 +346,7 @@ static ENTRY_COLUMNS: &[ColumnDef] = &[
     TIME,
     TIMESTAMP,
     METAS,
+    VERSION,
 ];
 
 static TRANSACTION_COLUMNS: &[ColumnDef] = &[
@@ -364,6 +377,7 @@ static TRANSACTION_COLUMNS: &[ColumnDef] = &[
         |data, record| entry_info(record).map_or(Value::Null, |info| error_kinds(data.entry_errors(info.seq))),
     ),
     METAS,
+    VERSION,
 ];
 
 /// The `metas` column of an entry.

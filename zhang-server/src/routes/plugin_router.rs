@@ -373,6 +373,29 @@ impl ServerRouterHost {
             .map_err(failure)?;
         serde_json::to_value(QueryResultEntity::from(result)).map_err(|e| unlocated(format!("the result cannot be encoded: {e}")))
     }
+
+    /// Server-side built-in projection for `journals.transaction`: validates `:id` as a transaction
+    /// UUID and returns a single-column `QueryResult`-shaped JSON payload (one row when found, zero
+    /// rows when absent) holding the lossless editable transaction detail.
+    fn query_transaction_detail(&self, params: &BTreeMap<String, Value>) -> Result<Value, QueryFailure> {
+        let name = crate::journals::TRANSACTION_DETAIL;
+        if let Some(unknown) = params.keys().find(|key| key.as_str() != "id") {
+            return Err(unlocated(format!("{name} has no parameter :{unknown}")));
+        }
+        let raw_id = params.get("id").ok_or_else(|| unlocated(format!("parameter :id of {name} is missing")))?;
+        let id_str = raw_id
+            .as_str()
+            .ok_or_else(|| unlocated(format!("parameter :id of {name} must be a transaction UUID string, not {raw_id}")))?;
+        let id = uuid::Uuid::parse_str(id_str).map_err(|_| unlocated(format!("parameter :id of {name} must be a transaction UUID, not {id_str:?}")))?;
+        let rows: Vec<Vec<Value>> = crate::journals::transaction_detail(&self.ledger, id)
+            .into_iter()
+            .map(|detail| vec![detail])
+            .collect();
+        Ok(serde_json::json!({
+            "columns": [{"name": "transaction", "type": "json"}],
+            "rows": rows,
+        }))
+    }
 }
 
 impl RouterHost for ServerRouterHost {
@@ -397,6 +420,9 @@ impl RouterHost for ServerRouterHost {
     /// parameters read as `POST /api/query/builtins/{name}` reads them ([`builtin::json_params`]), run like
     /// [`RouterHost::query`]
     fn query_builtin(&self, name: &str, params: &BTreeMap<String, Value>) -> Result<Value, QueryFailure> {
+        if name == crate::journals::TRANSACTION_DETAIL {
+            return self.query_transaction_detail(params);
+        }
         let compiled = builtin::compiled_for(&self.ledger);
         let query = compiled
             .named(name)

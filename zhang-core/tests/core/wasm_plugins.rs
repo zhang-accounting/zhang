@@ -630,6 +630,8 @@ impl RouterHost for FakeHost {
             bytes: 0,
             entries: batch.directives.len(),
             generation: 2,
+            id: None,
+            version: None,
         })
     }
 }
@@ -2371,7 +2373,7 @@ fn router_write_refuses_a_batch_over_its_bounds_before_the_ledger_sees_it() {
     assert_eq!(invalid("preview", r#"{"directives": []}"#), "the batch holds no directive");
     assert_eq!(
         invalid("preview", r#"{"directives": [{"kind": "balance"}]}"#),
-        "directives[0] has the kind \"balance\", which is not one of transaction, open, price"
+        "directives[0] has the kind \"balance\", which is not one of transaction, open, price, transaction_edit, transaction_delete"
     );
     assert_eq!(
         invalid(
@@ -3360,7 +3362,16 @@ mod bundled {
         // an embedded module changes only with the binary: it is no input of the load
         assert!(ledger.extra_inputs.is_empty(), "{:?}", ledger.extra_inputs);
         // bundling grants nothing: the plugin declares writes, its directive grants none
-        assert_eq!(plugin.declared_writes(), [WriteKind::Transaction, WriteKind::Open, WriteKind::Price]);
+        assert_eq!(
+            plugin.declared_writes(),
+            [
+                WriteKind::Transaction,
+                WriteKind::Open,
+                WriteKind::Price,
+                WriteKind::TransactionEdit,
+                WriteKind::TransactionDelete,
+            ]
+        );
         assert!(plugin.capabilities().allowed_writes.is_empty());
 
         let initialized = answer(
@@ -3384,8 +3395,11 @@ mod bundled {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect_vec();
-        assert_eq!(tools.len(), 12, "the read tools, no write tool without the grant: {tools:?}");
-        assert!(tools.contains(&"net_worth") && !tools.contains(&"add_transaction"), "{tools:?}");
+        assert_eq!(tools.len(), 13, "the read tools, no write tool without the grant: {tools:?}");
+        assert!(
+            tools.contains(&"net_worth") && tools.contains(&"get_transaction") && !tools.contains(&"add_transaction"),
+            "{tools:?}"
+        );
     }
 
     #[test]
@@ -3405,8 +3419,8 @@ mod bundled {
 
         let plugin = ledger.plugins.router("zhang-mcp").unwrap();
         assert_eq!(plugin.capabilities().allowed_writes, [WriteKind::Transaction]);
-        // the twelve read tools and the four write tools: the grant lists them all
-        assert_eq!(tools(&ledger), 16);
+        // the thirteen read tools and the four append write tools: edit and delete stay hidden without their grants
+        assert_eq!(tools(&ledger), 17);
 
         // within the server's level, as for a file: at the default `read` the grant is reported and lists nothing
         let ledger = load_in_memory(&source).unwrap();
@@ -3417,7 +3431,7 @@ mod bundled {
             (reduced[0]["plugin"].as_str(), reduced[0]["capability"].as_str()),
             ("zhang:mcp", "allowed_writes")
         );
-        assert_eq!(tools(&ledger), 12);
+        assert_eq!(tools(&ledger), 13);
     }
 
     /// `zhang:` is looked up after the check of the operator's level: with plugins off a bundled plugin loads no more

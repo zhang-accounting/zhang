@@ -7,7 +7,7 @@ sidebar:
 
 [MCP](https://modelcontextprotocol.io/)（Model Context Protocol）是 Claude Code、Claude.ai 等 AI 助手和 LLM 客户端调用工具的协议。`zhang-mcp` 是张记账的 MCP 服务器，一个内置在张记账中的 [Lua 插件](/zh-cn/guides/lua-plugins/)：在账本里写两行就能启用，无需下载或复制任何文件。声明之后，助手就能通过运行和网页界面相同的查询来回答"上个月我在吃饭上花了多少"或"我的净资产是多少"这样的问题；如果你允许，它还能在向你展示将要写入的确切文本之后，记录你描述的条目。
 
-读取是默认的，不需要别的设置。写入默认关闭，需要服务器允许插件写入，并由你授予它（见下文）；即使打开，插件也只能追加条目，永远不能修改或删除任何内容，而且行为良好的客户端会在每一条之前征求你的同意。
+读取是默认的，不需要别的设置。写入默认关闭，需要服务器允许插件写入，并由你按需逐项授予（见下文）：追加授权（`"transaction"`、`"open"`、`"price"`）只能添加新条目，原地修改（`"transaction_edit"`）与删除（`"transaction_delete"`）独立授权且未授予时严格隐藏；行为良好的客户端会在写入前征求你的同意。
 
 ## 安装
 
@@ -33,8 +33,8 @@ MCP 端点是 `POST <你的张记账地址>/api/plugins/zhang-mcp/mcp`，例如 
 | `timeout` | 一个请求最多可以运行多久，见[插件](/zh-cn/guides/plugins/#授予能力) | 30 秒，即服务器的上限（`ZHANG_PLUGIN_MAX_TIMEOUT`，运维方可以调高）；`"20s"` 足够 |
 | `allowed_origins` | 允许调用端点的浏览器来源（`scheme://host[:port]`），用逗号分隔（`"https://ledger.example.com, http://localhost:5173"`）或重复该键。不设置时，只有张记账自己在 `localhost` 或 `127.0.0.1` 上提供的页面可以调用；部署在域名或反向代理之后的张记账要在这里列出那个地址 | 无 |
 | `max_rows` | 任何工具最多返回的行数 | `"1000"` |
-| `write_tag` | `add_transaction` 给每条记录的条目加上的标签，便于日后查找；`""` 关闭 | `"mcp"` |
-| `allowed_writes` | 张记账自己的授权，每种一行：`"transaction"`、`"open"` 和 `"price"`。有任何一行、并且服务器以 `--plugins write` 运行时，写入工具就会被列出；见[记录条目](#记录条目) | 无 |
+| `write_tag` | `add_transaction` 给每条新增条目加上的标签，便于日后查找（`edit_transaction` 不会自动追加）；`""` 关闭 | `"mcp"` |
+| `allowed_writes` | 张记账自己的授权，每种一行：`"transaction"`、`"open"`、`"price"`、`"transaction_edit"` 和 `"transaction_delete"`。各类权限彼此独立，见[记录条目](#记录条目) | 无 |
 
 ### 运行你自己的副本
 
@@ -102,12 +102,12 @@ plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/z
 |---|---|---|
 | 新增或改进只读工具、BQL 查询、输出裁剪、参数校验、工具说明与指令 | 可以 | 不需要 |
 | MCP 协议修订版升级或传输层修复 | 可以 | 不需要 |
-| 基于既有写入能力（`transaction`、`open`、`price`）的新写入工具 | 可以 | 不需要 |
+| 基于既有写入能力（`transaction`、`open`、`price`、`transaction_edit`、`transaction_delete`）的新写入工具 | 可以 | 不需要 |
 | 新增 `WriteKind` 写入指令类型（例如未来的 `balance`、`note` 写入） | 不可以 | 需要 |
 | 新增内置查询（`zhang.query_builtin`）、新 BQL 函数或新 `zhang.*` Lua 宿主 API | 不可以 | 需要 |
 | 修改 HTTP 请求头转发白名单或宿主能力边界 | 不可以 | 需要 |
 
-在早于 Lua 插件运行时的旧版张记账（例如 0.2.x）上，账本会直接加载失败并在错误中指出脚本或缺失的宿主函数；在带有 Lua 运行时但缺少 `zhang.query_builtin`（Lua API version 1）的张记账上，请求会返回 HTTP `501` 并提示所需最低宿主版本；当新宿主通过 `zhang.supported_writes` 上报支持的写入类型时，新版 `mcp.lua` 会自动隐藏老宿主不支持的写入工具（优雅降级，在张记账 `0.3.1` 及更早版本上则无缝回退为列出全部写入工具）。在插件内置之前发布的张记账会对 `plugin "zhang:mcp"` 回答 `"plugin module not found: zhang:mcp"`，在该类版本上请直接运行脚本副本。
+在早于 Lua 插件运行时的旧版张记账（例如 0.2.x）上，账本会直接加载失败并在错误中指出脚本或缺失的宿主函数；在带有 Lua 运行时但缺少 `zhang.query_builtin`（Lua API version 1）的张记账上，请求会返回 HTTP `501` 并提示所需最低宿主版本；当新宿主通过 `zhang.supported_writes` 上报支持的写入类型时，新版 `mcp.lua` 会自动隐藏老宿主不支持的写入工具（优雅降级；在张记账 `0.3.1` 及更早版本上回退集严格收紧为 `transaction`、`open` 和 `price`，不会暴露新增的编辑、删除与详情工具）。在插件内置之前发布的张记账会对 `plugin "zhang:mcp"` 回答 `"plugin module not found: zhang:mcp"`，在该类版本上请直接运行脚本副本。
 
 ## 连接客户端
 
@@ -172,7 +172,8 @@ npx @modelcontextprotocol/inspector --cli http://localhost:8000/api/plugins/zhan
 | `net_worth` | 某一天（默认今天）结束时的净资产：每种货币的数量和按一种货币折算的价值 | `report.net_worth`，报表页面的数字 |
 | `spending` | 一棵子树（默认 `Expenses`）从 `from` 到 `to` 的支出，按账户、按月或按货币分组 | `report.account_totals` 和插件自己的两条查询 |
 | `journal` | 一个账户及其子账户的分录，附每条之后的余额，分页 | `accounts.journal_page` |
-| `transactions` | 匹配关键字、收款人、标签和日期范围的交易，最新在前 | 插件自己对 `#transactions` 的查询 |
+| `transactions` | 匹配关键字、收款人、标签和日期范围的交易，最新在前（含 `version`） | 插件自己对 `#transactions` 的查询 |
+| `get_transaction` | 按 `id` 读取单笔交易完整无损的可编辑详情（`version`、`file`、`date`、`has_time`、`narration`、未拆分 `written_postings`、`raw_text`、`edit_drops_text`） | 服务端 `journals.transaction` 投影 |
 | `payees` | 所有收款人，排序 | `journals.payees` |
 | `errors` | 账本的错误及其源文本，分页 | `journals.errors` |
 | `prices` | 每种（或一种）商品在某货币中的最新价格，即估值所用的价格 | `commodities.latest_prices` / `commodities.latest_price` |
@@ -180,6 +181,9 @@ npx @modelcontextprotocol/inspector --cli http://localhost:8000/api/plugins/zhan
 | `add_transaction` | 追加用该 `token` 预览过的那笔交易 | 和网页界面相同的追加 |
 | `open_account` | 一次调用追加一条 `open` 指令；账户已以相同商品开户时不写入 | 同样的追加 |
 | `add_price` | 一次调用追加一条 `price` 指令记录汇率；两种货币都必须已在账本中声明 | 同样的追加 |
+| `preview_edit_transaction` | 按 `id` + `version` 预览原地修改交易，返回 `original_text`、新 `text`、`edit_drops_text` 和 `token`；未授 `transaction_edit` 时隐藏 | 与 `PUT /api/transactions/{id}` 预览相同的校验 |
+| `edit_transaction` | 用预览 `token` 原地替换交易并返回新 `version`；未授 `transaction_edit` 时隐藏 | 带乐观锁的原地文件替换 |
+| `delete_transaction` | 按 `id` + `version` 单步原地删除交易（含 tombstone 保护）；未授 `transaction_delete` 时严格隐藏 | 带乐观锁的原地文件删除 |
 
 这些具名查询就是应用的[内置查询](/zh-cn/reference/builtin-queries/)，按名称运行，所以这里的答案就是网页界面显示的答案。每个结果同时以文本和结构化 JSON 返回，采用 `POST /api/query` 的单元格编码：小数和日期是字符串，金额是 `{number, currency}`。失败的查询会以工具错误返回，并指出行和列，助手据此自行纠正。写入工具只在指令授予写入、并且服务器允许写入时存在。
 
@@ -190,12 +194,14 @@ npx @modelcontextprotocol/inspector --cli http://localhost:8000/api/plugins/zhan
 ```zhang
 plugin "zhang:mcp"
   timeout: "20s"
-  allowed_writes: "transaction"     ; 张记账允许这个插件追加交易
-  allowed_writes: "open"            ; ……以及 open 指令
-  allowed_writes: "price"           ; ……以及 price 指令
+  allowed_writes: "transaction"        ; 张记账允许这个插件追加交易
+  allowed_writes: "open"               ; ……以及 open 指令
+  allowed_writes: "price"              ; ……以及 price 指令
+  allowed_writes: "transaction_edit"   ; 可选：允许原地修改已有交易
+  allowed_writes: "transaction_delete" ; 可选：允许原地删除已有交易
 ```
 
-`allowed_writes` 和 `allowed_paths`、`allowed_hosts` 是同一类行。没有它，或者服务器以只读方式运行插件时，写入工具根本不会被列出，所以只读部署永远不会把它们展示给模型；服务器不允许的授权会作为 [`PluginCapabilityReduced`](/zh-cn/reference/error-codes/#plugincapabilityreduced) 报告在指令上。授予其中一种时，所有写入工具都会被列出，未被授予那一种的工具会回答应该添加的那一行。内置插件和副本的授权方式相同；只有在你信任副本的代码时才把授权给它：见 `plugin` 指令的[能力](/zh-cn/reference/directives/plugin/)。
+`allowed_writes` 和 `allowed_paths`、`allowed_hosts` 是同一类行。每种权限完全正交独立：授予 `"transaction"` 绝不会自动继承 `"transaction_edit"` 或 `"transaction_delete"`。没有任何授权、或者服务器以只读方式运行插件时，写入工具根本不会被列出；服务器不允许的授权会作为 [`PluginCapabilityReduced`](/zh-cn/reference/error-codes/#plugincapabilityreduced) 报告在指令上。授予任一写入权限时，追加类工具会被列出（未授予的那一种会回答应添加的配置行），而 `preview_edit_transaction`/`edit_transaction` 与 `delete_transaction` 仅在各自对应权限被授予时才会在 `tools/list` 与 `instructions` 中出现。内置插件和副本的授权方式相同；只有在你信任副本的代码时才把授权给它：见 `plugin` 指令的[能力](/zh-cn/reference/directives/plugin/)。
 
 一笔交易是这样被记录的：
 
@@ -208,6 +214,13 @@ token 的有效期是十分钟，并且只对一个账本状态有效：在此�
 账户永远不会被顺手创建。预览报告 `AccountDoesNotExist` 时，助手被要求先问你，然后用 `open_account` 显式开户（客户端同样会请你批准），再重新预览。账户已以相同商品开户时，`open_account` 不写入任何内容。
 
 汇率通过 `add_price` 一次调用追加（接收 `date`、`currency`、严格大于 0 的十进制字符串 `amount`、可选的 `quote_currency` 默认记账本位币，以及可选的 `metas`），同样由客户端弹出审批确认。`currency` 和 `quote_currency` 在该日期都必须已在账本中声明（`commodity` 指令或 `operating_currency`），否则在写入任何内容前就会被拒绝。
+
+原地修改与删除已有交易（需分别授予 `"transaction_edit"` / `"transaction_delete"`）：
+
+- 修改或删除前先调用 `get_transaction(id)` 读取完整无损的原字段、`version`（源文本 64 位小写 SHA-256）、`raw_text` 与 `edit_drops_text`。
+- 修改走双步流程（`preview_edit_transaction` → `edit_transaction`，均必填 `id` 与 `version`）：省略可选字段表示保留原值，显式传入 `null` 表示清除字段，且编辑时不会自动追加 `write_tag`（`#mcp`）。预览同时返回 `original_text` 与新 `text` 以及 `edit_drops_text` 告警，便于确认后再提交。
+- 删除走单步流程（`delete_transaction(id, version)`，带 `destructiveHint: true`），并通过 tombstone 机制防止相同文本的相邻交易被误删。
+- 无论修改（文本长度变化时）还是删除，都会偏移同一文件后续交易的字节偏移量并导致其 `id` 重算；同时提交后会异步重载账本，操作其他交易前须重新查询，遇到 `conflict` 时稍候重查再试。
 
 ## 限制
 
@@ -236,6 +249,6 @@ token 的有效期是十分钟，并且只对一个账本状态有效：在此�
 
 - 工具返回的一切，包括收款人、摘要和元数据，都会发送给助手的模型。只连接你信任其提供方处理你账本的客户端。
 - 未启用登录时，任何能访问该端口的人都能通过这个端点读取账本，就像通过 API 的其他部分一样；开启写入后还能向账本追加内容。请启用登录，或把张记账绑定到 localhost。
-- 写入只能追加：通过这个服务器无法修改或删除任何内容，每条条目都像在网页界面中输入的一样经过校验，文件由账本自己的策略决定。token 把一次提交绑定到预览过的确切文本；标签标记这些条目；张记账的日志记录每次提交。
+- 写入按能力种类独立授权（`transaction`、`open`、`price`、`transaction_edit`、`transaction_delete`）：仅开追加授权无法修改或删除已有记录，编辑/删除工具未显式授权时严格隐藏。每次写入均与网页界面一样经过校验，受乐观锁保护（`token` 以及改/删必填的 `version`、`get_unchanged` 和 tombstone），并由张记账记录日志。
 - 插件不能访问网络、不能读取文件；它不持有凭据（张记账从不把 `Authorization` 请求头传给插件）。
 - 网页不能凭你浏览器的会话调用这个端点：`Origin` 检查只放行张记账自己在 `localhost` 上提供的页面和你在 `allowed_origins` 中列出的来源，所以恶意网站无法通过 DNS 重绑定访问你机器上的张记账。

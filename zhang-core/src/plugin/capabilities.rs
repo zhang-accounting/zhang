@@ -26,14 +26,16 @@
 //!   **Warning:** `allowed_paths` together with `allowed_hosts` lets a plugin send what it reads off the
 //!   machine. A plugin already receives the whole ledger, so grant files and hosts together only to a
 //!   plugin you would trust with both.
-//! - `allowed_writes` (multi-valued) lets a router plugin append directives of these kinds to the ledger
+//! - `allowed_writes` (multi-valued) lets a router plugin write directives of these kinds to the ledger
 //!   through the `zhang_write_preview` and `zhang_write_commit` host functions ([`crate::plugin::write`]):
-//!   `transaction`, `open` or `price`. No entry means no writes, whatever the plugin declares. Any other value is a
-//!   `ParseInvalidMeta` error on the directive and grants nothing.
+//!   `transaction`, `open`, `price`, `transaction_edit` or `transaction_delete`. Each kind is granted
+//!   independently (for example, `transaction` does not imply `transaction_edit` or `transaction_delete`).
+//!   No entry means no writes, whatever the plugin declares. Any other value is a `ParseInvalidMeta` error
+//!   on the directive and grants nothing.
 //!
-//!   **Warning:** a plugin granted `allowed_writes` can add entries to the ledger's files. It cannot edit
-//!   or delete anything, and a well-behaved client shows every entry first, but grant it only to a plugin
-//!   you trust.
+//!   **Warning:** a plugin granted `allowed_writes` can modify the ledger's files according to the granted
+//!   kinds (including in-place edits with `transaction_edit` and deletions with `transaction_delete`).
+//!   Grant only the minimum kinds needed, and only to a plugin you trust.
 //! - `timeout` bounds how long a single call into the plugin may run, [`DEFAULT_TIMEOUT`] without
 //!   it. The value is whole seconds (`"90"`) or a whole number with a unit `ms`, `s`, `m` or `h`
 //!   (`"500ms"`, `"30s"`, `"2m"`), above zero and at most a day. A repeated key keeps its last
@@ -789,16 +791,27 @@ mod test {
             ("allowed_writes", "open"),
             ("allowed_writes", " transaction "),
             ("allowed_writes", "price"),
+            ("allowed_writes", "transaction_edit"),
+            ("allowed_writes", "transaction_delete"),
             ("allowed_writes", "open"),
         ]));
 
         assert_eq!(
             declaration.capabilities.allowed_writes,
-            vec![WriteKind::Open, WriteKind::Transaction, WriteKind::Price]
+            vec![
+                WriteKind::Open,
+                WriteKind::Transaction,
+                WriteKind::Price,
+                WriteKind::TransactionEdit,
+                WriteKind::TransactionDelete,
+            ]
         );
         assert_eq!(declaration.errors, vec![]);
         assert_eq!(declaration.config, map(&[("allowed_writes", "open")]));
-        assert_eq!(declaration.directive.meta["allowed_writes"], vec!["open", " transaction ", "price", "open"]);
+        assert_eq!(
+            declaration.directive.meta["allowed_writes"],
+            vec!["open", " transaction ", "price", "transaction_edit", "transaction_delete", "open"]
+        );
     }
 
     #[test]
@@ -893,7 +906,10 @@ mod test {
                 ("zhang.timeout_ms", "60000"),
                 ("zhang.allowed_writes", "[]"),
                 ("zhang.host_version", env!("CARGO_PKG_VERSION")),
-                ("zhang.supported_writes", r#"["transaction","open","price"]"#),
+                (
+                    "zhang.supported_writes",
+                    r#"["transaction","open","price","transaction_edit","transaction_delete"]"#
+                ),
             ])
         );
     }
@@ -912,7 +928,10 @@ mod test {
                 ("zhang.timeout_ms", "60000"),
                 ("zhang.allowed_writes", "[]"),
                 ("zhang.host_version", env!("CARGO_PKG_VERSION")),
-                ("zhang.supported_writes", r#"["transaction","open","price"]"#),
+                (
+                    "zhang.supported_writes",
+                    r#"["transaction","open","price","transaction_edit","transaction_delete"]"#
+                ),
             ])
         );
     }
@@ -964,7 +983,10 @@ mod test {
                 ("zhang.timeout_ms", "60000"),
                 ("zhang.allowed_writes", "[]"),
                 ("zhang.host_version", env!("CARGO_PKG_VERSION")),
-                ("zhang.supported_writes", r#"["transaction","open","price"]"#),
+                (
+                    "zhang.supported_writes",
+                    r#"["transaction","open","price","transaction_edit","transaction_delete"]"#
+                ),
             ])
         );
     }

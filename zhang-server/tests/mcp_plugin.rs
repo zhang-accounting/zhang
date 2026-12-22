@@ -33,8 +33,24 @@ const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 
-/// the twelve read tools, in the order `tools/list` returns them
-const READ_TOOLS: [&str; 12] = [
+/// the thirteen read tools on Zhang >= 0.3.3, in the order `tools/list` returns them
+const READ_TOOLS: [&str; 13] = [
+    "ledger_info",
+    "schema",
+    "query",
+    "accounts",
+    "balances",
+    "net_worth",
+    "spending",
+    "journal",
+    "transactions",
+    "get_transaction",
+    "payees",
+    "errors",
+    "prices",
+];
+/// the twelve read tools on hosts <= 0.3.2 (without `get_transaction`)
+const LEGACY_READ_TOOLS: [&str; 12] = [
     "ledger_info",
     "schema",
     "query",
@@ -468,11 +484,16 @@ async fn legacy_session(dir: TempDir) {
     let first = structured(&router, "journal", json!({"account": "Assets:Cash", "limit": 1})).await;
     assert_eq!((first["row_count"].as_u64(), first["truncated"].as_bool()), (Some(1), Some(true)));
 
-    // transactions: newest first, every filter optional
+    // transactions: newest first, every filter optional (includes `version` on Zhang >= 0.3.3)
     let found = structured(&router, "transactions", json!({"keyword": "cafe"})).await;
     assert_eq!(
         columns(&found),
-        ["date", "time", "id", "flag", "payee", "narration", "tags", "links", "accounts"]
+        ["date", "time", "id", "version", "flag", "payee", "narration", "tags", "links", "accounts"]
+    );
+    let version = cell(&found, 0, "version").as_str().expect("64-char hex version");
+    assert!(
+        version.len() == 64 && version.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{version}"
     );
     assert_eq!(found["row_count"], 2);
     assert_eq!(
@@ -673,7 +694,7 @@ async fn modern_session(dir: TempDir) {
     )
     .await;
     let result = &reply.json()["result"];
-    assert_eq!(result["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(result["tools"].as_array().unwrap().len(), READ_TOOLS.len());
     assert_eq!((result["resultType"].as_str(), result["ttlMs"].as_u64()), (Some("complete"), Some(3_600_000)));
     assert_eq!(result["cacheScope"], "public");
 
@@ -1496,7 +1517,7 @@ end
     assert_eq!(info_json["minHostVersion"], "0.3.1");
     assert_eq!(info_json["apiVersion"], 1);
 
-    let mut expected_older: Vec<&str> = READ_TOOLS.to_vec();
+    let mut expected_older: Vec<&str> = LEGACY_READ_TOOLS.to_vec();
     expected_older.extend(["preview_transaction", "add_transaction", "open_account"]);
     assert_eq!(tool_names(&router).await, expected_older);
 
@@ -1520,7 +1541,8 @@ end
     assert!(!instructions.contains("`add_price`"), "{instructions}");
 
     // 2. Legacy v0.3.1 host that injects neither `zhang.supported_writes` nor `zhang.host_version`:
-    //    falls back seamlessly to exposing all write tools and omits `hostVersion` on `/api/plugins/zhang-mcp`.
+    //    fallback is tightened to `{transaction, open, price}`, so edit/delete/get_transaction stay hidden even if
+    //    granted, while append tools work and `transactions` omits `version`.
     let legacy_v031_prelude = r#"
 local _orig_config = zhang.config
 function zhang.config(key)
@@ -1528,7 +1550,8 @@ function zhang.config(key)
   return _orig_config(key)
 end
 "#;
-    let dir = shimmed_mcp_ledger(legacy_v031_prelude, GRANTED);
+    let all_grants = format!("{GRANTED}  allowed_writes: \"transaction_edit\"\n  allowed_writes: \"transaction_delete\"\n");
+    let dir = shimmed_mcp_ledger(legacy_v031_prelude, &all_grants);
     let (router, _) = serving(&dir, &writable()).await;
 
     let info = call(&router, Method::GET, "/api/plugins/zhang-mcp", &[], None).await;
@@ -1539,9 +1562,16 @@ end
     assert_eq!(info_json["apiVersion"], 1);
     assert!(info_json.get("hostVersion").is_none(), "{info_json}");
 
-    let mut expected_all: Vec<&str> = READ_TOOLS.to_vec();
-    expected_all.extend(WRITE_TOOLS);
-    assert_eq!(tool_names(&router).await, expected_all);
+    let mut expected_legacy: Vec<&str> = LEGACY_READ_TOOLS.to_vec();
+    expected_legacy.extend(WRITE_TOOLS);
+    assert_eq!(tool_names(&router).await, expected_legacy);
+
+    // transactions on <= 0.3.1 falls back to querying without `version`
+    let txns = structured(&router, "transactions", json!({"keyword": "cafe"})).await;
+    assert_eq!(
+        columns(&txns),
+        ["date", "time", "id", "flag", "payee", "narration", "tags", "links", "accounts"]
+    );
 
     let priced = structured(&router, "add_price", json!({"date": "2024-03-15", "currency": "USD", "amount": "7.30"})).await;
     assert_eq!(priced["recorded"], true, "{priced}");

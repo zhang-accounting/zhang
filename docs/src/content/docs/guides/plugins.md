@@ -56,7 +56,7 @@ Outside its own memory, a plugin can do nothing that its directive does not gran
 |---|---|---|
 | `allowed_hosts` | make HTTP requests to these hosts, among those the server allows. Repeat the key for several hosts. | no network access |
 | `allowed_paths` | read these files and directories of the ledger. Repeat the key for several. | no file access |
-| `allowed_writes` | add entries of these kinds to your ledger files, `"transaction"`, `"open"` or `"price"`, when it serves a request (a recording assistant, say), and only when `zhang serve` runs with `--plugins write` (`ZHANG_PLUGINS=write`). Repeat the key for several. | no writes |
+| `allowed_writes` | write directives of these kinds to your ledger files, `"transaction"`, `"open"`, `"price"`, `"transaction_edit"` or `"transaction_delete"`, when it serves a request (a recording assistant, say), and only when `zhang serve` runs with `--plugins write` (`ZHANG_PLUGINS=write`). Each kind is granted independently. Repeat the key for several. | no writes |
 | `timeout` | run each call for up to this long, at most what the server allows: whole seconds (`"90"`) or a number with a unit `ms`, `s`, `m` or `h` (`"500ms"`, `"2m"`) | 60 seconds, at most the server's limit (30 seconds unless set) |
 | `seed` | nothing more. Any text: it changes the seed the plugin derives random values from. | the default seed |
 
@@ -80,8 +80,8 @@ About `allowed_paths`:
 
 About `allowed_writes`:
 
-- It only works for a router plugin that declares it writes (the plugin's author decides), and only for the kinds you grant: a plugin granted `"transaction"` cannot open an account.
-- An entry a plugin adds goes through the same checks and into the same file as one you record in the web UI, and is appended as text, exactly as the plugin previewed it: nothing is edited or deleted, and Zhang adds nothing of its own. The ledger reloads after each write, as after one of yours, and the server logs one line per write.
+- It only works for a router plugin that declares it writes (the plugin's author decides), and only for the kinds you grant: each kind is orthogonal, so granting `"transaction"` never grants `"open"`, `"transaction_edit"` or `"transaction_delete"`.
+- Append writes (`"transaction"`, `"open"`, `"price"`) go through the same checks and into the same file as entries recorded in the web UI, and never modify existing entries; `"transaction_edit"` and `"transaction_delete"` replace or remove a single existing transaction in place by `id` and `version` with optimistic locking. The ledger reloads after each write, and the server logs one line per write.
 - A plugin written for people shows you each entry before adding it. Grant writes only to a plugin you trust.
 
 A value Zhang cannot use, such as `timeout: "soon"`, is reported as a [`ParseInvalidMeta`](/reference/error-codes/#parseinvalidmeta) error on the `plugin` directive, and the plugin gets the default.
@@ -134,7 +134,7 @@ What the sandbox prevents:
 
 - network access, except to the public addresses of the hosts in `allowed_hosts` that the server allows;
 - reading files, except those `allowed_paths` grants inside the ledger root;
-- writing files, including your ledger files, except appending the kinds of entries `allowed_writes` grants, when the server allows writes;
+- writing files, including your ledger files, except the kinds of ledger writes `allowed_writes` grants, when the server allows writes;
 - running longer than its `timeout`;
 - using more memory than the server allows, 256 MiB per plugin instance unless the `ZHANG_PLUGIN_MAX_MEMORY` environment variable of `zhang serve` sets another size (such as `512MiB`).
 
