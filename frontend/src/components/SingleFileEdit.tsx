@@ -266,6 +266,8 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
 
   const syntaxSourceLabel = t('raw_edit.diagnostic_source_syntax');
 
+  const activeDialect = dialect ?? dialectRef.current;
+
   const reconcileServerDiagnosticsAfterHistory = useCallback(
     (editorView: EditorView) => {
       if (!editorView.dom.isConnected || fileServerErrors.length === 0) return;
@@ -278,12 +280,13 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
         docText,
         (err) => t(`ERROR.${err.error_type}`, { defaultValue: err.error_type, meta: err.metas }),
         ledgerLabel,
+        activeDialect,
       );
       if (reconciled !== null) {
         applyServerDiagnostics(editorView, reconciled);
       }
     },
-    [fileServerErrors, t],
+    [activeDialect, fileServerErrors, t],
   );
 
   const onHistoryChangeRef = useRef(reconcileServerDiagnosticsAfterHistory);
@@ -319,9 +322,10 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
       (err) => t(`ERROR.${err.error_type}`, { defaultValue: err.error_type, meta: err.metas }),
       ledgerLabel,
       reloadFailure === undefined,
+      activeDialect,
     );
     applyServerDiagnostics(view, mappedServer);
-  }, [fileServerErrors, reloadFailure, t, view]);
+  }, [activeDialect, fileServerErrors, reloadFailure, t, view]);
 
   // Push server-side ledger errors into the CM6 `StateField` only when server errors, reload status,
   // language, or editor view change — never on keystrokes, so CM6 natively maps both syntax and

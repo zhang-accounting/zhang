@@ -1,7 +1,7 @@
 import type { Diagnostic } from '@codemirror/lint';
 import { type ChangeDesc, MapMode } from '@codemirror/state';
 import type { LedgerError } from '../utils/ledger-errors.ts';
-import type { WasmDiagnostic } from './protocol.ts';
+import type { LedgerDialect, WasmDiagnostic } from './protocol.ts';
 
 export interface DiagnosticDoc {
   readonly length: number;
@@ -83,11 +83,49 @@ function lineTextAt(docText: string, doc: DiagnosticDoc, lineNumber: number): st
   return raw.endsWith('\r') ? raw.slice(0, -1) : raw;
 }
 
-function matchesLineEndOrComment(actualLine: string, expectedLine: string): boolean {
+/**
+ * Matches an indented posting that starts with a `#` or `*` flag followed by horizontal whitespace
+ * and a valid ledger account name (mirroring `indented_posting_after_flag` in `zhang-syntax`).
+ */
+const INDENTED_FLAGGED_POSTING_RE = /^[#*][ \t]+(?:Assets|Liabilities|Equity|Income|Expenses)(?::[^":(), \t\n\r]+)+/;
+
+function matchesLineEndOrComment(actualLine: string, expectedLine: string, dialect: LedgerDialect): boolean {
   if (actualLine === expectedLine) return true;
   if (!actualLine.startsWith(expectedLine)) return false;
   const trailing = actualLine.slice(expectedLine.length).trimStart();
-  return trailing === '' || trailing.startsWith(';') || trailing.startsWith('//');
+  if (trailing === '' || trailing.startsWith(';') || trailing.startsWith('//') || trailing.startsWith('#')) {
+    return true;
+  }
+  if (dialect === 'beancount' && trailing.startsWith('*')) {
+    const beforeStar = expectedLine.trimEnd();
+    const prevChar = beforeStar[beforeStar.length - 1] ?? '';
+    if (prevChar !== ')' && !(prevChar >= '0' && prevChar <= '9')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether an indented non-blank line (`trimmed`) is a whole-line comment in `dialect`, matching
+ * `Dialect::comment_prefix` + `indented_posting_after_flag` in `zhang-syntax`:
+ * - `;` and `//` are always comments.
+ * - `#` is always a comment in `zhang`, and a comment in `beancount` unless followed by whitespace
+ *   and an account name (a `#`-flagged posting).
+ * - `*` is a comment only in `beancount` unless followed by whitespace and an account name (a
+ *   `*`-flagged posting).
+ */
+function isIndentedCommentLine(trimmed: string, dialect: LedgerDialect): boolean {
+  if (trimmed.startsWith(';') || trimmed.startsWith('//')) {
+    return true;
+  }
+  if (trimmed.startsWith('#')) {
+    return dialect === 'zhang' || !INDENTED_FLAGGED_POSTING_RE.test(trimmed);
+  }
+  if (dialect === 'beancount' && trimmed.startsWith('*')) {
+    return !INDENTED_FLAGGED_POSTING_RE.test(trimmed);
+  }
+  return false;
 }
 
 /**
@@ -95,7 +133,7 @@ function matchesLineEndOrComment(actualLine: string, expectedLine: string): bool
  * continue immediately after `startLine`, meaning the directive in `docText` extends past the
  * matched `source` block.
  */
-function hasDirectiveContinuationBody(docText: string, doc: DiagnosticDoc, startLine: number): boolean {
+function hasDirectiveContinuationBody(docText: string, doc: DiagnosticDoc, startLine: number, dialect: LedgerDialect): boolean {
   for (let lineNum = startLine; lineNum <= doc.lines; lineNum++) {
     const line = lineTextAt(docText, doc, lineNum);
     if (line.length === 0 || (line[0] !== ' ' && line[0] !== '\t')) {
@@ -105,7 +143,7 @@ function hasDirectiveContinuationBody(docText: string, doc: DiagnosticDoc, start
     if (trimmed === '') {
       return false;
     }
-    if (trimmed.startsWith(';') || trimmed.startsWith('//')) {
+    if (isIndentedCommentLine(trimmed, dialect)) {
       continue;
     }
     return true;
@@ -113,7 +151,14 @@ function hasDirectiveContinuationBody(docText: string, doc: DiagnosticDoc, start
   return false;
 }
 
-function matchesSourceAtLine(docText: string, doc: DiagnosticDoc, lineNumber: number, column: number, sourceLines: readonly string[]): boolean {
+function matchesSourceAtLine(
+  docText: string,
+  doc: DiagnosticDoc,
+  lineNumber: number,
+  column: number,
+  sourceLines: readonly string[],
+  dialect: LedgerDialect,
+): boolean {
   if (sourceLines.length === 0 || lineNumber < 1 || lineNumber + sourceLines.length - 1 > doc.lines) {
     return false;
   }
@@ -121,10 +166,10 @@ function matchesSourceAtLine(docText: string, doc: DiagnosticDoc, lineNumber: nu
   const colOffset = column > 1 ? Math.min(column - 1, firstLine.length) : 0;
 
   if (sourceLines.length === 1) {
-    if (!matchesLineEndOrComment(firstLine.slice(colOffset), sourceLines[0])) {
+    if (!matchesLineEndOrComment(firstLine.slice(colOffset), sourceLines[0], dialect)) {
       return false;
     }
-    return column > 1 || !hasDirectiveContinuationBody(docText, doc, lineNumber + 1);
+    return column > 1 || !hasDirectiveContinuationBody(docText, doc, lineNumber + 1, dialect);
   }
 
   if (firstLine.slice(colOffset) !== sourceLines[0]) {
@@ -136,10 +181,10 @@ function matchesSourceAtLine(docText: string, doc: DiagnosticDoc, lineNumber: nu
     }
   }
   const lastLine = lineTextAt(docText, doc, lineNumber + sourceLines.length - 1);
-  if (!matchesLineEndOrComment(lastLine, sourceLines[sourceLines.length - 1])) {
+  if (!matchesLineEndOrComment(lastLine, sourceLines[sourceLines.length - 1], dialect)) {
     return false;
   }
-  return column > 1 || !hasDirectiveContinuationBody(docText, doc, lineNumber + sourceLines.length);
+  return column > 1 || !hasDirectiveContinuationBody(docText, doc, lineNumber + sourceLines.length, dialect);
 }
 
 /**
@@ -151,7 +196,13 @@ function matchesSourceAtLine(docText: string, doc: DiagnosticDoc, lineNumber: nu
  * unique location in `docText`, relocates onto its first line; otherwise returns `null` to omit
  * the stale marker.
  */
-function resolveServerErrorRange(error: LedgerError, docText: string, doc: DiagnosticDoc, allowUnverifiedLine: boolean): { from: number; to: number } | null {
+function resolveServerErrorRange(
+  error: LedgerError,
+  docText: string,
+  doc: DiagnosticDoc,
+  allowUnverifiedLine: boolean,
+  dialect: LedgerDialect,
+): { from: number; to: number } | null {
   if (doc.lines === 0) return null;
 
   const rawLine = error.span?.line;
@@ -174,7 +225,7 @@ function resolveServerErrorRange(error: LedgerError, docText: string, doc: Diagn
     if (source === '') {
       return allowUnverifiedLine ? rangeOnLine(rawLine, rawColumn) : null;
     }
-    if (matchesSourceAtLine(docText, doc, rawLine, rawColumn, sourceLines)) {
+    if (matchesSourceAtLine(docText, doc, rawLine, rawColumn, sourceLines, dialect)) {
       return rangeOnLine(rawLine, rawColumn);
     }
   } else if (source === '') {
@@ -188,7 +239,7 @@ function resolveServerErrorRange(error: LedgerError, docText: string, doc: Diagn
     let matchedLine: number | null = null;
     const maxStartLine = doc.lines - sourceLines.length + 1;
     for (let lineNum = 1; lineNum <= maxStartLine; lineNum++) {
-      if (matchesSourceAtLine(docText, doc, lineNum, rawColumn, sourceLines)) {
+      if (matchesSourceAtLine(docText, doc, lineNum, rawColumn, sourceLines, dialect)) {
         if (matchedLine !== null) {
           return null;
         }
@@ -218,13 +269,14 @@ export function mapServerErrorsToDiagnostics(
   formatTitle: (error: LedgerError) => string,
   sourceLabel: string,
   allowUnverifiedLine = true,
+  dialect: LedgerDialect = 'zhang',
 ): ServerDiagnostic[] {
   const doc = docFromText(docText);
   if (doc.lines === 0) return [];
   const mapped: ServerDiagnostic[] = [];
   for (let i = 0; i < errors.length; i++) {
     const error = errors[i];
-    const range = resolveServerErrorRange(error, docText, doc, allowUnverifiedLine);
+    const range = resolveServerErrorRange(error, docText, doc, allowUnverifiedLine, dialect);
     if (!range) continue;
     mapped.push({
       from: range.from,
@@ -316,9 +368,10 @@ export function restoreMissingServerDiagnostics(
   docText: string,
   formatTitle: (error: LedgerError) => string,
   sourceLabel: string,
+  dialect: LedgerDialect = 'zhang',
 ): ServerDiagnostic[] | null {
   if (errors.length === 0) return null;
-  const verified = mapServerErrorsToDiagnostics(errors, docText, formatTitle, sourceLabel, false);
+  const verified = mapServerErrorsToDiagnostics(errors, docText, formatTitle, sourceLabel, false, dialect);
   if (verified.length === 0) return null;
 
   const verifiedByKey = new Map<string, ServerDiagnostic>();

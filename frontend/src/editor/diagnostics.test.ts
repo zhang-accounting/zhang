@@ -447,3 +447,54 @@ test('restoreMissingServerDiagnostics deduplicates by server error identity when
     active = reconciled;
   }
 });
+
+test('dialect comment prefixes (# and beancount *) preserve errors without misclassifying flagged postings', () => {
+  const balanceLine = '2026-02-02 balance Assets:Cash 999.00 CNY';
+  const errBal: LedgerError = {
+    id: 'err-bal-comment',
+    error_type: 'AccountBalanceCheckError',
+    metas: {},
+    span: { start: 0, end: 0, content: balanceLine, filename: 'main.zhang', line: 1, column: 1 },
+  };
+
+  // Indented `#` comment after balance/note/close/pad must keep the error in both dialects.
+  assert.equal(mapServerErrorsToDiagnostics([errBal], `${balanceLine}\n  # c\n`, (e) => e.error_type, 'Ledger', true, 'zhang').length, 1);
+  assert.equal(mapServerErrorsToDiagnostics([errBal], `${balanceLine}\n  # c\n`, (e) => e.error_type, 'Ledger', true, 'beancount').length, 1);
+
+  // Indented `*` comment in beancount keeps the error; trailing `#` and beancount `*` inline comments also match.
+  assert.equal(mapServerErrorsToDiagnostics([errBal], `${balanceLine}\n  * c\n`, (e) => e.error_type, 'Ledger', true, 'beancount').length, 1);
+  assert.equal(mapServerErrorsToDiagnostics([errBal], `${balanceLine} # inline\n`, (e) => e.error_type, 'Ledger', true, 'zhang').length, 1);
+  assert.equal(mapServerErrorsToDiagnostics([errBal], `${balanceLine} * inline\n`, (e) => e.error_type, 'Ledger', true, 'beancount').length, 1);
+
+  // Guard: indented `# Assets:...` (beancount posting flag) and `* Assets:...` (both dialects) are real postings, not comments.
+  const incompleteMetro = '2026-04-11 * "Metro" "Commute"\n  Expenses:Transit 100.00 CNY';
+  const errIncomplete: LedgerError = {
+    id: 'err-inc-flag',
+    error_type: 'UnbalancedTransaction',
+    metas: {},
+    span: { start: 0, end: 0, content: incompleteMetro, filename: 'main.bean', line: 1, column: 1 },
+  };
+  assert.equal(
+    mapServerErrorsToDiagnostics([errIncomplete], `${incompleteMetro}\n  # Assets:Bank -100.00 CNY\n`, (e) => e.error_type, 'Ledger', false, 'beancount')
+      .length,
+    0,
+    'beancount #-flagged posting must be treated as a continuation body, not a comment',
+  );
+  assert.equal(
+    mapServerErrorsToDiagnostics([errIncomplete], `${incompleteMetro}\n  * Assets:Bank -100.00 CNY\n`, (e) => e.error_type, 'Ledger', false, 'beancount')
+      .length,
+    0,
+    'beancount *-flagged posting must be treated as a continuation body, not a comment',
+  );
+  assert.equal(
+    mapServerErrorsToDiagnostics([errIncomplete], `${incompleteMetro}\n  * Assets:Bank -100.00 CNY\n`, (e) => e.error_type, 'Ledger', false, 'zhang').length,
+    0,
+    'zhang *-flagged posting must be treated as a continuation body, not a comment',
+  );
+  // Indented `#` comment followed by an actual balancing posting still rejects the completed transaction.
+  assert.equal(
+    mapServerErrorsToDiagnostics([errIncomplete], `${incompleteMetro}\n  # comment\n  Assets:Bank -100.00 CNY\n`, (e) => e.error_type, 'Ledger', false, 'zhang')
+      .length,
+    0,
+  );
+});
