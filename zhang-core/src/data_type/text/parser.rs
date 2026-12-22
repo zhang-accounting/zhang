@@ -16,9 +16,9 @@ use std::str::FromStr;
 use bigdecimal::BigDecimal;
 use chrono::{NaiveDate, NaiveDateTime};
 use nom::branch::alt;
-use nom::bytes::complete::{tag, take_while, take_while1, take_while_m_n};
+use nom::bytes::complete::{tag, take_while1};
 use nom::character::complete::{char, line_ending, not_line_ending, one_of, satisfy, space0, space1};
-use nom::combinator::{eof, map, map_res, opt, peek, recognize, value, verify};
+use nom::combinator::{eof, map, map_res, opt, peek, recognize, value};
 use nom::multi::{many0, many1, many_m_n, separated_list1};
 use nom::sequence::{delimited, pair, preceded, terminated, tuple};
 use nom::IResult;
@@ -26,6 +26,10 @@ use zhang_ast::account::is_account_component_char;
 use zhang_ast::amount::{number_in_range as in_range, Amount};
 use zhang_ast::*;
 use zhang_shared::decimal;
+use zhang_syntax::lex::{account_type, commodity_name_raw, date_hour_raw, date_only_raw, datetime_raw, number_raw, zhang_comment_prefix};
+pub use zhang_syntax::lex::{
+    blank_line, comma_separator, indentation_width, is_digit, is_flag_char, is_posting_flag_char, line_column, meta_key, offset, unquote_string_raw,
+};
 
 use crate::utils::string_::{invalid_escape_at, quoted_string};
 use crate::utils::BOM;
@@ -44,23 +48,9 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Byte offset of `sub` (which must be a sub-slice of `original`) within `original`.
-pub fn offset(original: &str, sub: &str) -> usize {
-    sub.as_ptr() as usize - original.as_ptr() as usize
-}
-
-pub fn is_digit(c: char) -> bool {
-    c.is_ascii_digit()
-}
-
 // ---------------------------------------------------------------------------
 // low level tokens
 // ---------------------------------------------------------------------------
-
-/// A whitespace-only line together with its terminating newline.
-pub fn blank_line(i: &str) -> IResult<&str, ()> {
-    value((), pair(space0, line_ending))(i)
-}
 
 /// The leaves of the grammar where a zhang file and a beancount file differ. The rest of the grammar is one, read with
 /// the leaves of the format: comments, metadata, postings and transactions. zhang's leaves are [`ZhangText`]; the
@@ -83,7 +73,7 @@ impl Leaves for ZhangText {
     /// that is neither is an error, never a comment. The beancount parser has its own prefixes, `*`
     /// among them for the org-mode headings beancount ignores.
     fn comment_prefix(i: &str) -> IResult<&str, &str> {
-        alt((tag("//"), tag(";"), tag("#")))(i)
+        zhang_comment_prefix(i)
     }
 
     /// `posting_flag = ("*" | "!" | "&" | "?" | "%" | ASCII_ALPHA_UPPER) space+`: the flag of a
@@ -128,12 +118,6 @@ pub fn valuable_comment_body<L: Leaves>(i: &str) -> IResult<&str, String> {
     Ok((i, body.to_string()))
 }
 
-/// `unquote_string`: a bare word terminated by whitespace, quote, colon, paren or
-/// comma.
-pub fn unquote_string_raw(i: &str) -> IResult<&str, &str> {
-    take_while1(|c: char| !matches!(c, '"' | ':' | '(' | ')' | ',' | ' ' | '\t' | '\n' | '\r'))(i)
-}
-
 /// `quote_string = "\"" inner "\""`, decoded by [`quoted_string`]: only `\"` and
 /// `\\` must be escaped, unknown escapes such as `\d` are kept verbatim and the
 /// escapes older zhang versions wrote (`\$`, `` \` ``, `\u{a0}`) are still read. A
@@ -150,18 +134,7 @@ pub fn string(i: &str) -> IResult<&str, ZhangString> {
 
 /// `commodity_name = ASCII_ALPHA (ASCII_ALPHANUMERIC | "." | "_" | "-" | "'")*`
 pub fn commodity_name(i: &str) -> IResult<&str, String> {
-    map(
-        recognize(pair(
-            satisfy(|c: char| c.is_ascii_alphabetic()),
-            take_while(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '\'')),
-        )),
-        |s: &str| s.to_string(),
-    )(i)
-}
-
-/// `account_type = "Assets" | "Liabilities" | "Equity" | "Income" | "Expenses"`
-fn account_type(i: &str) -> IResult<&str, &str> {
-    alt((tag("Assets"), tag("Liabilities"), tag("Equity"), tag("Income"), tag("Expenses")))(i)
+    map(commodity_name_raw, str::to_string)(i)
 }
 
 /// `account_name = account_type (":" account_component)+`, where an `account_component` is one or more characters of
@@ -184,46 +157,18 @@ pub fn account_name(i: &str) -> IResult<&str, Account> {
 // dates
 // ---------------------------------------------------------------------------
 
-fn date_only_raw(i: &str) -> IResult<&str, &str> {
-    recognize(tuple((
-        take_while_m_n(4, 4, is_digit),
-        char('-'),
-        take_while_m_n(1, 2, is_digit),
-        char('-'),
-        take_while_m_n(1, 2, is_digit),
-    )))(i)
-}
-
 pub fn date_only(i: &str) -> IResult<&str, Date> {
     map_res(date_only_raw, |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").map(Date::Date))(i)
 }
 
 fn datetime(i: &str) -> IResult<&str, Date> {
-    map_res(
-        recognize(tuple((
-            date_only_raw,
-            char(' '),
-            take_while_m_n(1, 2, is_digit),
-            char(':'),
-            take_while_m_n(1, 2, is_digit),
-            char(':'),
-            take_while_m_n(1, 2, is_digit),
-        ))),
-        |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").map(Date::Datetime),
-    )(i)
+    map_res(datetime_raw, |s: &str| {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").map(Date::Datetime)
+    })(i)
 }
 
 fn date_hour(i: &str) -> IResult<&str, Date> {
-    map_res(
-        recognize(tuple((
-            date_only_raw,
-            char(' '),
-            take_while_m_n(1, 2, is_digit),
-            char(':'),
-            take_while_m_n(1, 2, is_digit),
-        ))),
-        |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").map(Date::DateHour),
-    )(i)
+    map_res(date_hour_raw, |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").map(Date::DateHour))(i)
 }
 
 // ---------------------------------------------------------------------------
@@ -235,12 +180,7 @@ fn date_hour(i: &str) -> IResult<&str, Date> {
 /// ([`OUT_OF_RANGE`]), a failure at the literal, as an operand beyond it is: alone, `1e999999999` reads, and is
 /// then written out in plain notation, or added to a balance, with as many digits as its exponent says.
 fn number(i: &str) -> IResult<&str, BigDecimal> {
-    let (rest, text) = recognize(tuple((
-        take_while1(is_digit),
-        take_while(|c: char| is_digit(c) || matches!(c, ',' | '_')),
-        opt(pair(char('.'), take_while(is_digit))),
-        opt(tuple((one_of("eE"), opt(one_of("+-")), take_while1(is_digit)))),
-    )))(i)?;
+    let (rest, text) = number_raw(i)?;
     let number = BigDecimal::from_str(&text.replace([',', '_'], "")).map_err(|_| nom::Err::Error(nom::error::Error::new(i, nom::error::ErrorKind::MapRes)))?;
     if !in_range(&number) {
         return Err(arithmetic_failure(i, OUT_OF_RANGE));
@@ -464,20 +404,6 @@ fn posting_unit<L: Leaves>(i: &str) -> IResult<&str, (Option<Amount>, Option<Pos
     Ok((i, (amount, Some(meta))))
 }
 
-/// Whether `c` is a flag of its own: `*`, `!`, `#`, `&`, `?`, `%` or an uppercase ASCII letter, the
-/// characters beancount 3 reads as the flag of a transaction or of a posting.
-pub fn is_flag_char(c: char) -> bool {
-    matches!(c, '*' | '!' | '#' | '&' | '?' | '%') || c.is_ascii_uppercase()
-}
-
-/// Whether `c` is the flag of a posting in a zhang file: a [flag character](is_flag_char) other
-/// than `#`. An indented line starting with `#` is a comment in zhang, such as a posting commented
-/// out with `# Assets:Cash -10 CNY`, and stays one: a comment never becomes a posting. `*` is a
-/// posting flag, as in beancount: `* Assets:Cash -10 CNY` is a posting flagged `*`.
-pub fn is_posting_flag_char(c: char) -> bool {
-    is_flag_char(c) && c != '#'
-}
-
 /// `flag_char = "*" | "!" | "#" | "&" | "?" | "%" | ASCII_ALPHA_UPPER`
 pub fn flag_char(i: &str) -> IResult<&str, Flag> {
     map(satisfy(is_flag_char), |c| Flag::from_str(&c.to_string()).expect("invalid flag"))(i)
@@ -530,12 +456,6 @@ pub enum TransactionLine {
     Meta((String, ZhangString)),
     /// a comment or a whitespace-only line
     Other,
-}
-
-/// The width in columns of the leading whitespace `indent` of a line; a tab advances to
-/// the next multiple of four columns.
-pub fn indentation_width(indent: &str) -> usize {
-    indent.chars().fold(0, |width, c| if c == '\t' { (width / 4 + 1) * 4 } else { width + 1 })
 }
 
 /// A single indented line inside a transaction: a posting, a metadata pair, or an
@@ -608,15 +528,6 @@ pub fn tag_and_link_sets(i: &str) -> IResult<&str, TagAndLinkSets> {
 // metadata
 // ---------------------------------------------------------------------------
 
-/// An unquoted metadata key: a bare word that does not start with a comment prefix, so an
-/// indented line such as `;path: "C:\x"` stays a comment, nor with `*`. The exporter writes any
-/// other key quoted, for both formats, and `*` starts a comment in a beancount file: a key this
-/// grammar reads bare reads back as a key in either format. In a zhang file `*path: "x"` is then
-/// neither metadata nor a comment, and an error.
-pub fn meta_key(i: &str) -> IResult<&str, &str> {
-    verify(unquote_string_raw, |key: &str| ZhangText::comment_prefix(key).is_err() && !key.starts_with('*'))(i)
-}
-
 /// Where a bare metadata value may end: the end of the input or of the line, whitespace, or a
 /// `;` comment.
 fn bare_value_end(i: &str) -> IResult<&str, ()> {
@@ -678,10 +589,6 @@ pub fn directive_metas<L: Leaves>(i: &str) -> IResult<&str, Option<Meta>> {
 // ---------------------------------------------------------------------------
 // directive bodies (everything after `date keyword`); the `pub` ones are beancount's too, which reads them as they are
 // ---------------------------------------------------------------------------
-
-pub fn comma_separator(i: &str) -> IResult<&str, ()> {
-    value((), tuple((space0, char(','), space0)))(i)
-}
 
 pub fn open_body(date: Date, i: &str) -> IResult<&str, Directive> {
     let (i, _) = space1(i)?;
@@ -1278,15 +1185,6 @@ fn error_at(original: &str, rest: &str, message: &str) -> ParseError {
     ParseError {
         message: format!("failed to parse zhang file: {} at line {}, column {}", message, line, column),
     }
-}
-
-/// The 1-based line and column of byte `offset` in `text`, the column counting characters. `from` is the
-/// `(line, byte offset)` of a position already known, at or before `offset`, so a caller walking a file counts
-/// every line once; `(1, 0)` is the start of the text.
-pub fn line_column(text: &str, from: (usize, usize), offset: usize) -> (usize, usize) {
-    let line = from.0 + text[from.1..offset].bytes().filter(|byte| *byte == b'\n').count();
-    let line_start = text[..offset].rfind('\n').map_or(0, |index| index + 1);
-    (line, text[line_start..offset].chars().count() + 1)
 }
 
 /// Parse a full zhang text file into a list of spanned directives.

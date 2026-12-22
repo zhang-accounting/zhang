@@ -177,6 +177,50 @@ jobs:
         run: wasm-pack pack
         working-directory: ./bindings/wasm
 
+  editor-wasm:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: cache month
+        id: month
+        shell: bash
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: clippy
+          target: wasm32-unknown-unknown
+          cache-key: ${{ steps.month.outputs.month }}
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: 'v0.12.1'
+      - name: Clippy zhang-syntax and editor-wasm for wasm32
+        run: cargo clippy --target wasm32-unknown-unknown -p zhang-syntax -p zhang-editor-wasm -- -D warnings -D clippy::dbg_macro -A clippy::empty_docs
+      - name: Build editor-wasm (size-optimized)
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+          CARGO_PROFILE_RELEASE_LTO: true
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+          CARGO_PROFILE_RELEASE_PANIC: abort
+          CARGO_PROFILE_RELEASE_STRIP: true
+        run: wasm-pack build --release --target web
+        working-directory: ./bindings/editor-wasm
+      - name: Check editor-wasm size budget (<= 220 KiB raw, <= 80 KiB gzip)
+        shell: bash
+        working-directory: ./bindings/editor-wasm
+        run: |
+          WASM="pkg/zhang_editor_wasm_bg.wasm"
+          RAW_BYTES=$(wc -c < "$WASM")
+          GZIP_BYTES=$(gzip -9 -c "$WASM" | wc -c)
+          echo "editor-wasm raw:  ${RAW_BYTES} bytes (limit: 225280)"
+          echo "editor-wasm gzip: ${GZIP_BYTES} bytes (limit: 81920)"
+          test "$RAW_BYTES" -le 225280
+          test "$GZIP_BYTES" -le 81920
+      - name: Test editor-wasm in Node.js
+        run: wasm-pack test --node
+        working-directory: ./bindings/editor-wasm
+
   # builds the docs site on every pull request, so a broken page or link is caught before it lands;
   # deploys it only on pushes to main or develop
   docs:
@@ -319,7 +363,7 @@ jobs:
   # so adding a job or changing a matrix only needs a change here, not in the repository settings
   checks-passed:
     if: always()
-    needs: [frontend-style-check, frontend-build, test, wasm-test, docs, formatter, clippy-check, typo-checker, lua-runtime]
+    needs: [frontend-style-check, frontend-build, test, wasm-test, editor-wasm, docs, formatter, clippy-check, typo-checker, lua-runtime]
     runs-on: ubuntu-22.04
     steps:
       - name: Fail unless every required job passed

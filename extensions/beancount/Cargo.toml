@@ -8,6 +8,7 @@ edition = "2021"
 [dependencies]
 zhang-ast = { version = "0.3", path = "../../zhang-ast" }
 zhang-core = { version = "0.3", path = "../../zhang-core" }
+zhang-syntax = { version = "0.3", path = "../../zhang-syntax" }
 nom = "7"
 itertools = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }

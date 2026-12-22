@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "zhang-syntax",
     "zhang-core",
     "zhang-query",
     "zhang-shared",
@@ -9,6 +10,7 @@ members = [
     "zhang-cli",
     "extensions/*",
     "bindings/wasm",
+    "bindings/editor-wasm",
     "zhang-plugin-sdk",
     "zhang-plugin-sdk/examples/*",
     "zhang-testkit",
@@ -19,6 +21,7 @@ exclude = ["vendor/extism"]
 # Extism (its host calls answer `unavailable`), so they build, test and lint natively like every other crate.
 # The examples become real plugins only when built for wasm32-unknown-unknown (see zhang-server/tests/sdk_plugins.rs)
 default-members = [
+    "zhang-syntax",
     "zhang-core",
     "zhang-query",
     "zhang-shared",

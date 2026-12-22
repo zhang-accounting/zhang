@@ -377,6 +377,7 @@ dependencies = [
  "zhang-ast",
  "zhang-core",
  "zhang-query",
+ "zhang-syntax",
  "zhang-testkit",
 ]
 
@@ -6588,7 +6589,17 @@ dependencies = [
  "zhang-ast",
  "zhang-query",
  "zhang-shared",
+ "zhang-syntax",
  "zhang-testkit",
+]
+
+[[package]]
+name = "zhang-editor-wasm"
+version = "0.3.3"
+dependencies = [
+ "wasm-bindgen",
+ "wasm-bindgen-test",
+ "zhang-syntax",
 ]
 
 [[package]]
@@ -6725,6 +6736,14 @@ dependencies = [
  "http 1.5.0",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "zhang-syntax"
+version = "0.3.3"
+dependencies = [
+ "nom",
+ "unicode-width",
 ]
 
 [[package]]
