@@ -152,8 +152,17 @@ export default function SingleFileEdit({ path, line, lineSeq, onDirtyChange, onS
   // whose DOM is gone was destroyed by the reload; the next one reveals the line itself)
   const [view, setView] = useState<EditorView | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
   // Queue a save requested via Ctrl/Cmd+S while formatting is still in flight so it is never silently dropped.
   const pendingSaveAfterFormatRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleCreateEditor = useCallback((editorView: EditorView) => {
     viewRef.current = editorView;
@@ -196,14 +205,20 @@ export default function SingleFileEdit({ path, line, lineSeq, onDirtyChange, onS
   const onFormat = useCallback(
     async (targetView?: EditorView | null) => {
       if (formatting || saving || saved === null) return;
+      const activeView = targetView ?? viewRef.current;
       setFormatting(true);
       try {
-        await runFormat(targetView, false, MANUAL_FORMAT_TIMEOUT_MS);
+        await runFormat(activeView, false, MANUAL_FORMAT_TIMEOUT_MS);
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         toast.error(t('raw_edit.format_failed'), { description: message });
       } finally {
         setFormatting(false);
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const focusLostOrInside = activeEl === null || activeEl === document.body || Boolean(containerRef.current?.contains(activeEl));
+        if (mountedRef.current && activeView?.dom.isConnected && focusLostOrInside) {
+          activeView.focus();
+        }
       }
     },
     [formatting, runFormat, saved, saving, t],
@@ -450,6 +465,7 @@ export default function SingleFileEdit({ path, line, lineSeq, onDirtyChange, onS
 
   return (
     <div
+      ref={containerRef}
       className={cn('flex min-h-0 flex-col', className)}
       onKeyDown={(event) => {
         if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 's') {

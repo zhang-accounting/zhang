@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { EditorState } from '@codemirror/state';
-import { EditorView } from '@codemirror/view';
+import { EditorView, keymap } from '@codemirror/view';
 import {
   buildHoverDom,
   extractDefinitionSymbolAtPos,
@@ -17,8 +17,10 @@ import {
   resolveOutlineKeyAction,
   setFoldingRangesEffect,
   shouldFollowOutlinePointer,
+  shouldInterceptCompletionTab,
   shouldTriggerCompletion,
   toCodeMirrorCompletionResult,
+  zhangCompletionExtension,
   zhangDefinitionExtension,
 } from './lsp.ts';
 import type { WasmCompletionList, WasmDefinition, WasmDocumentSymbol, WasmFoldingRange } from './protocol.ts';
@@ -156,6 +158,122 @@ test('toCodeMirrorCompletionResult suppresses automatic popup on exact insert_te
   };
   assert.equal(isExactCompletionMatch(partialList, partialDoc), false);
   assert.ok(toCodeMirrorCompletionResult(partialList, partialDoc.length, { explicit: false, docText: partialDoc }));
+});
+
+test('shouldInterceptCompletionTab intercepts active and pending completable states without hijacking indentation', () => {
+  assert.equal(shouldInterceptCompletionTab('active', true, true, true), true);
+  assert.equal(shouldInterceptCompletionTab('pending', true, true, false), true);
+  assert.equal(shouldInterceptCompletionTab('pending', true, false, true), true);
+  assert.equal(shouldInterceptCompletionTab('pending', true, false, false), false);
+  assert.equal(shouldInterceptCompletionTab(null, true, false, true), false);
+  assert.equal(shouldInterceptCompletionTab('active', false, true, true), false);
+  assert.equal(shouldInterceptCompletionTab('pending', false, true, true), false);
+});
+
+test('zhangCompletionExtension Tab accepts during pending re-query without falling through to line indentation', async () => {
+  const { GlobalRegistrator } = await import('@happy-dom/global-registrator');
+  GlobalRegistrator.register();
+
+  try {
+    let ver = 1;
+    let indentFallbackCalls = 0;
+    const mockClient = {
+      nextVersion: () => ver++,
+      complete: async (source: string) => {
+        if (source.includes('Assets:Che')) {
+          return {
+            from: 2,
+            to: source.length,
+            is_incomplete: false,
+            items: [{ label: 'Assets:Checking', kind: 'account', detail: 'CNY', insert_text: 'Assets:Checking' }],
+          } satisfies WasmCompletionList;
+        }
+        if (source.includes('Assets:NoMatch')) {
+          return {
+            from: 2,
+            to: source.length,
+            is_incomplete: false,
+            items: [],
+          } satisfies WasmCompletionList;
+        }
+        return {
+          from: 2,
+          to: source.length,
+          is_incomplete: false,
+          items: [
+            { label: 'Assets:Cash', kind: 'account', detail: 'CNY', insert_text: 'Assets:Cash' },
+            { label: 'Assets:Checking', kind: 'account', detail: 'CNY', insert_text: 'Assets:Checking' },
+          ],
+        } satisfies WasmCompletionList;
+      },
+    } as unknown as EditorWorkerClient;
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const view = new EditorView({
+      parent: host,
+      state: EditorState.create({
+        doc: '  Assets:Ch',
+        selection: { anchor: 11 },
+        extensions: [
+          zhangCompletionExtension({ client: mockClient, dialect: 'zhang' }),
+          keymap.of([
+            {
+              key: 'Tab',
+              run: (v) => {
+                indentFallbackCalls += 1;
+                v.dispatch({ changes: { from: 0, to: 0, insert: '  ' } });
+                return true;
+              },
+            },
+          ]),
+        ],
+      }),
+    });
+
+    // Type 'e' -> transitions autocomplete into `pending` (before CM6's 100ms activateOnTypingDelay),
+    // then immediately press Tab at 0ms.
+    view.dispatch({
+      changes: { from: 11, to: 11, insert: 'e' },
+      selection: { anchor: 12 },
+      userEvent: 'input.type',
+    });
+    view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(indentFallbackCalls, 0, 'Tab during pending completion must never fall through to line indent');
+    assert.equal(view.state.doc.toString(), '  Assets:Checking');
+
+    // When a pending completion has zero candidates, Tab still does not indent the line.
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: '  Assets:NoMatc' },
+      selection: { anchor: 15 },
+    });
+    view.dispatch({
+      changes: { from: 15, to: 15, insert: 'h' },
+      selection: { anchor: 16 },
+      userEvent: 'input.type',
+    });
+    view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    assert.equal(indentFallbackCalls, 0);
+    assert.equal(view.state.doc.toString(), '  Assets:NoMatch');
+
+    // On a blank line (no completion pending/active), Tab still falls through to normal indentation.
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: '' },
+      selection: { anchor: 0 },
+    });
+    view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    assert.equal(indentFallbackCalls, 1);
+    assert.equal(view.state.doc.toString(), '  ');
+
+    view.destroy();
+    host.remove();
+  } finally {
+    await GlobalRegistrator.unregister();
+  }
 });
 
 test('isDefinitionModifier restricts macOS to Cmd and non-macOS to Ctrl', () => {

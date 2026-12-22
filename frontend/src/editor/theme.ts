@@ -31,6 +31,12 @@ export const TOKEN_CLASS_NAMES = [
 const syntaxColor = (chart: number, share = 80) => `color-mix(in oklch, var(--chart-${chart}) ${share}%, var(--foreground))`;
 
 /**
+ * High-contrast sRGB tint for compact completion kind badges on `--muted`, keeping every kind
+ * comfortably above 5:1 contrast in both light and dark themes.
+ */
+const completionIconColor = (chart: number) => `color-mix(in srgb, var(--chart-${chart}) 50%, var(--foreground))`;
+
+/**
  * Creates the CodeMirror 6 theme extension driven solely by the app's `global.css` semantic tokens
  * (`--card`, `--popover`, `--foreground`, `--muted-foreground`, `--sidebar-accent`, `--positive`,
  * `--destructive`), passing `{ dark: isDark }` so CodeMirror switches dark base rules cleanly
@@ -232,15 +238,15 @@ export function createZhangEditorTheme(isDark: boolean): Extension {
         backgroundColor: 'var(--muted)',
         color: 'var(--foreground-2)',
       },
-      '.cm-completionIcon-account::after': { content: '"A"', color: syntaxColor(3, 85) },
-      '.cm-completionIcon-commodity::after': { content: '"$"', color: syntaxColor(4, 65) },
-      '.cm-completionIcon-keyword::after': { content: '"K"', color: syntaxColor(5, 85) },
-      '.cm-completionIcon-payee::after': { content: '"@"', color: syntaxColor(1, 80) },
-      '.cm-completionIcon-tag::after': { content: '"#"', color: syntaxColor(5, 80) },
-      '.cm-completionIcon-link::after': { content: '"^"', color: syntaxColor(3, 85) },
-      '.cm-completionIcon-meta_key::after': { content: '"M"', color: syntaxColor(4, 65) },
-      '.cm-completionIcon-option::after': { content: '"O"', color: syntaxColor(2, 85) },
-      '.cm-completionIcon-budget::after': { content: '"B"', color: syntaxColor(2, 85) },
+      '.cm-completionIcon-account::after': { content: '"A"', color: completionIconColor(3) },
+      '.cm-completionIcon-commodity::after': { content: '"$"', color: completionIconColor(4) },
+      '.cm-completionIcon-keyword::after': { content: '"K"', color: completionIconColor(5) },
+      '.cm-completionIcon-payee::after': { content: '"@"', color: completionIconColor(1) },
+      '.cm-completionIcon-tag::after': { content: '"#"', color: completionIconColor(5) },
+      '.cm-completionIcon-link::after': { content: '"^"', color: completionIconColor(3) },
+      '.cm-completionIcon-meta_key::after': { content: '"M"', color: completionIconColor(4) },
+      '.cm-completionIcon-option::after': { content: '"O"', color: completionIconColor(2) },
+      '.cm-completionIcon-budget::after': { content: '"B"', color: completionIconColor(2) },
 
       // Hover card styling (account / commodity / directive / option) — all labels/badges >= 4.5:1
       '.cm-zhang-hover': {

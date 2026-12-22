@@ -4,9 +4,13 @@ import {
   type CompletionResult,
   acceptCompletion,
   autocompletion,
+  closeCompletion,
   completionKeymap,
   completionStatus,
+  currentCompletions,
+  insertCompletionText,
   moveCompletionSelection,
+  pickedCompletion,
 } from '@codemirror/autocomplete';
 import { foldGutter, foldKeymap, foldService } from '@codemirror/language';
 import { type ChangeDesc, type Extension, Prec, StateEffect, StateField } from '@codemirror/state';
@@ -463,15 +467,20 @@ export interface CompletionExtensionOptions {
 }
 
 /**
- * Accepts the highlighted completion on `Tab`, or selects and accepts the first candidate when
- * `selectOnOpen` is `false`. Returns `false` when no completion popup is active.
+ * Decides whether `Tab` should be intercepted by the completion handler rather than falling
+ * through to line indentation. Intercepts active popups and in-flight (`pending`) re-queries when
+ * the popup is visible or the cursor sits right after a completable token, while leaving empty-line
+ * and range indentation untouched.
  */
-function acceptOrFirstCompletion(view: EditorView): boolean {
-  if (completionStatus(view.state) !== 'active') return false;
-  if (acceptCompletion(view)) return true;
-  if (moveCompletionSelection(true)(view)) {
-    return acceptCompletion(view);
-  }
+export function shouldInterceptCompletionTab(
+  status: 'active' | 'pending' | null,
+  selectionEmpty: boolean,
+  hasVisiblePopup: boolean,
+  triggerable: boolean,
+): boolean {
+  if (!selectionEmpty) return false;
+  if (status === 'active') return true;
+  if (status === 'pending') return hasVisiblePopup || triggerable;
   return false;
 }
 
@@ -480,9 +489,12 @@ function acceptOrFirstCompletion(view: EditorView): boolean {
  *
  * Uses `selectOnOpen: false` so pressing `Enter` while typing a new tag, account, or completed
  * commodity inserts a normal newline instead of silently rewriting the ledger; users press `Tab` to
- * accept the top match or `ArrowDown`/`ArrowUp` + `Enter` to pick a specific item.
+ * accept the top match (including during fast keystroke re-queries when the popup is `pending`) or
+ * `ArrowDown`/`ArrowUp` + `Enter` to pick a specific item.
  */
 export function zhangCompletionExtension({ client, dialect }: CompletionExtensionOptions): Extension {
+  let pendingTabSeq = 0;
+
   const source = async (context: CompletionContext): Promise<CompletionResult | null> => {
     if (dialect === null) return null;
     if (!shouldTriggerCompletion(context.state.doc, context.pos, context.explicit, Boolean(context.view?.composing))) {
@@ -499,11 +511,66 @@ export function zhangCompletionExtension({ client, dialect }: CompletionExtensio
     }
   };
 
+  const acceptOrPendingCompletion = (view: EditorView): boolean => {
+    if (dialect === null || view.composing || !view.dom.isConnected) return false;
+    const selection = view.state.selection.main;
+    const status = completionStatus(view.state);
+    const hasVisiblePopup = currentCompletions(view.state).length > 0 || Boolean(view.dom.querySelector('.cm-tooltip-autocomplete'));
+    const triggerable = shouldTriggerCompletion(view.state.doc, selection.head, false, false);
+    if (!shouldInterceptCompletionTab(status, selection.empty, hasVisiblePopup, triggerable)) {
+      return false;
+    }
+
+    if (status === 'active') {
+      if (acceptCompletion(view)) return true;
+      if (moveCompletionSelection(true)(view) && acceptCompletion(view)) return true;
+    }
+
+    // Completion is still re-querying (`pending`) or temporarily disabled after a fast keystroke:
+    // consume `Tab` immediately so it never falls through to line indentation, then resolve and
+    // apply the top fresh candidate for the current cursor text.
+    const docText = view.state.doc.toString();
+    const pos = selection.head;
+    const seq = ++pendingTabSeq;
+    const version = client.nextVersion();
+    void client
+      .complete(docText, dialect, pos, version, COMPLETION_TIMEOUT_MS)
+      .then((list) => {
+        if (seq !== pendingTabSeq || !view.dom.isConnected || view.composing) return;
+        if (view.state.doc.toString() !== docText || view.state.selection.main.head !== pos) return;
+        if (list && list.items.length > 0) {
+          const item = list.items[0];
+          const from = Math.max(0, Math.min(list.from, docText.length));
+          const to = Math.max(from, Math.min(list.to, docText.length));
+          if (docText.slice(from, to) !== item.insert_text) {
+            const completion: Completion = {
+              label: item.label,
+              detail: item.detail ?? undefined,
+              type: item.kind,
+              apply: item.insert_text,
+            };
+            view.dispatch({
+              ...insertCompletionText(view.state, item.insert_text, from, to),
+              annotations: pickedCompletion.of(completion),
+            });
+          }
+        }
+        closeCompletion(view);
+      })
+      .catch(() => {
+        if (seq === pendingTabSeq && view.dom.isConnected) {
+          closeCompletion(view);
+        }
+      });
+    return true;
+  };
+
   return [
     autocompletion({
       override: [source],
       activateOnTyping: true,
       selectOnOpen: false,
+      interactionDelay: 0,
       icons: true,
       maxRenderedOptions: 80,
     }),
@@ -512,7 +579,7 @@ export function zhangCompletionExtension({ client, dialect }: CompletionExtensio
       keymap.of([
         {
           key: 'Tab',
-          run: acceptOrFirstCompletion,
+          run: acceptOrPendingCompletion,
         },
       ]),
     ),
