@@ -198,3 +198,56 @@ test('format times out when worker hangs, resets the worker, notifies reset list
   workers[1].emit({ type: 'format', id: workers[1].sent[0].id, version: workers[1].sent[0].version, text: '2026-04-01 * "Tea"\n' });
   assert.equal(await next, '2026-04-01 * "Tea"\n');
 });
+
+test('worker script load error (onerror) does not trigger onReset listeners or respawn loop', async () => {
+  let created = 0;
+  const client = new EditorWorkerClient(() => {
+    created++;
+    const worker = new MockWorker();
+    // Simulate a 404 or offline script load failure firing `onerror` immediately after creation.
+    queueMicrotask(() => {
+      worker.fail('Failed to load editor worker script');
+    });
+    return worker;
+  });
+
+  let resets = 0;
+  const unsubscribe = client.onReset(() => {
+    resets++;
+    // Mirrors highlightPlugin's onReset handler: would cause an infinite loop if called on `onerror`.
+    void client.analyze('2026-04-01 open Assets:Cash\n', 'zhang', client.nextVersion()).catch(() => {});
+  });
+
+  await assert.rejects(client.analyze('2026-04-01 open Assets:Cash\n', 'zhang', client.nextVersion()), /Failed to load editor worker script/);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  unsubscribe();
+  assert.equal(resets, 0, 'onerror must not notify onReset listeners');
+  assert.equal(created, 1, 'failed worker load must not spawn additional workers while idle');
+  assert.equal(client.isStarted, false);
+});
+
+test('synchronous onerror inside postMessage does not trigger onReset respawn loop', async () => {
+  let created = 0;
+  const client = new EditorWorkerClient(() => {
+    created++;
+    const worker = new MockWorker();
+    const originalPost = worker.postMessage.bind(worker);
+    worker.postMessage = (message) => {
+      originalPost(message);
+      worker.fail('Worker crashed synchronously');
+    };
+    return worker;
+  });
+
+  let resets = 0;
+  client.onReset(() => {
+    resets++;
+    void client.analyze('2026-04-01 open Assets:Cash\n', 'zhang', client.nextVersion()).catch(() => {});
+  });
+
+  await assert.rejects(client.analyze('2026-04-01 open Assets:Cash\n', 'zhang', client.nextVersion()), /Worker crashed synchronously/);
+  assert.equal(resets, 0);
+  assert.equal(created, 1);
+  assert.equal(client.isStarted, false);
+});

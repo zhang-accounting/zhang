@@ -35,7 +35,7 @@ export class EditorWorkerClient {
     this.createWorker = createWorker ?? (() => new Worker(new URL('./editor-worker.ts', import.meta.url), { type: 'module' }) as unknown as WorkerLike);
   }
 
-  /** Subscribes to worker resets (after a timeout or crash) so active editors can re-analyze immediately. */
+  /** Subscribes to worker resets triggered by a request timeout so active editors can re-analyze immediately. */
   onReset(listener: () => void): () => void {
     this.resetListeners.add(listener);
     return () => {
@@ -60,13 +60,15 @@ export class EditorWorkerClient {
     worker.onerror = (event) => {
       const err = new Error(event.message || 'Editor Web Worker error');
       this.rejectAll(err);
-      this.resetWorker();
+      // Do not notify reset listeners on worker script/runtime errors (e.g. 404 or offline):
+      // auto-reanalyzing from `onerror` would create an unbounded worker respawn loop.
+      this.resetWorker(false);
     };
     this.worker = worker;
     return worker;
   }
 
-  private resetWorker(): void {
+  private resetWorker(notifyListeners: boolean): void {
     const hadWorker = this.worker !== null;
     if (this.worker) {
       this.worker.onmessage = null;
@@ -74,7 +76,7 @@ export class EditorWorkerClient {
       this.worker.terminate();
       this.worker = null;
     }
-    if (hadWorker) {
+    if (hadWorker && notifyListeners) {
       for (const listener of [...this.resetListeners]) {
         listener();
       }
@@ -204,7 +206,7 @@ export class EditorWorkerClient {
         timer = setTimeout(() => {
           const error = new Error(`Editor worker ${request.type} timed out after ${timeoutMs}ms`);
           this.rejectAll(error);
-          this.resetWorker();
+          this.resetWorker(true);
         }, timeoutMs);
       }
 

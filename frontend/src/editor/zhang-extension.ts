@@ -147,7 +147,7 @@ export interface ZhangLanguageOptions {
  * - IME composition guard deferring async decoration/diagnostic updates while composing.
  * - Native CM6 `StateField` diagnostic channels so typing, IME, long-file edits, and deletions keep
  *   syntax and server diagnostics accurately positioned without React re-dispatch flicker.
- * - Automatic re-analysis if the Worker is reset after a timeout or crash.
+ * - Automatic re-analysis if the Worker is reset after a request timeout.
  * - `@codemirror/lint` support (`linter(null)` + `lintGutter` + `lintKeymap`) and `Shift-Alt-F` formatting shortcut.
  */
 export function zhangEditorExtension({

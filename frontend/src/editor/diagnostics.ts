@@ -213,3 +213,12 @@ export function mergeDiagnostics(syntax: readonly Diagnostic[], server: readonly
   if (syntax.length === 0 && server.length === 0) return [];
   return [...syntax, ...server].sort((a, b) => a.from - b.from || a.to - b.to);
 }
+
+/**
+ * Returns true when the editor buffer transitions from dirty back to the exact same `saved`
+ * snapshot (for example after Undo or Discard), so server diagnostics dropped when their
+ * directive was deleted can be immediately restored without firing on saves or normal typing.
+ */
+export function shouldRestoreServerDiagnosticsOnClean(prevDirty: boolean, nextDirty: boolean, prevSaved: string | null, nextSaved: string | null): boolean {
+  return prevDirty && !nextDirty && nextSaved !== null && prevSaved === nextSaved;
+}

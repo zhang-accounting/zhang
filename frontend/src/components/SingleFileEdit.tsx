@@ -11,7 +11,7 @@ import { toast } from 'sonner';
 import { base64Path, retrieveFile, runBuiltinWithTotal, updateFile } from '@/api/requests';
 import { EmptyState } from '@/components/layout';
 import { editorReducer, initialEditorState, isConflict, isDirty } from '@/components/single-file-edit-state';
-import { filterServerErrorsForFile, mapServerErrorsToDiagnostics } from '@/editor/diagnostics';
+import { filterServerErrorsForFile, mapServerErrorsToDiagnostics, shouldRestoreServerDiagnosticsOnClean } from '@/editor/diagnostics';
 import { readFormatOnSave, writeFormatOnSave } from '@/editor/format-on-save';
 import { computeLineDiffChanges, selectionLineRange } from '@/editor/line-diff';
 import { type LedgerDialect, normalizeDialect, resolveStickyDialect } from '@/editor/protocol';
@@ -69,8 +69,6 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
   const { content, saved, sha256, saving, conflict } = state;
   // bumped to load the file again on the user's request, after a refused save
   const [reloads, setReloads] = useState(0);
-  // bumped on discard so server diagnostics dropped during editing are restored cleanly
-  const [discardSeq, setDiscardSeq] = useState(0);
   const [formatting, setFormatting] = useState(false);
   const [formatOnSave, setFormatOnSave] = useState(() => readFormatOnSave());
   const formatOnSaveId = useId();
@@ -262,10 +260,7 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
     [dialect, onFormatShortcut, syntaxSourceLabel, workerClient],
   );
 
-  // Push server-side ledger errors into the CM6 `StateField` only when server errors, reload status,
-  // language, or explicit discard change — never on keystrokes, so CM6 natively maps both syntax and
-  // server diagnostics across typing, IME composition, long-file edits, and directive deletions.
-  useEffect(() => {
+  const syncServerDiagnostics = useCallback(() => {
     if (!view || !view.dom.isConnected) return;
     const ledgerLabel = t('raw_edit.diagnostic_source_ledger');
     const docText = view.state.doc.toString();
@@ -277,7 +272,25 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
       reloadFailure === undefined,
     );
     applyServerDiagnostics(view, mappedServer);
-  }, [discardSeq, fileServerErrors, reloadFailure, t, view]);
+  }, [fileServerErrors, reloadFailure, t, view]);
+
+  // Push server-side ledger errors into the CM6 `StateField` only when server errors, reload status,
+  // language, or editor view change — never on keystrokes, so CM6 natively maps both syntax and
+  // server diagnostics across typing, IME composition, long-file edits, and directive deletions.
+  useEffect(() => {
+    syncServerDiagnostics();
+  }, [syncServerDiagnostics]);
+
+  // When the buffer returns to the same saved snapshot (via Undo or Discard), recompute server
+  // diagnostics so any ledger warnings dropped when their directive was deleted reappear at once.
+  const prevCleanRef = useRef({ dirty, saved });
+  useEffect(() => {
+    const prev = prevCleanRef.current;
+    prevCleanRef.current = { dirty, saved };
+    if (shouldRestoreServerDiagnosticsOnClean(prev.dirty, dirty, prev.saved, saved)) {
+      syncServerDiagnostics();
+    }
+  }, [dirty, saved, syncServerDiagnostics]);
 
   const lineCount = useMemo(() => content.split('\n').length, [content]);
   const syntaxCount = diagnosticCounts.syntax;
@@ -418,8 +431,13 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
                 disabled={!dirty || saving || formatting}
                 onClick={() => {
                   if (saved === null) return;
+                  if (view && view.dom.isConnected && view.state.doc.toString() !== saved) {
+                    view.dispatch({
+                      changes: { from: 0, to: view.state.doc.length, insert: saved },
+                      userEvent: 'input.discard',
+                    });
+                  }
                   dispatch({ type: 'edited', content: saved });
-                  setDiscardSeq((seq) => seq + 1);
                 }}
               >
                 <RotateCcw />

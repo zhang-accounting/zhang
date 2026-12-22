@@ -10,6 +10,7 @@ import {
   mapWasmDiagnostics,
   mergeDiagnostics,
   normalizeLedgerFilePath,
+  shouldRestoreServerDiagnosticsOnClean,
 } from './diagnostics.ts';
 
 test('filterServerErrorsForFile matches normalized paths and skips other files', () => {
@@ -193,4 +194,48 @@ test('mapServerErrorsToDiagnostics handles stale line numbers after a failed ser
     span: { start: 0, end: 0, content: '', filename: 'data/2026/04.zhang', line: 2, column: 1 },
   };
   assert.equal(mapServerErrorsToDiagnostics([noSourceError], deletedDoc, (e) => e.error_type, 'Ledger', false).length, 0);
+});
+
+test('shouldRestoreServerDiagnosticsOnClean triggers only when returning to the same saved snapshot', () => {
+  const saved = '2026-04-11 * "Metro"\n  Expenses:Transit 100 CNY\n';
+
+  // Initial load: clean -> clean, saved changed from null.
+  assert.equal(shouldRestoreServerDiagnosticsOnClean(false, false, null, saved), false);
+  // First keystroke: clean -> dirty (must not fire during typing).
+  assert.equal(shouldRestoreServerDiagnosticsOnClean(false, true, saved, saved), false);
+  // Subsequent keystrokes: dirty -> dirty.
+  assert.equal(shouldRestoreServerDiagnosticsOnClean(true, true, saved, saved), false);
+  // Save completed: dirty -> clean, but `saved` changed to the newly written file.
+  assert.equal(shouldRestoreServerDiagnosticsOnClean(true, false, saved, `${saved}; edited\n`), false);
+  // Undo or Discard back to the exact saved snapshot: dirty -> clean with identical `saved`.
+  assert.equal(shouldRestoreServerDiagnosticsOnClean(true, false, saved, saved), true);
+});
+
+test('deleting an errored transaction and restoring the saved snapshot restores its server diagnostic', () => {
+  const metroBlock = '2026-04-11 * "Metro" "Unbalanced"\n  Expenses:Transit 100.00 CNY\n  Assets:Bank -80.00 CNY\n';
+  const saved = `; header\n${metroBlock}\n2026-04-14 * "Bookstore"\n  Expenses:Books 50.00 CNY\n  Assets:Bank -50.00 CNY\n`;
+  const serverErrors: LedgerError[] = [
+    {
+      id: 'err-metro',
+      error_type: 'UnbalancedTransaction',
+      metas: {},
+      span: { start: 0, end: 0, content: metroBlock.trimEnd(), filename: 'data/2026/04.zhang', line: 2, column: 1 },
+    },
+  ];
+
+  const initial = mapServerErrorsToDiagnostics(serverErrors, saved, (e) => e.error_type, 'Ledger');
+  assert.equal(initial.length, 1);
+
+  const delFrom = saved.indexOf(metroBlock);
+  const delTo = delFrom + metroBlock.length;
+  const deleteChanges = ChangeSet.of({ from: delFrom, to: delTo, insert: '' }, saved.length);
+  const afterDelete = mapDiagnosticsThroughChanges(initial, deleteChanges, true);
+  assert.equal(afterDelete.dropped, true);
+  assert.equal(afterDelete.items.length, 0);
+
+  // Returning to the saved snapshot (via Undo or Discard) triggers a clean re-map of server errors.
+  assert.equal(shouldRestoreServerDiagnosticsOnClean(true, false, saved, saved), true);
+  const restored = mapServerErrorsToDiagnostics(serverErrors, saved, (e) => e.error_type, 'Ledger');
+  assert.equal(restored.length, 1);
+  assert.equal(saved.slice(restored[0].from, restored[0].to), '2026-04-11 * "Metro" "Unbalanced"');
 });
