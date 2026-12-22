@@ -20,7 +20,8 @@ import {
 } from '@/editor/diagnostics';
 import { readFormatOnSave, writeFormatOnSave } from '@/editor/format-on-save';
 import { computeLineDiffChanges, selectionLineRange } from '@/editor/line-diff';
-import { type LedgerDialect, normalizeDialect, resolveStickyDialect } from '@/editor/protocol';
+import type { HoverLabels } from '@/editor/lsp';
+import { type LedgerDialect, type WasmDefinition, type WasmDocumentSymbol, normalizeDialect, resolveStickyDialect } from '@/editor/protocol';
 import { ZHANG_EDITOR_THEME } from '@/editor/theme';
 import { getSharedEditorWorkerClient } from '@/editor/worker-client';
 import { type DiagnosticCounts, applyServerDiagnostics, getServerDiagnostics, zhangEditorExtension } from '@/editor/zhang-extension';
@@ -40,8 +41,16 @@ interface Props {
   path: string;
   /** The line (1-based) to put the cursor on, scrolled into view, once the file is loaded; past the end of the file, its last line. */
   line?: number | null;
+  /** Monotonic sequence counter bumped on explicit jump requests so jumping to the same line twice still re-centers it. */
+  lineSeq?: number;
   /** Called whenever the buffer starts / stops differing from the saved file. */
   onDirtyChange?: (dirty: boolean) => void;
+  /** Called whenever the Wasm worker updates the outline symbols for this file. */
+  onSymbolsChange?: (symbols: readonly WasmDocumentSymbol[]) => void;
+  /** Called when the user triggers the file outline shortcut (`Cmd/Ctrl+Shift+O`). */
+  onOutlineShortcut?: () => void;
+  /** Called when the user invokes Go to Definition (`Cmd/Ctrl+Click` or `F12`) on a symbol with a known definition. */
+  onGoToDefinition?: (def: WasmDefinition) => void;
   className?: string;
 }
 
@@ -67,7 +76,7 @@ function revealLine(view: EditorView, line: number) {
  *
  * `line` opens the file at a line (the error list opens the file of an error at its directive, #493).
  */
-export default function SingleFileEdit({ path, line, onDirtyChange, className }: Props) {
+export default function SingleFileEdit({ path, line, lineSeq, onDirtyChange, onSymbolsChange, onOutlineShortcut, onGoToDefinition, className }: Props) {
   const { t } = useTranslation();
   const { resolvedTheme } = useTheme();
   const encodedPath = useMemo(() => base64Path(path), [path]);
@@ -153,7 +162,7 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
 
   useEffect(() => {
     if (view !== null && line != null && view.dom.isConnected) revealLine(view, line);
-  }, [view, line]);
+  }, [view, line, lineSeq]);
 
   const runFormat = useCallback(
     async (targetView?: EditorView | null, forceFullDocument = false, timeoutMs = MANUAL_FORMAT_TIMEOUT_MS): Promise<string | null> => {
@@ -296,6 +305,47 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
     onHistoryChangeRef.current(editorView);
   }, []);
 
+  const onSymbolsChangeRef = useRef(onSymbolsChange);
+  onSymbolsChangeRef.current = onSymbolsChange;
+  const handleSymbolsChange = useCallback((symbols: readonly WasmDocumentSymbol[]) => {
+    onSymbolsChangeRef.current?.(symbols);
+  }, []);
+
+  const onOutlineShortcutRef = useRef(onOutlineShortcut);
+  onOutlineShortcutRef.current = onOutlineShortcut;
+  const handleOutlineShortcut = useCallback(() => {
+    onOutlineShortcutRef.current?.();
+  }, []);
+
+  const onGoToDefinitionRef = useRef(onGoToDefinition);
+  onGoToDefinitionRef.current = onGoToDefinition;
+  const handleGoToDefinition = useCallback((def: WasmDefinition) => {
+    onGoToDefinitionRef.current?.(def);
+  }, []);
+
+  const handleDefinitionNotFound = useCallback(() => {
+    toast.info(t('raw_edit.definition_not_found'));
+  }, [t]);
+
+  const hoverLabels = useMemo<HoverLabels>(
+    () => ({
+      statusOpen: t('raw_edit.hover_status_open'),
+      statusClosed: t('raw_edit.hover_status_closed'),
+      alias: t('raw_edit.hover_alias'),
+      opened: t('raw_edit.hover_opened'),
+      closed: t('raw_edit.hover_closed'),
+      currencies: t('raw_edit.hover_currencies'),
+      balance: t('raw_edit.hover_balance'),
+      commodity: t('raw_edit.hover_commodity'),
+      precision: t('raw_edit.hover_precision'),
+      latestPrice: t('raw_edit.hover_latest_price'),
+      directive: t('raw_edit.hover_directive'),
+      option: t('raw_edit.hover_option'),
+      goToDefinitionHint: isMac ? t('raw_edit.hover_definition_hint_mac') : t('raw_edit.hover_definition_hint'),
+    }),
+    [isMac, t],
+  );
+
   const extensions = useMemo(
     () => [
       EditorView.lineWrapping,
@@ -304,12 +354,28 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
         client: workerClient,
         dialect,
         syntaxSourceLabel,
+        hoverLabels,
         onDiagnosticCountsChange: setDiagnosticCounts,
+        onSymbolsChange: handleSymbolsChange,
         onHistoryChange,
         onFormatShortcut,
+        onOutlineShortcut: handleOutlineShortcut,
+        onGoToDefinition: handleGoToDefinition,
+        onDefinitionNotFound: handleDefinitionNotFound,
       }),
     ],
-    [dialect, onFormatShortcut, onHistoryChange, syntaxSourceLabel, workerClient],
+    [
+      dialect,
+      handleDefinitionNotFound,
+      handleGoToDefinition,
+      handleOutlineShortcut,
+      handleSymbolsChange,
+      hoverLabels,
+      onFormatShortcut,
+      onHistoryChange,
+      syntaxSourceLabel,
+      workerClient,
+    ],
   );
 
   const syncServerDiagnostics = useCallback(() => {
@@ -381,9 +447,12 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
     <div
       className={cn('flex min-h-0 flex-col', className)}
       onKeyDown={(event) => {
-        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+        if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 's') {
           event.preventDefault();
           void onUpdate();
+        } else if (!event.defaultPrevented && (event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'o') {
+          event.preventDefault();
+          onOutlineShortcutRef.current?.();
         } else if (!event.defaultPrevented && event.altKey && event.shiftKey && (event.code === 'KeyF' || event.key.toLowerCase() === 'f')) {
           event.preventDefault();
           void onFormat();
@@ -404,6 +473,7 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
             width="100%"
             className="h-full [&_.cm-editor]:bg-card! [&_.cm-gutters]:bg-card! [&_.cm-activeLine]:bg-muted/40! [&_.cm-activeLineGutter]:bg-muted!"
             theme={resolvedTheme === 'dark' ? 'dark' : 'light'}
+            basicSetup={{ foldGutter: false, autocompletion: false }}
             extensions={extensions}
             onChange={(value) => dispatch({ type: 'edited', content: saved !== null && value === normalizeLf(saved) ? saved : value })}
             onCreateEditor={handleCreateEditor}

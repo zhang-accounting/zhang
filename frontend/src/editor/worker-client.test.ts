@@ -251,3 +251,132 @@ test('synchronous onerror inside postMessage does not trigger onReset respawn lo
   assert.equal(created, 1);
   assert.equal(client.isStarted, false);
 });
+
+test('setContext stays lazy before first request and automatically re-syncs after worker spawn and timeout reset', async () => {
+  const workers: MockWorker[] = [];
+  const client = new EditorWorkerClient(() => {
+    const w = new MockWorker();
+    workers.push(w);
+    return w;
+  });
+
+  const snapshotA = '{"operating_currency":"CNY","accounts":[{"name":"Assets:Bank"}]}';
+  await client.setContext(snapshotA);
+  assert.equal(client.isStarted, false, 'setContext must not eagerly spawn the worker');
+  assert.equal(workers.length, 0);
+
+  // First LSP request spawns the worker and posts set_context before the query.
+  const v1 = client.nextVersion();
+  const completePromise = client.complete('2026-04-01 open Assets:', 'zhang', 23, v1);
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].sent.length, 2);
+  assert.equal(workers[0].sent[0].type, 'set_context');
+  if (workers[0].sent[0].type === 'set_context') {
+    assert.equal(workers[0].sent[0].contextJson, snapshotA);
+  }
+  assert.equal(workers[0].sent[1].type, 'complete');
+
+  workers[0].emit({
+    type: 'complete',
+    id: workers[0].sent[1].id,
+    version: v1,
+    result: {
+      from: 16,
+      to: 23,
+      is_incomplete: false,
+      items: [{ label: 'Assets:Bank', kind: 'account', detail: null, insert_text: 'Assets:Bank' }],
+    },
+  });
+  const completion = await completePromise;
+  assert.ok(completion);
+  assert.equal(completion.items[0].label, 'Assets:Bank');
+
+  // Updating context while running immediately pushes the new snapshot to the active worker.
+  const snapshotB = '{"operating_currency":"USD","accounts":[{"name":"Assets:Wallet"}]}';
+  const syncPromise = client.setContext(snapshotB);
+  assert.equal(workers[0].sent.length, 3);
+  assert.equal(workers[0].sent[2].type, 'set_context');
+  workers[0].emit({ type: 'set_context', id: workers[0].sent[2].id, version: 0 });
+  await syncPromise;
+
+  // Simulate a hung format triggering timeout reset; the recreated worker must re-sync snapshotB first.
+  const hung = client.format('2026-04-01 * "Coffee"\n', 'zhang', client.nextVersion(), undefined, 25);
+  await assert.rejects(hung, /timed out/i);
+  assert.equal(client.isStarted, false);
+
+  const v2 = client.nextVersion();
+  const hoverPromise = client.hover('2026-04-01 open Assets:Wallet', 'zhang', 20, v2);
+  assert.equal(workers.length, 2);
+  assert.equal(workers[1].sent.length, 2);
+  assert.equal(workers[1].sent[0].type, 'set_context');
+  if (workers[1].sent[0].type === 'set_context') {
+    assert.equal(workers[1].sent[0].contextJson, snapshotB);
+  }
+  assert.equal(workers[1].sent[1].type, 'hover');
+  workers[1].emit({
+    type: 'hover',
+    id: workers[1].sent[1].id,
+    version: v2,
+    result: {
+      start: 16,
+      end: 29,
+      content: {
+        kind: 'account',
+        name: 'Assets:Wallet',
+        status: 'Open',
+        open_date: '2026-01-01',
+        close_date: null,
+        alias: null,
+        currencies: [],
+        balances: [],
+      },
+    },
+  });
+  const hoverResult = await hoverPromise;
+  assert.ok(hoverResult);
+  assert.equal(hoverResult.content.name, 'Assets:Wallet');
+});
+
+test('LSP queries supersede stale versions independently from analyze and support definition/folding/symbols', async () => {
+  const mock = new MockWorker();
+  const client = new EditorWorkerClient(() => mock);
+
+  const v1 = client.nextVersion();
+  const v2 = client.nextVersion();
+  const f1 = client.foldingRanges('a\n  b\n', 'zhang', v1);
+  const f2 = client.foldingRanges('a\n  b\n  c\n', 'zhang', v2);
+  assert.equal(await f1, null, 'older folding_ranges request must be superseded');
+
+  mock.emit({
+    type: 'folding_ranges',
+    id: mock.sent[1].id,
+    version: v2,
+    ranges: [{ start: 1, end: 9, start_line: 1, end_line: 3, kind: 'transaction' }],
+  });
+  const folds = await f2;
+  assert.ok(folds);
+  assert.equal(folds.length, 1);
+
+  const v3 = client.nextVersion();
+  const symPromise = client.documentSymbols('2026-01-01 open Assets:Cash\n', 'zhang', v3);
+  mock.emit({
+    type: 'document_symbols',
+    id: mock.sent[2].id,
+    version: v3,
+    symbols: [{ kind: 'open', name: 'Assets:Cash', detail: null, date: '2026-01-01', start: 0, end: 27, header_end: 27, start_line: 1, end_line: 1 }],
+  });
+  const syms = await symPromise;
+  assert.ok(syms);
+  assert.equal(syms[0].name, 'Assets:Cash');
+
+  const v4 = client.nextVersion();
+  const defPromise = client.definition('2026-04-01 * "T"\n  Assets:Cash 10 CNY\n', 'zhang', 22, v4);
+  mock.emit({
+    type: 'definition',
+    id: mock.sent[3].id,
+    version: v4,
+    result: { start: 19, end: 30, file: 'accounts.zhang', line: 3 },
+  });
+  const def = await defPromise;
+  assert.deepEqual(def, { start: 19, end: 30, file: 'accounts.zhang', line: 3 });
+});
