@@ -16,6 +16,9 @@ use zhang_syntax::{
 };
 
 /// Combined output of a single-pass editor analysis.
+///
+/// JavaScript callers must call `.free()` once done reading `tokens()` and
+/// `diagnostics_json()` to release the underlying WebAssembly allocation.
 #[wasm_bindgen]
 pub struct EditorAnalysis {
     tokens: Vec<u32>,
@@ -72,7 +75,7 @@ pub fn diagnostics(source: &str, dialect: &str) -> String {
 
 /// Losslessly format the entire `source` document.
 ///
-/// Pass `amount_column` to override the default minimum commodity alignment column (`52`).
+/// Pass `amount_column` to override the default minimum commodity alignment column (`52`, clamped to `200`).
 #[wasm_bindgen]
 pub fn format(source: &str, dialect: &str, amount_column: Option<usize>) -> String {
     let parsed_dialect = parse_dialect(dialect);
@@ -175,6 +178,14 @@ mod tests {
         assert_eq!(once, twice);
         assert!(once.contains("; lunch"));
         assert!(once.contains("拿铁 😀"));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn format_clamps_extreme_amount_column() {
+        let formatted = format(SAMPLE_ZHANG, "zhang", Some(usize::MAX));
+        assert!(formatted.contains("35.00 CNY"));
+        assert_eq!(formatted, format(&formatted, "zhang", Some(usize::MAX)));
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

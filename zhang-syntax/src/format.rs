@@ -10,19 +10,26 @@
 //!   accurately, auto-expanding per transaction when an account exceeds the base
 //!   column.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use unicode_width::UnicodeWidthStr;
 
 use crate::analyze::{Analyzer, DirectivePart, ParsedBlock, ParsedCost, ParsedDirective, ParsedMetaLine, ParsedPosting, ParsedTransaction, ParsedTxnLine};
 use crate::lex::Dialect;
+use crate::string::quoted_string;
+
+/// Upper bound on `FormatOptions::amount_column` to guard against pathological
+/// allocations from untrusted callers (e.g. JS passing negative numbers).
+pub const MAX_AMOUNT_COLUMN: usize = 200;
 
 /// Configuration for the lossless ledger formatter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FormatOptions {
     /// Minimum 0-based display column at which posting commodities start
-    /// (default: `52`). Transactions with longer accounts automatically expand
-    /// beyond this column while keeping at least 2 spaces between account and amount.
+    /// (default: `52`, clamped to [`MAX_AMOUNT_COLUMN`]). Transactions with
+    /// longer accounts automatically expand beyond this column while keeping
+    /// at least 2 spaces between account and amount.
     pub amount_column: usize,
 }
 
@@ -33,9 +40,13 @@ impl Default for FormatOptions {
 }
 
 impl FormatOptions {
-    /// Override the minimum posting commodity alignment column.
+    /// Override the minimum posting commodity alignment column (clamped to [`MAX_AMOUNT_COLUMN`]).
     pub const fn with_amount_column(mut self, amount_column: usize) -> Self {
-        self.amount_column = amount_column;
+        self.amount_column = if amount_column > MAX_AMOUNT_COLUMN {
+            MAX_AMOUNT_COLUMN
+        } else {
+            amount_column
+        };
         self
     }
 }
@@ -150,7 +161,8 @@ impl Formatter {
         }
         out.push_str(txn.head_eol);
 
-        let alignment = compute_posting_alignment(&txn.body, self.options.amount_column);
+        let effective_col = self.options.amount_column.min(MAX_AMOUNT_COLUMN);
+        let alignment = compute_posting_alignment(&txn.body, effective_col);
         let last_posting_idx = txn.body.iter().rposition(|line| matches!(line, ParsedTxnLine::Posting(_)));
         let mut last_posting_orig_indent: Option<usize> = None;
 
@@ -165,9 +177,11 @@ impl Formatter {
                         Dialect::Zhang => last_posting_orig_indent.is_some_and(|pi| meta.indent_cols > pi),
                         Dialect::Beancount => {
                             if let Some(pi) = last_posting_orig_indent {
-                                // Preserve beancount's trailing transaction `time:` convention when
-                                // written at the posting indentation after the final posting.
-                                let is_trailing_txn_time = meta.key == "time" && meta.indent_cols <= pi && last_posting_idx.is_some_and(|lp| idx > lp);
+                                // Preserve beancount's trailing transaction `time:` convention
+                                // (for both bare `time:` and quoted `"time":`) when written at
+                                // posting indentation after the final posting.
+                                let is_trailing_txn_time =
+                                    decode_meta_key(meta.key) == "time" && meta.indent_cols <= pi && last_posting_idx.is_some_and(|lp| idx > lp);
                                 !is_trailing_txn_time
                             } else {
                                 false
@@ -196,6 +210,15 @@ impl Formatter {
             }
         }
     }
+}
+
+fn decode_meta_key(raw: &str) -> Cow<'_, str> {
+    if raw.starts_with('"') {
+        if let Ok(("", decoded)) = quoted_string(raw) {
+            return Cow::Owned(decoded);
+        }
+    }
+    Cow::Borrowed(raw)
 }
 
 #[derive(Debug, Clone, Copy)]

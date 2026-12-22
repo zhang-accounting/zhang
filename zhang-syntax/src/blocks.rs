@@ -1,12 +1,13 @@
 //! Lossless line and top-level block slicing over ledger source text.
 //!
-//! Splitting input into logical lines (keeping multi-line quoted strings intact
-//! while ignoring quotes inside comments) and grouping indented continuations
-//! into top-level blocks lets the analyzer recover cleanly from syntax errors
-//! and lets the formatter pass broken blocks, comments, and blank lines through
-//! verbatim.
+//! Splitting input into logical lines (keeping valid multi-line quoted strings
+//! intact while respecting dialect comment positions, transaction `#` flags,
+//! account names containing `;`, and unterminated-quote recovery) and grouping
+//! indented continuations into top-level blocks lets the analyzer recover
+//! cleanly from syntax errors and lets the formatter pass broken blocks,
+//! comments, and blank lines through verbatim.
 
-use crate::lex::Dialect;
+use crate::lex::{account_name_raw, date_hour_raw, date_only_raw, datetime_raw, transaction_flag_raw, Dialect};
 
 /// A single logical line slice in the source text, preserving exact byte ranges
 /// and original line-ending style (`"\n"`, `"\r\n"`, or `""` at EOF).
@@ -83,126 +84,275 @@ impl Block<'_> {
     }
 }
 
-/// Split `source` (starting at byte offset `base_offset`, usually 0 or 3 after BOM)
-/// into logical lines without breaking inside double-quoted strings and without
-/// letting quotes inside comments swallow subsequent lines.
-pub fn split_logical_lines(source: &str, base_offset: usize, dialect: Dialect) -> Vec<LogicalLine<'_>> {
-    let mut result = Vec::new();
-    let bytes = source.as_bytes();
-    let mut pos = 0usize;
-    let mut line_no = 1usize;
+/// Stateful lossless logical-line splitter running in O(n) worst-case time.
+struct LineSplitter<'a> {
+    source: &'a str,
+    base_offset: usize,
+    dialect: Dialect,
+    /// If an unterminated quote scan already reached EOF without finding any
+    /// unescaped `"`, cache the starting byte beyond which no closing `"` exists
+    /// so repeated `\"` lines stay strictly O(n).
+    no_unescaped_quote_from: Option<usize>,
+}
 
-    while pos < bytes.len() {
-        let line_start = pos;
-        let start_line_no = line_no;
-        let first_non_space = pos + bytes[pos..].iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+impl<'a> LineSplitter<'a> {
+    fn new(source: &'a str, base_offset: usize, dialect: Dialect) -> Self {
+        Self {
+            source,
+            base_offset,
+            dialect,
+            no_unescaped_quote_from: None,
+        }
+    }
 
-        // Check whether the whole line is a comment line (except an indented
-        // beancount posting starting with `* ` or `# ` followed by an account).
-        let whole_line_comment = if first_non_space < bytes.len() {
-            let rest = &source[first_non_space..];
-            let starts_comment = dialect.comment_prefix(rest).is_ok();
-            let is_indented = first_non_space > line_start;
-            let is_beancount_flagged_posting = dialect == Dialect::Beancount
-                && is_indented
-                && (rest.starts_with("* ") || rest.starts_with("*\t") || rest.starts_with("# ") || rest.starts_with("#\t"));
-            let is_zhang_flagged_posting = dialect == Dialect::Zhang && is_indented && (rest.starts_with("* ") || rest.starts_with("*\t"));
-            starts_comment && !is_beancount_flagged_posting && !is_zhang_flagged_posting
-        } else {
-            false
-        };
+    fn split_all(&mut self) -> Vec<LogicalLine<'a>> {
+        let mut result = Vec::new();
+        let bytes = self.source.as_bytes();
+        let mut pos = 0usize;
+        let mut line_no = 1usize;
 
+        while pos < bytes.len() {
+            let (line, next_pos, next_line_no) = self.scan_one_line(pos, line_no);
+            result.push(line);
+            pos = next_pos;
+            line_no = next_line_no;
+        }
+        result
+    }
+
+    fn scan_one_line(&mut self, line_start: usize, start_line_no: usize) -> (LogicalLine<'a>, usize, usize) {
+        let bytes = self.source.as_bytes();
+        let first_non_space = line_start + bytes[line_start..].iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
+
+        if self.is_whole_line_comment(line_start, first_non_space) {
+            return self.physical_line(line_start, start_line_no);
+        }
+
+        // Skip leading date + optional transaction flag (such as `#`) so a `#` flag
+        // before a multi-line quoted narration is never misclassified as a comment.
+        let mut i = self.skip_header_date_and_flag(line_start, first_non_space);
+        let mut line_no = start_line_no;
         let mut in_quote = false;
+        let mut quote_open_pos = 0usize;
         let mut escaped = false;
-        let mut in_comment = whole_line_comment;
+        let mut in_comment = false;
         let mut brace_depth = 0usize;
-        let mut content_end = bytes.len();
-        let mut next_pos = bytes.len();
 
-        let mut i = pos;
         while i < bytes.len() {
             let b = bytes[i];
             if in_comment {
                 if b == b'\n' {
-                    content_end = if i > line_start && bytes[i - 1] == b'\r' { i - 1 } else { i };
-                    next_pos = i + 1;
-                    line_no += 1;
-                    break;
+                    return self.finish_line(line_start, start_line_no, i, line_no + 1);
                 }
                 i += 1;
-            } else if in_quote {
+                continue;
+            }
+
+            if in_quote {
                 if escaped {
                     escaped = false;
+                    i += 1;
                 } else if b == b'\\' {
                     escaped = true;
+                    i += 1;
                 } else if b == b'"' {
+                    // On a later physical line, a `"` immediately followed by a word char
+                    // (e.g. `"next"` or `"https://..."`) is the opening quote of another
+                    // string, meaning the earlier quote on `start_line_no` was unclosed.
+                    if line_no > start_line_no && !is_valid_after_closing_quote(bytes, i + 1) {
+                        return self.physical_line(line_start, start_line_no);
+                    }
                     in_quote = false;
-                } else if b == b'\n' {
-                    line_no += 1;
+                    i += 1;
+                } else {
+                    if b == b'\n' {
+                        line_no += 1;
+                    }
+                    i += 1;
                 }
-                i += 1;
-            } else if b == b'"' {
-                in_quote = true;
-                i += 1;
-            } else if b == b'{' {
-                brace_depth += 1;
-                i += 1;
-            } else if b == b'}' {
-                brace_depth = brace_depth.saturating_sub(1);
-                i += 1;
-            } else if b == b';'
-                || (b == b'/' && bytes.get(i + 1) == Some(&b'/'))
-                || (b == b'#'
-                    && brace_depth == 0
-                    && i > line_start
-                    && matches!(bytes[i - 1], b' ' | b'\t')
-                    && matches!(bytes.get(i + 1), Some(b' ' | b'\t' | b'\r' | b'\n') | None))
-            {
-                in_comment = true;
-                i += 1;
-            } else if b == b'\n' {
-                content_end = if i > line_start && bytes[i - 1] == b'\r' { i - 1 } else { i };
-                next_pos = i + 1;
-                line_no += 1;
-                break;
-            } else {
-                i += 1;
+                continue;
+            }
+
+            // Skip intact account names (e.g. `Assets:A;b`) so `;` or `//` inside
+            // an account component never starts an inline comment.
+            if self.at_token_start(line_start, i) {
+                if let Ok((_, acct)) = account_name_raw(&self.source[i..]) {
+                    i += acct.len();
+                    continue;
+                }
+            }
+
+            match b {
+                b'"' => {
+                    if self.no_unescaped_quote_from.is_some_and(|from| i + 1 >= from) {
+                        return self.physical_line(line_start, start_line_no);
+                    }
+                    in_quote = true;
+                    quote_open_pos = i;
+                    i += 1;
+                }
+                b'{' => {
+                    brace_depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'\n' => return self.finish_line(line_start, start_line_no, i, line_no + 1),
+                _ if self.starts_inline_comment(line_start, i, brace_depth) => {
+                    in_comment = true;
+                    i += 1;
+                }
+                _ => i += 1,
             }
         }
 
-        // If a quoted string was never closed before EOF, fall back to the first
-        // physical newline on that line so an unterminated quote never swallows the
-        // rest of the file.
         if in_quote {
-            line_no = start_line_no;
-            let mut j = line_start;
-            content_end = bytes.len();
-            next_pos = bytes.len();
-            while j < bytes.len() {
-                if bytes[j] == b'\n' {
-                    content_end = if j > line_start && bytes[j - 1] == b'\r' { j - 1 } else { j };
-                    next_pos = j + 1;
-                    line_no += 1;
-                    break;
-                }
-                j += 1;
-            }
+            self.no_unescaped_quote_from = Some(match self.no_unescaped_quote_from {
+                Some(prev) => prev.min(quote_open_pos + 1),
+                None => quote_open_pos + 1,
+            });
+            return self.physical_line(line_start, start_line_no);
         }
 
-        let end_line_no = if next_pos > content_end { line_no - 1 } else { line_no };
-        result.push(LogicalLine {
+        let line = LogicalLine {
             line_number: start_line_no,
-            end_line_number: end_line_no,
-            start: base_offset + line_start,
-            content_end: base_offset + content_end,
-            end: base_offset + next_pos,
-            text: &source[line_start..content_end],
-            eol: &source[content_end..next_pos],
-        });
-        pos = next_pos;
+            end_line_number: line_no,
+            start: self.base_offset + line_start,
+            content_end: self.base_offset + bytes.len(),
+            end: self.base_offset + bytes.len(),
+            text: &self.source[line_start..],
+            eol: "",
+        };
+        (line, bytes.len(), line_no)
     }
 
-    result
+    fn is_whole_line_comment(&self, line_start: usize, first_non_space: usize) -> bool {
+        if first_non_space >= self.source.len() {
+            return false;
+        }
+        let rest = &self.source[first_non_space..];
+        if self.dialect.comment_prefix(rest).is_err() {
+            return false;
+        }
+        if first_non_space == line_start {
+            return true;
+        }
+        // Indented line starting with a posting flag (`* ` in both dialects, `# ` in beancount)
+        // followed by a real account name is a posting, not a whole-line comment.
+        let mut chars = rest.chars();
+        if let Some(first) = chars.next() {
+            if self.dialect.is_posting_flag_char(first) {
+                let after = chars.as_str();
+                if after.starts_with([' ', '\t']) && account_name_raw(after.trim_start_matches([' ', '\t'])).is_ok() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn skip_header_date_and_flag(&self, line_start: usize, first_non_space: usize) -> usize {
+        if first_non_space != line_start {
+            return line_start;
+        }
+        let line = &self.source[line_start..];
+        let date_res = match self.dialect {
+            Dialect::Zhang => nom::branch::alt((datetime_raw, date_hour_raw, date_only_raw))(line),
+            Dialect::Beancount => date_only_raw(line),
+        };
+        let Ok((after_date, date_slice)) = date_res else {
+            return line_start;
+        };
+        let ws_len = after_date.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+        if ws_len == 0 {
+            return line_start;
+        }
+        let after_ws = &after_date[ws_len..];
+        let after_date_pos = line_start + date_slice.len() + ws_len;
+        if let Ok((after_flag, flag_slice)) = transaction_flag_raw(after_ws) {
+            if after_flag.is_empty() || after_flag.starts_with([' ', '\t', '\r', '\n']) {
+                return after_date_pos + flag_slice.len();
+            }
+        }
+        after_date_pos
+    }
+
+    fn at_token_start(&self, line_start: usize, pos: usize) -> bool {
+        pos == line_start || matches!(self.source.as_bytes()[pos - 1], b' ' | b'\t')
+    }
+
+    fn starts_inline_comment(&self, line_start: usize, pos: usize, brace_depth: usize) -> bool {
+        let bytes = self.source.as_bytes();
+        let b = bytes[pos];
+        let after_delim = pos == line_start || matches!(bytes[pos - 1], b' ' | b'\t' | b'"' | b'}' | b')');
+        if b == b';' || (b == b'/' && bytes.get(pos + 1) == Some(&b'/')) {
+            return after_delim;
+        }
+        if b == b'#' && brace_depth == 0 && pos > line_start && matches!(bytes[pos - 1], b' ' | b'\t') {
+            return matches!(bytes.get(pos + 1), Some(b' ' | b'\t' | b'\r' | b'\n') | None);
+        }
+        false
+    }
+
+    fn physical_line(&self, line_start: usize, line_no: usize) -> (LogicalLine<'a>, usize, usize) {
+        let bytes = self.source.as_bytes();
+        let mut j = line_start;
+        while j < bytes.len() {
+            if bytes[j] == b'\n' {
+                return self.finish_line(line_start, line_no, j, line_no + 1);
+            }
+            j += 1;
+        }
+        let line = LogicalLine {
+            line_number: line_no,
+            end_line_number: line_no,
+            start: self.base_offset + line_start,
+            content_end: self.base_offset + bytes.len(),
+            end: self.base_offset + bytes.len(),
+            text: &self.source[line_start..],
+            eol: "",
+        };
+        (line, bytes.len(), line_no)
+    }
+
+    fn finish_line(&self, line_start: usize, start_line_no: usize, nl_pos: usize, next_line_no: usize) -> (LogicalLine<'a>, usize, usize) {
+        let bytes = self.source.as_bytes();
+        let content_end = if nl_pos > line_start && bytes[nl_pos - 1] == b'\r' {
+            nl_pos - 1
+        } else {
+            nl_pos
+        };
+        let next_pos = nl_pos + 1;
+        let line = LogicalLine {
+            line_number: start_line_no,
+            end_line_number: next_line_no - 1,
+            start: self.base_offset + line_start,
+            content_end: self.base_offset + content_end,
+            end: self.base_offset + next_pos,
+            text: &self.source[line_start..content_end],
+            eol: &self.source[content_end..next_pos],
+        };
+        (line, next_pos, next_line_no)
+    }
+}
+
+/// Characters that may legally appear immediately after a closing `"` in any
+/// valid zhang or beancount construct.
+fn is_valid_after_closing_quote(bytes: &[u8], next_pos: usize) -> bool {
+    match bytes.get(next_pos) {
+        None => true,
+        Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b':' | b';' | b'#' | b'^') => true,
+        Some(b'/') => bytes.get(next_pos + 1) == Some(&b'/'),
+        Some(_) => false,
+    }
+}
+
+/// Split `source` (starting at byte offset `base_offset`, usually 0 or 3 after BOM)
+/// into logical lines without breaking inside valid double-quoted strings.
+pub fn split_logical_lines(source: &str, base_offset: usize, dialect: Dialect) -> Vec<LogicalLine<'_>> {
+    LineSplitter::new(source, base_offset, dialect).split_all()
 }
 
 /// Group logical lines into lossless top-level blocks.
@@ -240,8 +390,7 @@ pub fn slice_blocks<'a>(source: &'a str, base_offset: usize, dialect: Dialect) -
         }
 
         let mut group = vec![line];
-        let is_txn_candidate = looks_like_transaction_header(line.text, dialect);
-        let is_metable_candidate = looks_like_metable_directive(line.text, dialect);
+        let body_mode = top_level_body_mode(line.text, dialect);
         idx += 1;
 
         while idx < lines.len() {
@@ -249,18 +398,20 @@ pub fn slice_blocks<'a>(source: &'a str, base_offset: usize, dialect: Dialect) -
             if !next.is_indented() {
                 break;
             }
-            if is_txn_candidate {
-                group.push(next);
-                idx += 1;
-            } else if is_metable_candidate {
-                let next_trimmed = next.text.trim_start_matches([' ', '\t']);
-                if next.is_blank() || dialect.comment_prefix(next_trimmed).is_ok() {
-                    break;
+            match body_mode {
+                BodyMode::Transaction => {
+                    group.push(next);
+                    idx += 1;
                 }
-                group.push(next);
-                idx += 1;
-            } else {
-                break;
+                BodyMode::Metable => {
+                    let next_trimmed = next.text.trim_start_matches([' ', '\t']);
+                    if next.is_blank() || dialect.comment_prefix(next_trimmed).is_ok() {
+                        break;
+                    }
+                    group.push(next);
+                    idx += 1;
+                }
+                BodyMode::None => break,
             }
         }
 
@@ -277,32 +428,50 @@ pub fn slice_blocks<'a>(source: &'a str, base_offset: usize, dialect: Dialect) -
     blocks
 }
 
-/// Quick lookahead: could `line` be a transaction header (starts with a date and
-/// NOT a known dated directive keyword)?
-fn looks_like_transaction_header(line: &str, dialect: Dialect) -> bool {
-    let Ok((rest, _)) = crate::lex::date_raw(dialect, line) else {
-        return false;
-    };
-    let rest = rest.trim_start_matches([' ', '\t']);
-    if rest.is_empty() {
-        return false;
-    }
-    !starts_with_dated_keyword(rest, dialect)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyMode {
+    Transaction,
+    Metable,
+    None,
 }
 
-/// Quick lookahead: could `line` be a metable directive (`plugin` or dated directive)?
-fn looks_like_metable_directive(line: &str, dialect: Dialect) -> bool {
+/// Decide how indented lines following a top-level header attach to its block.
+///
+/// Any line starting with a date-like prefix (`YYYY-...`, even while the user is
+/// mid-edit on the date like `2026-04- * "Coffee"` or `2026-02-30 * ...`) keeps
+/// its indented postings attached so editing the header never causes cascading
+/// `unexpected indented line` diagnostics or drops posting highlighting.
+fn top_level_body_mode(line: &str, dialect: Dialect) -> BodyMode {
     if line.starts_with("plugin") && line[6..].starts_with([' ', '\t']) {
-        return true;
+        return BodyMode::Metable;
     }
-    let Ok((rest, _)) = crate::lex::date_raw(dialect, line) else {
-        return false;
+    let Some(after_date) = strip_date_shape_prefix(line) else {
+        return BodyMode::None;
     };
-    let rest = rest.trim_start_matches([' ', '\t']);
-    starts_with_dated_keyword(rest, dialect)
+    let rest = after_date.trim_start_matches([' ', '\t']);
+    if !rest.is_empty() && starts_with_dated_keyword(rest, dialect) {
+        BodyMode::Metable
+    } else {
+        BodyMode::Transaction
+    }
 }
 
-fn starts_with_dated_keyword(rest: &str, dialect: Dialect) -> bool {
+/// Whether `line` begins with a valid date or an in-progress date-like prefix
+/// (`YYYY-` followed by digits/dashes, plus optional time component). Returns the
+/// slice following the date-shaped prefix.
+pub(crate) fn strip_date_shape_prefix(line: &str) -> Option<&str> {
+    if let Ok((rest, _)) = nom::branch::alt((datetime_raw, date_hour_raw, date_only_raw))(line) {
+        return Some(rest);
+    }
+    let bytes = line.as_bytes();
+    if bytes.len() >= 5 && bytes[..4].iter().all(u8::is_ascii_digit) && bytes[4] == b'-' {
+        let len = bytes.iter().take_while(|b| b.is_ascii_digit() || **b == b'-').count();
+        return Some(&line[len..]);
+    }
+    None
+}
+
+pub(crate) fn starts_with_dated_keyword(rest: &str, dialect: Dialect) -> bool {
     let kw_len = rest
         .bytes()
         .take_while(|b| b.is_ascii_lowercase() || (dialect == Dialect::Zhang && *b == b'-'))

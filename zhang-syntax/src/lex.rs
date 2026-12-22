@@ -272,51 +272,6 @@ pub fn number_raw(i: &str) -> IResult<&str, &str> {
     )))(i)
 }
 
-/// Parse an arithmetic expression matching zhang's `number_expr` grammar and
-/// return its raw source slice without evaluating it.
-pub fn number_expr_raw(i: &str) -> IResult<&str, &str> {
-    recognize(add_expr_raw)(i)
-}
-
-fn add_expr_raw(i: &str) -> IResult<&str, ()> {
-    let (mut i, _) = mul_expr_raw(i)?;
-    while let Ok((next, _)) = binary_op_raw("+-", i) {
-        let (after, _) = mul_expr_raw(next)?;
-        i = after;
-    }
-    Ok((i, ()))
-}
-
-fn mul_expr_raw(i: &str) -> IResult<&str, ()> {
-    let (mut i, _) = atom_expr_raw(i)?;
-    while let Ok((next, _)) = binary_op_raw("*/", i) {
-        let (after, _) = atom_expr_raw(next)?;
-        i = after;
-    }
-    Ok((i, ()))
-}
-
-fn atom_expr_raw(i: &str) -> IResult<&str, ()> {
-    let (i, _) = opt(char('-'))(i)?;
-    let (i, _) = space0(i)?;
-    alt((value((), number_raw), delimited(pair(char('('), space0), add_expr_raw, pair(space0, char(')')))))(i)
-}
-
-fn binary_op_raw<'a>(ops: &'static str, i: &'a str) -> IResult<&'a str, char> {
-    let (i, _) = space0(i)?;
-    let (i, op) = one_of(ops)(i)?;
-    let (i, _) = space0(i)?;
-    Ok((i, op))
-}
-
-/// Raw `posting_amount = number_expr space* commodity_name`.
-pub fn posting_amount_raw(i: &str) -> IResult<&str, (&str, &str)> {
-    let (i, number) = number_expr_raw(i)?;
-    let (i, _) = space0(i)?;
-    let (i, commodity) = commodity_name_raw(i)?;
-    Ok((i, (number, commodity)))
-}
-
 /// Parse a `#tag` or `^link` token without leading spaces. Returns `(is_tag, full_raw_slice)`.
 pub fn tag_or_link_raw(i: &str) -> IResult<&str, (bool, &str)> {
     alt((

@@ -11,4 +11,5 @@ mod read_cleanup;
 mod remote_plugins;
 mod remote_policy;
 mod string_escaping;
+mod syntax_differential;
 mod wasm_plugins;

@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use unicode_width::UnicodeWidthStr;
-use zhang_syntax::{format, format_range, Dialect, FormatOptions};
+use zhang_syntax::{analyze, format, format_range, Dialect, FormatOptions};
 
 #[test]
 fn preserves_all_comments_blank_lines_and_raw_literals() {
@@ -25,7 +25,6 @@ option   \"operating_currency\"   \"CNY\"   ; inline option comment
 ";
     let formatted = format(input, Dialect::Zhang, FormatOptions::default());
 
-    // 100% lossless retention of comments & prefixes, blank lines, raw expressions & group separators.
     assert!(formatted.contains("; top semicolon comment with \"unclosed quote\n"));
     assert!(formatted.contains("# top hash comment\n"));
     assert!(formatted.contains("// top slash comment\n\n"));
@@ -39,7 +38,6 @@ option   \"operating_currency\"   \"CNY\"   ; inline option comment
     assert!(formatted.contains("1e-3"));
     assert!(formatted.contains("{100.00 CNY, 2026-04-01} @ 1.0 CNY  ; inline"));
 
-    // Strict idempotency.
     let twice = format(&formatted, Dialect::Zhang, FormatOptions::default());
     assert_eq!(formatted, twice);
 }
@@ -59,20 +57,17 @@ fn aligns_cjk_postings_to_column_52_and_expands_for_long_accounts() {
     let formatted = format(input, Dialect::Zhang, FormatOptions::default());
     let lines: Vec<&str> = formatted.lines().collect();
 
-    // First transaction: every `CNY` aligns at display column 52.
     for line in &lines[1..=3] {
         let idx = line.find("CNY").expect("CNY present");
         let display_col = UnicodeWidthStr::width(&line[..idx]);
         assert_eq!(display_col, 52, "line misaligned: {line:?}");
     }
 
-    // Second transaction: auto-expanded beyond 52, and BOTH postings share the exact same commodity column.
     let col_a = UnicodeWidthStr::width(&lines[6][..lines[6].find("CNY").unwrap()]);
     let col_b = UnicodeWidthStr::width(&lines[7][..lines[7].find("CNY").unwrap()]);
     assert!(col_a > 52, "expected auto-expansion > 52, got {col_a}");
     assert_eq!(col_a, col_b, "postings in expanded transaction must still align");
 
-    // Idempotent.
     assert_eq!(formatted, format(&formatted, Dialect::Zhang, FormatOptions::default()));
 }
 
@@ -90,11 +85,47 @@ fn passes_broken_blocks_through_verbatim_while_formatting_valid_neighbors() {
 ";
     let formatted = format(input, Dialect::Zhang, FormatOptions::default());
     assert!(formatted.starts_with("2026-01-01 open Assets:Bank\n\n"));
-    // Broken block preserved byte-for-byte.
     assert!(formatted.contains("2026-04-12 * \"Incomplete\n  Expenses:Food   10\n\n"));
-    // Following valid transaction formatted cleanly.
     assert!(formatted.contains("2026-04-13 * \"Good\"\n"));
     assert_eq!(formatted, format(&formatted, Dialect::Zhang, FormatOptions::default()));
+}
+
+#[test]
+fn preserves_multiline_strings_after_hash_flag_and_semicolon_account_and_quoted_time() {
+    // M1-A: `#` transaction flag before a multi-line narration containing blank spaces and an `open` line.
+    let hash_multiline = "2026-04-12 # \"a\nb\n   \n2026-04-13   open   Assets:X\nc\"\n  Assets:Bank 1 CNY\n";
+    let res_a = analyze(hash_multiline, Dialect::Zhang);
+    assert!(res_a.diagnostics.is_empty(), "{:?}", res_a.diagnostics);
+    let fmt_a = format(hash_multiline, Dialect::Zhang, FormatOptions::default());
+    assert!(
+        fmt_a.contains("\"a\nb\n   \n2026-04-13   open   Assets:X\nc\""),
+        "multi-line string content was altered:\n{fmt_a}"
+    );
+    assert_eq!(fmt_a, format(&fmt_a, Dialect::Zhang, FormatOptions::default()));
+
+    // M1-B: account name containing `;` before a multi-line string.
+    let semi_acct = "2026-04-12   note   Assets:A;b   \"line1\n   \nline2\"\n";
+    let res_b = analyze(semi_acct, Dialect::Zhang);
+    assert!(res_b.diagnostics.is_empty(), "{:?}", res_b.diagnostics);
+    let fmt_b = format(semi_acct, Dialect::Zhang, FormatOptions::default());
+    assert_eq!(fmt_b, "2026-04-12 note Assets:A;b \"line1\n   \nline2\"\n");
+    assert_eq!(fmt_b, format(&fmt_b, Dialect::Zhang, FormatOptions::default()));
+
+    // M1-C: beancount trailing quoted `"time": "10:00"` at posting indent stays at 2 spaces.
+    let quoted_time = "\
+2026-04-12 * \"Coffee\"
+  Expenses:Food 10 USD
+  Assets:Cash -10 USD
+  \"time\": \"10:00\"
+";
+    let res_c = analyze(quoted_time, Dialect::Beancount);
+    assert!(res_c.diagnostics.is_empty(), "{:?}", res_c.diagnostics);
+    let fmt_c = format(quoted_time, Dialect::Beancount, FormatOptions::default());
+    assert!(
+        fmt_c.contains("\n  \"time\": \"10:00\"\n"),
+        "quoted trailing time key was wrongly indented:\n{fmt_c}"
+    );
+    assert_eq!(fmt_c, format(&fmt_c, Dialect::Beancount, FormatOptions::default()));
 }
 
 #[test]
@@ -124,37 +155,64 @@ poptag   #vacation
 }
 
 #[test]
-fn supports_range_formatting_crlf_and_bom() {
+fn supports_range_formatting_crlf_bom_and_clamped_amount_column() {
     let input = "\u{feff}2026-01-01   open   Assets:A\r\n\r\n2026-01-02   open   Assets:B\r\n";
     let formatted = format_range(input, Dialect::Zhang, 3, 3, FormatOptions::default());
     assert_eq!(formatted, "\u{feff}2026-01-01   open   Assets:A\r\n\r\n2026-01-02 open Assets:B\r\n");
     assert_eq!(formatted, format_range(&formatted, Dialect::Zhang, 3, 3, FormatOptions::default()));
+
+    // Extreme amount_column is clamped safely.
+    let opts = FormatOptions::default().with_amount_column(usize::MAX);
+    assert_eq!(opts.amount_column, zhang_syntax::format::MAX_AMOUNT_COLUMN);
 }
 
 #[test]
-fn formats_2000_lines_well_under_5ms_in_release() {
-    let mut ledger = String::with_capacity(120_000);
-    // 500 transactions * 4 lines = 2,000 lines.
-    for i in 0..500 {
+fn formats_2000_lines_with_bare_numeric_and_date_meta_under_5ms_in_release() {
+    let mut ledger = String::with_capacity(140_000);
+    // 400 transactions * 5 lines = 2,000 lines, each carrying bare numeric and date metadata.
+    for i in 0..400 {
+        let day = (i % 28) + 1;
         ledger.push_str(&format!(
-            "2026-04-{:02} * \"星巴克 #{i}\" \"拿铁\"\n  Expenses:餐饮:咖啡 35.00 CNY ; note\n  Assets:招商银行 -35.00 CNY\n\n",
-            (i % 28) + 1
+            "2026-04-{day:02} * \"星巴克 #{i}\" \"拿铁\"\n  precision: 2\n  date: 2026-04-{day:02}\n  Expenses:餐饮:咖啡 35.00 CNY ; note\n  Assets:招商银行 -35.00 CNY\n"
         ));
     }
     assert_eq!(ledger.lines().count(), 2000);
 
-    let start = Instant::now();
+    let t0 = Instant::now();
     let out = format(&ledger, Dialect::Zhang, FormatOptions::default());
-    let elapsed = start.elapsed();
+    let fmt_elapsed = t0.elapsed();
 
-    assert!(!out.is_empty());
+    let t1 = Instant::now();
+    let analysis = analyze(&ledger, Dialect::Zhang);
+    let ana_elapsed = t1.elapsed();
+
+    assert!(analysis.diagnostics.is_empty(), "{:?}", analysis.diagnostics);
     assert_eq!(out, format(&out, Dialect::Zhang, FormatOptions::default()));
-    // In release mode this must stay well below 5 ms; keep a generous cap under unoptimized debug builds.
     let limit_ms = if cfg!(debug_assertions) { 250 } else { 5 };
     assert!(
-        elapsed.as_millis() < limit_ms,
-        "formatting 2,000 lines took {:?} (budget < {} ms)",
-        elapsed,
+        fmt_elapsed.as_millis() < limit_ms,
+        "formatting 2,000 lines with bare meta took {:?} (budget < {} ms)",
+        fmt_elapsed,
         limit_ms
     );
+    assert!(
+        ana_elapsed.as_millis() < limit_ms,
+        "analyzing 2,000 lines with bare meta took {:?} (budget < {} ms)",
+        ana_elapsed,
+        limit_ms
+    );
+}
+
+#[test]
+fn repeated_unterminated_escaped_quotes_scale_linearly() {
+    let mut input = String::with_capacity(16_000);
+    for _ in 0..4_000 {
+        input.push_str("\"\\\n");
+    }
+    let t0 = Instant::now();
+    let res = analyze(&input, Dialect::Zhang);
+    let elapsed = t0.elapsed();
+    assert!(!res.diagnostics.is_empty());
+    let limit_ms = if cfg!(debug_assertions) { 500 } else { 50 };
+    assert!(elapsed.as_millis() < limit_ms, "escaped quote lines took {:?}", elapsed);
 }

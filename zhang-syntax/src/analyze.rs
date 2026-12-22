@@ -7,13 +7,26 @@ mod transaction;
 
 use nom::character::complete::{char, space0};
 
-use crate::blocks::{slice_blocks, Block, BlockKind, LogicalLine};
+use crate::blocks::{slice_blocks, starts_with_dated_keyword, strip_date_shape_prefix, Block, BlockKind};
 use crate::lex::{
     account_name_raw, date_hour_raw, date_only_raw, date_raw, datetime_raw, is_valid_date_str, offset, tag_or_link_raw, unquote_string_raw, Dialect, BOM,
 };
 use crate::string::{invalid_escape_at, quoted_string_raw};
 use crate::tokens::{Analysis, Diagnostic, Severity, Token, TokenKind};
 use crate::utf16::{LineIndex, Utf16Cursor};
+
+/// Marker error indicating that a diagnostic has already been recorded on [`Analyzer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reported;
+
+/// Snapshot of analyzer state for zero-cost speculative backtracking without
+/// rewinding [`Utf16Cursor`] back to byte 0.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Checkpoint<'a> {
+    tokens: usize,
+    diagnostics: usize,
+    cursor: Utf16Cursor<'a>,
+}
 
 /// Parsed representation of a valid formatted directive or transaction block,
 /// holding slices directly referencing the original source text (zero copy).
@@ -166,25 +179,20 @@ impl<'a> Analyzer<'a> {
             return ParsedBlock::Invalid;
         }
 
-        // Check undated top-level directives first.
         if let Some(parsed) = self.try_undated_directive(block) {
             return parsed;
         }
 
-        // Check leading `*` in zhang (not a valid comment prefix in zhang).
         if self.dialect == Dialect::Zhang && text.starts_with('*') {
             self.push_error_slice(text, "`*` comments are only supported in beancount format");
             return ParsedBlock::Invalid;
         }
 
-        // Otherwise, must begin with a date.
         if let Some(parsed) = self.try_dated_entry(block) {
             return parsed;
         }
 
-        // Report clear date error if the line looks like a malformed date or
-        // timestamp in beancount.
-        self.diagnose_invalid_head(head);
+        self.diagnose_invalid_head(block);
         ParsedBlock::Invalid
     }
 
@@ -192,31 +200,31 @@ impl<'a> Analyzer<'a> {
         let head = block.lines[0];
         let text = head.text;
 
-        // Detect zhang-style timestamps in beancount mode early with a clear message.
         if self.dialect == Dialect::Beancount {
             if let Ok((after_dt, dt)) = nom::branch::alt((datetime_raw, date_hour_raw))(text) {
                 if after_dt.is_empty() || after_dt.starts_with([' ', '\t']) {
                     if let Ok((_, d)) = date_only_raw(dt) {
                         self.emit_slice(d, TokenKind::Date);
-                        let time_slice = &dt[d.len()..].trim_start();
+                        let time_slice = dt[d.len()..].trim_start();
                         self.push_error_slice(time_slice, "timestamps are not supported in beancount format");
                     } else {
                         self.push_error_slice(dt, "timestamps are not supported in beancount format");
                     }
+                    self.recover_attached_body(block, after_dt.trim_start_matches([' ', '\t']));
                     return Some(ParsedBlock::Invalid);
                 }
             }
         }
 
-        // Check syntactically shaped date with invalid calendar values (e.g. 2024-02-30).
         if date_raw(self.dialect, text).is_err() {
             let raw_candidate = match self.dialect {
                 Dialect::Zhang => nom::branch::alt((datetime_raw, date_hour_raw, date_only_raw))(text),
                 Dialect::Beancount => date_only_raw(text),
             };
-            if let Ok((_, raw_date)) = raw_candidate {
+            if let Ok((after_raw, raw_date)) = raw_candidate {
                 if !is_valid_date_str(raw_date) {
                     self.push_error_slice(raw_date, "invalid calendar date or time");
+                    self.recover_attached_body(block, after_raw.trim_start_matches([' ', '\t']));
                     return Some(ParsedBlock::Invalid);
                 }
             }
@@ -228,16 +236,17 @@ impl<'a> Analyzer<'a> {
 
         if after_date.is_empty() {
             self.push_error_slice(date_slice, "incomplete directive or transaction after date");
+            self.recover_attached_body(block, "");
             return Some(ParsedBlock::Invalid);
         }
 
         let after_ws = after_date.trim_start_matches([' ', '\t']);
         if after_ws.len() == after_date.len() {
             self.push_error_slice(after_date, "expected whitespace after date");
+            self.recover_attached_body(block, "");
             return Some(ParsedBlock::Invalid);
         }
 
-        // Distinguish dated directive keyword vs transaction header.
         if let Some(parsed) = self.try_dated_directive(block, date_slice, after_ws) {
             return Some(parsed);
         }
@@ -245,14 +254,52 @@ impl<'a> Analyzer<'a> {
         Some(self.parse_transaction(block, date_slice, after_ws))
     }
 
-    fn diagnose_invalid_head(&mut self, head: LogicalLine<'a>) {
+    fn diagnose_invalid_head(&mut self, block: &Block<'a>) {
+        let head = block.lines[0];
         let text = head.text;
+        if let Some(after_prefix) = strip_date_shape_prefix(text) {
+            let bad_date = &text[..text.len() - after_prefix.len()];
+            self.push_error_slice(bad_date, "invalid date");
+            self.recover_attached_body(block, after_prefix.trim_start_matches([' ', '\t']));
+            return;
+        }
+
         let word = unquote_string_raw(text).map(|(_, w)| w).unwrap_or(text);
         if matches!(word, "pushtag" | "poptag" | "pushmeta" | "popmeta") && self.dialect == Dialect::Zhang {
             self.push_error_slice(word, format!("`{word}` is only supported in beancount format"));
         } else {
             self.push_error_slice(text, "expected a date, directive, or comment");
         }
+    }
+
+    /// Analyze indented body lines attached to an entry whose header failed to parse,
+    /// keeping postings/metadata highlighted without cascading `unexpected indented line`
+    /// errors while the user edits a header date.
+    fn recover_attached_body(&mut self, block: &Block<'a>, after_date_ws: &'a str) {
+        if block.lines.len() < 2 {
+            return;
+        }
+        if !after_date_ws.is_empty() && starts_with_dated_keyword(after_date_ws, self.dialect) {
+            self.analyze_directive_metas(&block.lines[1..]);
+        } else {
+            self.analyze_transaction_body(&block.lines[1..]);
+        }
+    }
+
+    /// Snapshot tokens, diagnostics, and UTF-16 cursor for O(1) backtracking.
+    pub(crate) fn checkpoint(&self) -> Checkpoint<'a> {
+        Checkpoint {
+            tokens: self.tokens.len(),
+            diagnostics: self.diagnostics.len(),
+            cursor: self.cursor,
+        }
+    }
+
+    /// Restore tokens, diagnostics, and UTF-16 cursor to `cp`.
+    pub(crate) fn restore(&mut self, cp: Checkpoint<'a>) {
+        self.tokens.truncate(cp.tokens);
+        self.diagnostics.truncate(cp.diagnostics);
+        self.cursor = cp.cursor;
     }
 
     /// Emit a single semantic token covering `slice` (which must be a sub-slice of `self.source`).
@@ -288,16 +335,6 @@ impl<'a> Analyzer<'a> {
         });
     }
 
-    /// Snapshot current token count so a speculative branch can roll back.
-    pub(crate) fn token_checkpoint(&self) -> usize {
-        self.tokens.len()
-    }
-
-    /// Roll back emitted tokens to `checkpoint`.
-    pub(crate) fn rollback_tokens(&mut self, checkpoint: usize) {
-        self.tokens.truncate(checkpoint);
-    }
-
     /// Emit `AccountRoot`, `:`, and `AccountSegment` tokens for a valid account slice.
     pub(crate) fn emit_account(&mut self, account: &'a str) {
         let mut parts = account.split(':');
@@ -322,7 +359,7 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Parse a double-quoted string at `i`, reporting invalid escapes or unterminated quotes.
-    pub(crate) fn parse_quoted(&mut self, i: &'a str, kind: TokenKind) -> Result<(&'a str, &'a str), ()> {
+    pub(crate) fn parse_quoted(&mut self, i: &'a str, kind: TokenKind) -> Result<(&'a str, &'a str), Reported> {
         match quoted_string_raw(i) {
             Ok((rest, raw)) => {
                 self.emit_slice(raw, kind);
@@ -330,20 +367,23 @@ impl<'a> Analyzer<'a> {
             }
             Err(err) => {
                 if let Some(escape) = invalid_escape_at(&err) {
-                    let end = escape.find(['"', '\n', '\r']).unwrap_or(escape.len()).min(6);
-                    self.push_error_slice(&escape[..end.max(1)], "invalid unicode escape sequence");
+                    let char_cap = escape.char_indices().nth(6).map_or(escape.len(), |(idx, _)| idx);
+                    let stop = escape.find(['"', '\n', '\r']).unwrap_or(escape.len());
+                    let end = stop.min(char_cap);
+                    let end = if end == 0 { escape.chars().next().map_or(0, char::len_utf8) } else { end };
+                    self.push_error_slice(&escape[..end], "invalid unicode escape sequence");
                 } else if i.starts_with('"') {
                     self.push_error_slice(i, "unterminated string literal");
                 } else {
                     self.push_error_slice(i, "expected quoted string");
                 }
-                Err(())
+                Err(Reported)
             }
         }
     }
 
     /// Parse a `string` (bare unquoted word or quoted string) at `i`.
-    pub(crate) fn parse_string(&mut self, i: &'a str, kind: TokenKind) -> Result<(&'a str, &'a str), ()> {
+    pub(crate) fn parse_string(&mut self, i: &'a str, kind: TokenKind) -> Result<(&'a str, &'a str), Reported> {
         if i.starts_with('"') {
             self.parse_quoted(i, kind)
         } else if let Ok((rest, word)) = unquote_string_raw(i) {
@@ -351,7 +391,7 @@ impl<'a> Analyzer<'a> {
             Ok((rest, word))
         } else {
             self.push_error_slice(i, "expected string");
-            Err(())
+            Err(Reported)
         }
     }
 
@@ -371,8 +411,8 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Parse optional trailing whitespace and inline comment on a line, ensuring nothing
-    /// unexpected remains. Returns `Ok(Some(comment))` / `Ok(None)` or `Err(())` with diagnostic.
-    pub(crate) fn parse_line_tail(&mut self, i: &'a str) -> Result<Option<&'a str>, ()> {
+    /// unexpected remains.
+    pub(crate) fn parse_line_tail(&mut self, i: &'a str) -> Result<Option<&'a str>, Reported> {
         let rest = i.trim_start_matches([' ', '\t']);
         if rest.is_empty() {
             return Ok(None);
@@ -383,7 +423,7 @@ impl<'a> Analyzer<'a> {
             return Ok(Some(comment));
         }
         self.push_error_slice(rest, "unexpected trailing tokens");
-        Err(())
+        Err(Reported)
     }
 
     /// Parse an optional inline comment when `i` may start with spaces; does not error on non-comment.
@@ -401,26 +441,21 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Require at least one horizontal space/tab, returning the trimmed remainder.
-    pub(crate) fn require_space(&mut self, i: &'a str, expected: &str) -> Result<&'a str, ()> {
+    pub(crate) fn require_space(&mut self, i: &'a str, expected: &str) -> Result<&'a str, Reported> {
         let trimmed = i.trim_start_matches([' ', '\t']);
         if trimmed.len() == i.len() {
-            self.push_error_slice(if i.is_empty() { self.source_tail_slice(i) } else { i }, expected);
-            return Err(());
+            self.push_error_slice(i, expected);
+            return Err(Reported);
         }
         Ok(trimmed)
     }
 
-    /// Helper for pointing at the end of a line when input is exhausted.
-    pub(crate) fn source_tail_slice(&self, i: &'a str) -> &'a str {
-        i
-    }
-
     /// Parse a single `:` punctuation token with optional surrounding spaces.
-    pub(crate) fn parse_colon(&mut self, i: &'a str) -> Result<&'a str, ()> {
+    pub(crate) fn parse_colon(&mut self, i: &'a str) -> Result<&'a str, Reported> {
         let trimmed = i.trim_start_matches([' ', '\t']);
         let Ok((after, _)) = char::<&str, nom::error::Error<&str>>(':')(trimmed) else {
             self.push_error_slice(trimmed, "expected `:`");
-            return Err(());
+            return Err(Reported);
         };
         self.emit_slice(&trimmed[..1], TokenKind::Punctuation);
         Ok(after)

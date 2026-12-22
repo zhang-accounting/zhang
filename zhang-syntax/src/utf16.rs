@@ -23,10 +23,10 @@ impl<'a> Utf16Cursor<'a> {
         }
     }
 
-    /// Advance (or, if needed, fall back to a full scan) to `target_byte` and
+    /// Advance (or, if needed, fall back to a scan from 0) to `target_byte` and
     /// return the corresponding UTF-16 code unit offset.
     pub fn utf16_offset(&mut self, target_byte: usize) -> u32 {
-        let clamped = target_byte.min(self.source.len());
+        let clamped = floor_char_boundary(self.source, target_byte);
         if clamped < self.byte_pos {
             self.byte_pos = 0;
             self.utf16_pos = 0;
@@ -48,6 +48,16 @@ pub fn utf16_len(s: &str) -> u32 {
     } else {
         s.chars().map(|c| c.len_utf16() as u32).sum()
     }
+}
+
+/// Largest valid UTF-8 character boundary `<= byte_offset` within `s`.
+#[inline]
+pub fn floor_char_boundary(s: &str, byte_offset: usize) -> usize {
+    let mut idx = byte_offset.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 /// Precomputed line table for converting arbitrary UTF-8 byte offsets into
@@ -75,7 +85,7 @@ impl<'a> LineIndex<'a> {
 
     /// Convert a UTF-8 byte offset into `(utf16_offset, line_1based, utf16_col_1based)`.
     pub fn position(&self, byte_offset: usize) -> (u32, u32, u32) {
-        let clamped = byte_offset.min(self.source.len());
+        let clamped = floor_char_boundary(self.source, byte_offset);
         let line_idx = match self.lines.binary_search_by_key(&clamped, |&(b, _)| b) {
             Ok(idx) => idx,
             Err(idx) => idx.saturating_sub(1),

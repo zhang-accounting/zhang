@@ -18,3 +18,4 @@ mod posting_meta;
 mod posting_metadata;
 mod string_escaping;
 mod string_round_trip;
+mod syntax_differential;

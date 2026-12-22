@@ -14,7 +14,7 @@ pub mod format;
 pub mod lex;
 pub mod string;
 pub mod tokens;
-pub mod utf16;
+mod utf16;
 
 use crate::analyze::Analyzer;
 pub use crate::format::{FormatOptions, Formatter};
