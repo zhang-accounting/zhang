@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "beancount"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -6494,7 +6494,7 @@ dependencies = [
 
 [[package]]
 name = "zhang"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "beancount",
@@ -6532,7 +6532,7 @@ dependencies = [
 
 [[package]]
 name = "zhang-ast"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -6549,7 +6549,7 @@ dependencies = [
 
 [[package]]
 name = "zhang-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bigdecimal",
  "cap-std",
@@ -6644,7 +6644,7 @@ dependencies = [
 
 [[package]]
 name = "zhang-query"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -6666,7 +6666,7 @@ dependencies = [
 
 [[package]]
 name = "zhang-server"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-stream",
  "axum",
@@ -6717,7 +6717,7 @@ dependencies = [
 
 [[package]]
 name = "zhang-shared"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "bigdecimal",
@@ -6729,7 +6729,7 @@ dependencies = [
 
 [[package]]
 name = "zhang-testkit"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "beancount",

@@ -8,6 +8,8 @@ released independently from Zhang core via `mcp-v<VERSION>` tags.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Added
 
 - `version` column in `transactions` results (with automatic fallback on hosts `<= 0.3.2`) and a new read-only `get_transaction(id)` tool backed by the server-side `journals.transaction` projection returning full lossless editable fields (`version`, `file`, `date`, `has_time`, `flag`, `payee`, `narration` distinguishing `null` vs `""`, `tags`, `links`, `metas`, unsplit `written_postings`, `raw_text`, and `edit_drops_text`)
@@ -38,6 +40,7 @@ Baseline version before decoupling `zhang-mcp` releases from Zhang core releases
 - Four write tools (`preview_transaction`, `add_transaction`, `open_account`, `add_price`) gated by `ZHANG_PLUGINS=write` and per-kind `allowed_writes` grants
 - Dual-era Streamable HTTP MCP transport supporting both the legacy `initialize` lifecycle (`2025-03-26` to `2025-11-25`) and the stateless `2026-07-28` revision
 
-[Unreleased]: https://github.com/zhang-accounting/zhang/compare/mcp-v0.4.0...HEAD
+[Unreleased]: https://github.com/zhang-accounting/zhang/compare/mcp-v0.5.0...HEAD
+[0.5.0]: https://github.com/zhang-accounting/zhang/compare/mcp-v0.4.0...mcp-v0.5.0
 [0.4.0]: https://github.com/zhang-accounting/zhang/compare/v0.3.1...mcp-v0.4.0
 [0.3.1]: https://github.com/zhang-accounting/zhang/releases/tag/v0.3.1
