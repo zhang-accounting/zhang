@@ -18,6 +18,7 @@ test_remote_hooks = ["plugin_runtime"]
 [dependencies]
 zhang-ast = { version = "0.3", path = "../zhang-ast" }
 zhang-shared = { version = "0.3", path = "../zhang-shared" }
+zhang-syntax = { version = "0.3", path = "../zhang-syntax" }
 gotcha_core = { workspace = true, optional = true }
 thiserror = { workspace = true }
 log = { workspace = true }

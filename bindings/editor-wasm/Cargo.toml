@@ -1,0 +1,18 @@
+[package]
+name = "zhang-editor-wasm"
+version.workspace = true
+edition = "2021"
+description = "Lightweight WebAssembly binding for zhang and beancount syntax highlighting, lossless formatting, and syntax diagnostics"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "0.2.91"
+zhang-syntax = { version = "0.3", path = "../../zhang-syntax" }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3.13"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-sign-ext", "--enable-nontrapping-float-to-int"]

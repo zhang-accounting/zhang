@@ -1,0 +1,9 @@
+[package]
+name = "zhang-syntax"
+version.workspace = true
+edition = "2021"
+description = "Zero-IO lexical, syntax highlighting, lossless formatting, and syntax diagnostics for zhang and beancount ledgers"
+
+[dependencies]
+nom = "7"
+unicode-width = "0.2"

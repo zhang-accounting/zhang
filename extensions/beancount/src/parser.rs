@@ -20,7 +20,7 @@ use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while1};
 use nom::character::complete::{char, line_ending, space0, space1};
 use nom::combinator::{eof, map, map_res, opt, peek, value};
-use nom::sequence::{delimited, preceded, terminated, tuple};
+use nom::sequence::{preceded, terminated, tuple};
 use nom::IResult;
 use zhang_ast::*;
 use zhang_core::data_type::text::parser as zhang;
@@ -32,6 +32,7 @@ use zhang_core::data_type::text::parser::{
     quote_string, string, transaction_head, unquote_string_raw, valuable_comment, Leaves, TransactionLine,
 };
 use zhang_core::utils::read_time_of_day;
+use zhang_syntax::lex::{beancount_comment_prefix, booking_method_raw};
 
 use crate::directives::{BalanceDirective, BeancountDirective, BeancountOnlyDirective};
 
@@ -52,7 +53,7 @@ impl Leaves for BeancountText {
     /// a transaction a posting is read before a comment, so `* Assets:Cash -10 USD` is a posting flagged
     /// `*` all the same ([`Leaves::posting_flag`]).
     fn comment_prefix(i: &str) -> IResult<&str, &str> {
-        alt((tag("//"), tag(";"), tag("*"), tag("#")))(i)
+        beancount_comment_prefix(i)
     }
 
     /// `posting_flag = flag_char space+`: the flag of a posting, before its account, such as the `!`
@@ -77,14 +78,7 @@ impl Leaves for BeancountText {
 
 /// `booking_method = "\"" ("STRICT" | "FIFO" | "LIFO" | "AVERAGE" | "AVERAGE_ONLY" | "NONE") "\""`
 fn booking_method(i: &str) -> IResult<&str, String> {
-    delimited(
-        char('"'),
-        map(
-            alt((tag("STRICT"), tag("FIFO"), tag("LIFO"), tag("AVERAGE_ONLY"), tag("AVERAGE"), tag("NONE"))),
-            |s: &str| s.to_string(),
-        ),
-        char('"'),
-    )(i)
+    map(booking_method_raw, str::to_string)(i)
 }
 
 /// zhang's `open`, then the booking method beancount writes after the commodities
