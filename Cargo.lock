@@ -6597,8 +6597,19 @@ dependencies = [
 name = "zhang-editor-wasm"
 version = "0.3.3"
 dependencies = [
+ "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-test",
+ "zhang-lsp",
+ "zhang-syntax",
+]
+
+[[package]]
+name = "zhang-lsp"
+version = "0.3.3"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
  "zhang-syntax",
 ]
 
@@ -6721,6 +6732,7 @@ dependencies = [
  "webauthn-rs",
  "zhang-ast",
  "zhang-core",
+ "zhang-lsp",
  "zhang-query",
  "zhang-shared",
  "zhang-testkit",

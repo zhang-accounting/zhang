@@ -106,6 +106,9 @@ pub fn is_account_component_char(c: char) -> bool {
     !matches!(c, '"' | ':' | '(' | ')' | ',' | ' ' | '\t' | '\n' | '\r')
 }
 
+/// The five top-level account roots, in the order [`account_type`] reads them.
+pub const ACCOUNT_ROOTS: [&str; 5] = ["Assets", "Liabilities", "Equity", "Income", "Expenses"];
+
 /// `account_type = "Assets" | "Liabilities" | "Equity" | "Income" | "Expenses"`.
 pub fn account_type(i: &str) -> IResult<&str, &str> {
     alt((tag("Assets"), tag("Liabilities"), tag("Equity"), tag("Income"), tag("Expenses")))(i)

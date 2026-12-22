@@ -12,6 +12,7 @@ sidebar:
 | 路径 | Crate | 作用 |
 | --- | --- | --- |
 | `zhang-syntax/` | `zhang-syntax` | 零 IO 的共享词法、语义高亮 token、无损块偏移格式化器与行级语法诊断，同时服务张记账与 Beancount。 |
+| `zhang-lsp/` | `zhang-lsp` | 基于 `zhang-syntax` 的零 IO 编辑器语言功能：补全、悬停、跳转到定义、折叠与大纲，所需的账本符号来自快照（`GET /api/editor/context`）。 |
 | `zhang-ast/` | `zhang-ast` | 所有 crate 共用的指令类型（`Directive`、`Transaction`、`Posting`、`Account`、金额、日期），以及表示账本错误种类的 `ErrorKind`。 |
 | `zhang-core/` | `zhang-core` | 加载账本：张记账文本格式的解析器和导出器（`src/data_type/text/`）、`DataSource` trait、选项、处理流水线（`src/pipeline/`）、记账、加载对每条指令的判定结果（`src/outcome.rs`），以及 WASM 插件运行时（`src/plugin/`，feature `plugin_runtime`，基于 [Extism](https://extism.org/)）。 |
 | `extensions/beancount/` | `beancount` | Beancount 的解析器和导出器，用于以 `.bean`、`.beancount` 或 `.bc` 结尾的主文件。 |
@@ -19,7 +20,7 @@ sidebar:
 | `zhang-server/` | `zhang-server` | HTTP API（axum 和 gotcha，后者也负责生成 OpenAPI 描述）、身份认证（`src/auth/`）、文件监视和重新加载（`src/watch.rs`），以及网页界面：启用 `frontend` feature 时从 `frontend/dist` 嵌入。 |
 | `zhang-cli/` | `zhang` | `zhang` 二进制文件（`src/main.rs`），以及本地文件系统、S3、WebDAV 和 GitHub 的数据源，基于 [Apache OpenDAL](https://opendal.apache.org/)（`src/opendal.rs`）。 |
 | `zhang-plugin-sdk/` | `zhang-plugin-sdk` | WASM 插件的 Rust SDK，`examples/` 中有两个示例插件。见[编写插件](/zh-cn/developers/writing-plugins/)。 |
-| `bindings/editor-wasm/` | `zhang-editor-wasm` | 供网页版源码编辑器使用的轻量 WebAssembly 绑定（高亮、无损格式化与语法诊断），通过 `wasm-pack --target web` 构建。 |
+| `bindings/editor-wasm/` | `zhang-editor-wasm` | 供网页版源码编辑器使用的轻量 WebAssembly 绑定（高亮、无损格式化、语法诊断，以及 `zhang-lsp` 的语言功能），通过 `wasm-pack --target web` 构建。 |
 | `bindings/wasm/` | `zhang-wasm` | 用 wasm-pack 编译为 WebAssembly 的解析器，供在线 Playground 使用。 |
 | `frontend/` | | 网页界面：React、TypeScript、Vite 和 Tailwind CSS。 |
 | `docs/` | | 本站点，用 Astro 和 Starlight 构建。见 `docs/README.md`。 |
@@ -43,7 +44,7 @@ sidebar:
 
 你需要稳定版 Rust 工具链、`wasm32-unknown-unknown` target（`rustup target add wasm32-unknown-unknown`）、[wasm-pack](https://rustwasm.github.io/wasm-pack/)（CI 固定为 0.13.1），以及 Node.js 22.22 或更高版本和 [pnpm](https://pnpm.io/) 9。插件 SDK 的测试也使用 `wasm32-unknown-unknown`；没有它时，这些测试在本地会被跳过。
 
-在 `frontend/` 中运行 `pnpm dev` 或 `pnpm build` 之前，需先构建一次编辑器 WebAssembly 包（修改 `zhang-syntax` 或 `bindings/editor-wasm` 后也需重新运行）：
+在 `frontend/` 中运行 `pnpm dev` 或 `pnpm build` 之前，需先构建一次编辑器 WebAssembly 包（修改 `zhang-syntax`、`zhang-lsp` 或 `bindings/editor-wasm` 后也需重新运行）：
 
 ```shell
 ./scripts/build-editor-wasm.sh

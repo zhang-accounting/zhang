@@ -46,10 +46,9 @@
 //!   error as well.
 
 use std::borrow::Cow;
-use std::fmt::Write;
 
 use zhang_ast::SpanInfo;
-pub use zhang_syntax::string::{invalid_escape_at, quoted_string, string_fragment, StringFragment};
+pub use zhang_syntax::string::{invalid_escape_at, quote_as, quoted_string, string_fragment, QuoteStyle, StringFragment};
 
 pub trait StringExt {
     fn replace_by_span(&mut self, span: &SpanInfo, content: &str);
@@ -62,59 +61,10 @@ impl StringExt for String {
     }
 }
 
-/// How [`quote_as`] writes control characters; see the [module docs](self).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum QuoteStyle {
-    /// zhang's text format: `\n`, `\t`, `\r`, and `\uXXXX` for other controls and
-    /// for invisible or text-reordering characters, see the [module docs](self).
-    #[default]
-    Zhang,
-    /// beancount's text format: only the escapes Python beancount decodes
-    /// (`\n`, `\t`, `\r`, `\b`, `\f`), other controls are written raw.
-    Beancount,
-}
-
 /// Write `s` as a double-quoted ledger string in zhang's [`QuoteStyle`]. See the
 /// [module docs](self) for the rules; [`quoted_string`] reads the result back to `s`.
 pub fn escape_with_quote(s: &str) -> Cow<'_, str> {
     quote_as(s, QuoteStyle::Zhang).into()
-}
-
-/// Write `s` as a double-quoted ledger string in the given style. See the
-/// [module docs](self) for the rules; [`quoted_string`] reads the result back to `s`.
-pub fn quote_as(s: &str, style: QuoteStyle) -> String {
-    let mut output = String::with_capacity(s.len() + 2);
-    output.push('"');
-
-    for c in s.chars() {
-        match (c, style) {
-            ('"', _) => output.push_str("\\\""),
-            ('\\', _) => output.push_str("\\\\"),
-            ('\n', _) => output.push_str("\\n"),
-            ('\t', _) => output.push_str("\\t"),
-            ('\r', _) => output.push_str("\\r"),
-            ('\u{08}', QuoteStyle::Beancount) => output.push_str("\\b"),
-            ('\u{0c}', QuoteStyle::Beancount) => output.push_str("\\f"),
-            // all of these are in the BMP, so four hex digits are enough
-            (c, QuoteStyle::Zhang) if c.is_control() || is_hidden_format_char(c) => {
-                write!(output, "\\u{:04x}", c as u32).expect("writing to a String cannot fail");
-            }
-            (c, _) => output.push(c),
-        }
-    }
-
-    output.push('"');
-    output
-}
-
-/// Characters [`QuoteStyle::Zhang`] writes as `\uXXXX` although they are not
-/// controls: they are invisible, or reorder the text around them in an editor
-/// (the "Trojan Source" bidi controls), or are dropped by some editors.
-fn is_hidden_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-    )
 }
 
 #[cfg(test)]

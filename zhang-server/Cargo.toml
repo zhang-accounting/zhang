@@ -63,6 +63,8 @@ chrono = { version = "0.4" }
 beancount = { version = "0.3", path = "../extensions/beancount" }
 # a paused clock, for the file watcher's debounce
 tokio = { workspace = true, features = ["test-util"] }
+# reads the snapshot of the source editor as the editor does
+zhang-lsp = { version = "0.3", path = "../zhang-lsp" }
 zhang-testkit = { path = "../zhang-testkit", features = ["server"] }
 webauthn-authenticator-rs = { version = "0.5", features = ["softpasskey"] }
 tower = { version = "0.4", features = ["util"] }

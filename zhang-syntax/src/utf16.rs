@@ -95,8 +95,52 @@ impl<'a> LineIndex<'a> {
         (line_utf16 + col_utf16, (line_idx + 1) as u32, col_utf16 + 1)
     }
 
+    /// Convert a UTF-16 code unit offset into a UTF-8 byte offset, the inverse of
+    /// [`LineIndex::utf16_offset`].
+    ///
+    /// Total for any input: an offset inside a surrogate pair maps to the start of
+    /// its character and one past the end of the document to the document's length.
+    pub fn byte_offset(&self, utf16_offset: u32) -> usize {
+        let line_idx = self.lines.partition_point(|&(_, start)| start <= utf16_offset).saturating_sub(1);
+        let (line_byte, line_utf16) = self.lines[line_idx];
+        let mut utf16 = line_utf16;
+        for (idx, ch) in self.source[line_byte..].char_indices() {
+            utf16 += ch.len_utf16() as u32;
+            if utf16 > utf16_offset {
+                return line_byte + idx;
+            }
+        }
+        self.source.len()
+    }
+
     /// Convert a UTF-8 byte offset into a UTF-16 code unit offset.
     pub fn utf16_offset(&self, byte_offset: usize) -> u32 {
         self.position(byte_offset).0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_and_utf16_offsets_are_inverse_at_character_boundaries() {
+        for source in ["", "a", "\n", "\u{feff}2026\r\n账户 😀\n\n👨\u{200d}👩 x", "😀"] {
+            let index = LineIndex::new(source);
+            for (byte, _) in source.char_indices().chain([(source.len(), ' ')]) {
+                assert_eq!(index.byte_offset(index.utf16_offset(byte)), byte, "{source:?} at {byte}");
+            }
+        }
+    }
+
+    #[test]
+    fn byte_offset_is_total() {
+        let source = "a😀b\n中";
+        let index = LineIndex::new(source);
+        // 2 is between the surrogates of the emoji
+        assert_eq!(index.byte_offset(2), 1);
+        assert_eq!(index.byte_offset(3), 5);
+        assert_eq!(index.byte_offset(6), source.len());
+        assert_eq!(index.byte_offset(u32::MAX), source.len());
     }
 }

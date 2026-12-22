@@ -1,15 +1,18 @@
 //! Lightweight WebAssembly entrypoints for the browser editor Web Worker.
 //!
 //! Exports semantic highlighting (flat `Uint32Array` of `[start, end, kind]` in
-//! UTF-16 code units), lossless formatting (full document and line range), and
-//! line-level syntax diagnostics without pulling in `zhang-core`, `chrono-tz`,
-//! `bigdecimal`, `regex`, or `serde`.
+//! UTF-16 code units), lossless formatting (full document and line range),
+//! line-level syntax diagnostics, and the language features of [`lsp`] without
+//! pulling in `zhang-core`, `chrono-tz`, `bigdecimal`, `regex`, or `serde`.
 
 #![forbid(unsafe_code)]
+
+pub mod lsp;
 
 use std::fmt::Write;
 
 use wasm_bindgen::prelude::*;
+use zhang_lsp::ToJson;
 use zhang_syntax::{
     analyze as syntax_analyze, diagnostics as syntax_diagnostics, format as syntax_format, format_range as syntax_format_range, Diagnostic, Dialect,
     FormatOptions, Token, TokenKind,
@@ -121,34 +124,18 @@ fn encode_diagnostics_json(items: &[Diagnostic]) -> String {
         }
         let _ = write!(
             out,
-            "{{\"start\":{},\"end\":{},\"line\":{},\"column\":{},\"severity\":\"{}\",\"message\":\"",
+            "{{\"start\":{},\"end\":{},\"line\":{},\"column\":{},\"severity\":\"{}\",\"message\":",
             item.start,
             item.end,
             item.line,
             item.column,
             item.severity.as_str()
         );
-        write_json_escaped(&mut out, &item.message);
-        out.push_str("\"}");
+        item.message.write_json(&mut out);
+        out.push('}');
     }
     out.push(']');
     out
-}
-
-fn write_json_escaped(out: &mut String, text: &str) {
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
 }
 
 #[cfg(test)]

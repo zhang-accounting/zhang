@@ -2,6 +2,7 @@ pub mod account;
 pub mod commodity;
 pub mod common;
 pub mod document;
+pub mod editor;
 pub mod file;
 pub mod statistics;
 pub mod transaction;

@@ -19,22 +19,22 @@
 //! does not support at all, so in a zhang ledger every key is fine.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
 use std::str::FromStr;
 
 use axum::response::{IntoResponse, Response};
 use bigdecimal::BigDecimal;
+use indexmap::IndexSet;
 use zhang_ast::amount::Amount;
-use zhang_ast::{booked_group_units, written_groups, Account, Directive, Flag, Meta, PostingCost, SingleTotalPrice};
+use zhang_ast::{Account, Flag, PostingCost, SingleTotalPrice};
 use zhang_core::data_type::text::parser::{
     is_flag_char, is_posting_flag_char, is_valid_account_name, is_valid_commodity_name, is_valid_tag_or_link, is_valid_transaction_flag, read_number,
     read_posting_amount, read_posting_cost, read_posting_price, NotRead,
 };
 use zhang_core::data_type::Dialect;
 use zhang_core::ledger::Ledger;
-use zhang_core::outcome::Detail;
 
 use crate::error::ServerError;
+use crate::names::Names;
 use crate::response::InvalidKind;
 
 /// The rules for the names written to a ledger, which depend on its format.
@@ -56,7 +56,7 @@ impl<'a> Rules<'a> {
 
     /// Whether `name` must pass beancount's rules: it is written to a beancount
     /// ledger, and `known` does not say the ledger has it already.
-    fn beancount_checks(&self, known: impl FnOnce(&Names) -> &HashSet<String>, name: &str) -> bool {
+    fn beancount_checks(&self, known: impl FnOnce(&Names) -> &IndexSet<String>, name: &str) -> bool {
         match self {
             Rules::Zhang => false,
             Rules::Beancount(names) => !known(names.get()).contains(name),
@@ -82,66 +82,6 @@ impl<'a> KnownNames<'a> {
 
     fn get(&self) -> &Names {
         self.names.get_or_init(|| Names::of(self.ledger))
-    }
-}
-
-#[derive(Default)]
-struct Names {
-    accounts: HashSet<String>,
-    commodities: HashSet<String>,
-    tags: HashSet<String>,
-    links: HashSet<String>,
-    meta_keys: HashSet<String>,
-}
-
-impl Names {
-    fn of(ledger: &Ledger) -> Names {
-        let keys = |meta: &Meta| meta.clone().get_flatten().into_iter().map(|(key, _)| key);
-        let mut names = Names::default();
-        for (_, transaction) in ledger.transactions() {
-            names.tags.extend(transaction.tags.iter().cloned());
-            names.links.extend(transaction.links.iter().cloned());
-            names.meta_keys.extend(keys(&transaction.meta));
-            // each posting as written: its units and cost as written, the units booking gave it, its metadata
-            for group in written_groups(&transaction.postings) {
-                let posting = &group.legs[0];
-                let (units, cost) = match group.written {
-                    Some(written) => (written.units.as_ref(), written.cost.as_ref()),
-                    None => (posting.units.as_ref(), posting.cost.as_ref()),
-                };
-                let booked = booked_group_units(group.legs);
-                let amounts = [units, cost.and_then(|cost| cost.base.as_ref()), booked.as_ref()];
-                names.commodities.extend(amounts.into_iter().flatten().map(|amount| amount.commodity.clone()));
-                names.meta_keys.extend(keys(&posting.meta));
-            }
-        }
-        names.commodities.extend(ledger.options.commodities().map(|commodity| commodity.name.clone()));
-        for directive in &ledger.directives {
-            match &directive.data {
-                Directive::Open(open) => {
-                    names.accounts.insert(open.account.name().to_owned());
-                    names.meta_keys.extend(keys(&open.meta));
-                }
-                Directive::Commodity(commodity) => {
-                    names.commodities.insert(commodity.currency.clone());
-                    names.meta_keys.extend(keys(&commodity.meta));
-                }
-                Directive::Price(price) => names.commodities.extend([price.currency.clone(), price.amount.commodity.clone()]),
-                _ => {}
-            }
-        }
-        // the commodities of the balance assertions the load checked
-        for (directive, outcome) in ledger.directives.iter().zip(&ledger.outcomes) {
-            let amount = match &directive.data {
-                Directive::BalanceCheck(check) => &check.amount,
-                Directive::BalancePad(pad) => &pad.amount,
-                _ => continue,
-            };
-            if matches!(outcome.detail, Detail::Assertion { .. }) {
-                names.commodities.insert(amount.commodity.clone());
-            }
-        }
-        names
     }
 }
 

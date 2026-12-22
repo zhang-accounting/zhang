@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "zhang-syntax",
+    "zhang-lsp",
     "zhang-core",
     "zhang-query",
     "zhang-shared",
@@ -22,6 +23,7 @@ exclude = ["vendor/extism"]
 # The examples become real plugins only when built for wasm32-unknown-unknown (see zhang-server/tests/sdk_plugins.rs)
 default-members = [
     "zhang-syntax",
+    "zhang-lsp",
     "zhang-core",
     "zhang-query",
     "zhang-shared",

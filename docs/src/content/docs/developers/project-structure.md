@@ -12,6 +12,7 @@ Zhang is a Rust workspace, a React web UI and this documentation site, all in th
 | Path | Crate | What it does |
 | --- | --- | --- |
 | `zhang-syntax/` | `zhang-syntax` | Zero-IO lexical grammar, semantic syntax highlighting tokens, lossless block-offset formatter, and line-level syntax diagnostics shared by Zhang and beancount. |
+| `zhang-lsp/` | `zhang-lsp` | Zero-IO language features for editors on top of `zhang-syntax`: completion, hover, go to definition, folding, and outline, from a snapshot of the ledger's symbols (`GET /api/editor/context`). |
 | `zhang-ast/` | `zhang-ast` | The directive types shared by every crate (`Directive`, `Transaction`, `Posting`, `Account`, amounts, dates), and `ErrorKind`, the kinds of ledger errors. |
 | `zhang-core/` | `zhang-core` | Loading a ledger: the Zhang text parser and exporter (`src/data_type/text/`), the `DataSource` trait, options, the processing pipeline (`src/pipeline/`), booking, what a load decides about each directive (`src/outcome.rs`), and the WASM plugin runtime (`src/plugin/`, feature `plugin_runtime`, built on [Extism](https://extism.org/)). |
 | `extensions/beancount/` | `beancount` | The beancount parser and exporter, used for main files ending in `.bean`, `.beancount` or `.bc`. |
@@ -19,7 +20,7 @@ Zhang is a Rust workspace, a React web UI and this documentation site, all in th
 | `zhang-server/` | `zhang-server` | The HTTP API (axum and gotcha, which also generates the OpenAPI description), authentication (`src/auth/`), file watching and reloads (`src/watch.rs`), and the web UI, embedded from `frontend/dist` with the `frontend` feature. |
 | `zhang-cli/` | `zhang` | The `zhang` binary (`src/main.rs`) and the data source for the local file system, S3, WebDAV and GitHub, built on [Apache OpenDAL](https://opendal.apache.org/) (`src/opendal.rs`). |
 | `zhang-plugin-sdk/` | `zhang-plugin-sdk` | The Rust SDK for WASM plugins, with two example plugins in `examples/`. See [Writing Plugins](/developers/writing-plugins/). |
-| `bindings/editor-wasm/` | `zhang-editor-wasm` | Lightweight WebAssembly binding for the web UI raw editor (highlighting, lossless formatting, and syntax diagnostics), built with `wasm-pack --target web`. |
+| `bindings/editor-wasm/` | `zhang-editor-wasm` | Lightweight WebAssembly binding for the web UI raw editor (highlighting, lossless formatting, syntax diagnostics, and the language features of `zhang-lsp`), built with `wasm-pack --target web`. |
 | `bindings/wasm/` | `zhang-wasm` | The parsers compiled to WebAssembly with wasm-pack, for the online playground. |
 | `frontend/` | | The web UI: React, TypeScript, Vite and Tailwind CSS. |
 | `docs/` | | This site, built with Astro and Starlight. See `docs/README.md`. |
@@ -43,7 +44,7 @@ Writes go the other way: a route builds a directive, the data type exports it as
 
 You need a stable Rust toolchain, the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), [wasm-pack](https://rustwasm.github.io/wasm-pack/) (0.13.1 in CI), and Node.js 22.22 or newer with [pnpm](https://pnpm.io/) 9. The plugin SDK tests also use `wasm32-unknown-unknown`; without it they are skipped locally.
 
-Before running `pnpm dev` or `pnpm build` in `frontend/`, build the editor WebAssembly package once (and rerun it after changing `zhang-syntax` or `bindings/editor-wasm`):
+Before running `pnpm dev` or `pnpm build` in `frontend/`, build the editor WebAssembly package once (and rerun it after changing `zhang-syntax`, `zhang-lsp`, or `bindings/editor-wasm`):
 
 ```shell
 ./scripts/build-editor-wasm.sh
