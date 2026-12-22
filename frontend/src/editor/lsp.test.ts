@@ -188,7 +188,7 @@ test('zhangCompletionExtension Tab accepts during pending re-query without falli
             items: [{ label: 'Assets:Checking', kind: 'account', detail: 'CNY', insert_text: 'Assets:Checking' }],
           } satisfies WasmCompletionList;
         }
-        if (source.includes('Assets:NoMatch')) {
+        if (source.includes('Assets:None1')) {
           return {
             from: 2,
             to: source.length,
@@ -246,19 +246,19 @@ test('zhangCompletionExtension Tab accepts during pending re-query without falli
 
     // When a pending completion has zero candidates, Tab still does not indent the line.
     view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: '  Assets:NoMatc' },
-      selection: { anchor: 15 },
+      changes: { from: 0, to: view.state.doc.length, insert: '  Assets:None' },
+      selection: { anchor: 13 },
     });
     view.dispatch({
-      changes: { from: 15, to: 15, insert: 'h' },
-      selection: { anchor: 16 },
+      changes: { from: 13, to: 13, insert: '1' },
+      selection: { anchor: 14 },
       userEvent: 'input.type',
     });
     view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
     await new Promise((resolve) => setTimeout(resolve, 25));
 
     assert.equal(indentFallbackCalls, 0);
-    assert.equal(view.state.doc.toString(), '  Assets:NoMatch');
+    assert.equal(view.state.doc.toString(), '  Assets:None1');
 
     // On a blank line (no completion pending/active), Tab still falls through to normal indentation.
     view.dispatch({
