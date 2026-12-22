@@ -332,7 +332,14 @@
     "conflict_keep_editing": "继续编辑",
     "no_files_title": "没有文件",
     "no_files_description": "账本中没有可编辑的源文件。",
-    "leave_confirm": "有未保存的修改。确定离开此页面并放弃修改？"
+    "leave_confirm": "有未保存的修改。确定离开此页面并放弃修改？",
+    "format": "格式化",
+    "format_tooltip": "格式化文件或选区（Shift+Alt+F）",
+    "format_failed": "格式化文件失败",
+    "format_on_save": "保存时格式化",
+    "diagnostic_source_syntax": "语法",
+    "diagnostic_source_ledger": "账本",
+    "diagnostics_jump": "跳转到下一处诊断"
   },
   "tools": {
     "description": "维护账本的实用工具。",

@@ -11,3 +11,4 @@ zhang-frontend/.DS_Store
 .build_version
 lconv.info
 .cache
+/bindings/editor-wasm/pkg

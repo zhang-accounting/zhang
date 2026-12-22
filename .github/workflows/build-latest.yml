@@ -44,9 +44,15 @@ jobs:
         run: pnpm lint
         working-directory: ./frontend
   frontend-build:
+    needs: [editor-wasm]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: editor-wasm-pkg
+          path: ./bindings/editor-wasm/pkg
 
       - uses: pnpm/action-setup@v3
         with:
@@ -66,6 +72,48 @@ jobs:
       - name: frontend build
         run: pnpm build
         working-directory: ./frontend
+      - name: Verify editor-wasm asset packaging and lazy loading
+        shell: bash
+        working-directory: ./frontend
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wasm_files=(dist/assets/*.wasm)
+          wasm_gz_files=(dist/assets/*.wasm.gz)
+          test "${#wasm_files[@]}" -ge 1
+          test "${#wasm_gz_files[@]}" -eq 0
+          ! grep -qE '(zhang_editor_wasm|editor-worker|codemirror)' dist/index.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          if-no-files-found: error
+          retention-days: 1
+          path: ./frontend/dist
+
+  frontend-embed-check:
+    needs: [frontend-build]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: cache month
+        id: month
+        shell: bash
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          cache-key: ${{ steps.month.outputs.month }}
+          cache-save-if: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: ./frontend/dist
+      - name: Verify rust-embed .wasm packaging and MIME type
+        env:
+          ZHANG_EXPECT_FRONTEND_WASM: "1"
+        run: |
+          cargo test -p zhang-server --features frontend --lib routes::frontend
+          cargo test -p zhang-server --features frontend --test frontend_wasm
   # the tests run in three parallel jobs: zhang-query, zhang-server, and `others` (every other package, today zhang-core,
   # zhang-ast, beancount, zhang, zhang-plugin-sdk and its examples, and any crate added later, plus the
   # doctests and the zhang-core build without the plugin runtime). Every job builds the test binaries of all the default
@@ -220,6 +268,13 @@ jobs:
       - name: Test editor-wasm in Node.js
         run: wasm-pack test --node
         working-directory: ./bindings/editor-wasm
+      - name: Upload editor-wasm package
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-wasm-pkg
+          if-no-files-found: error
+          retention-days: 1
+          path: ./bindings/editor-wasm/pkg
 
   # builds the docs site on every pull request, so a broken page or link is caught before it lands;
   # deploys it only on pushes to main or develop
@@ -363,7 +418,7 @@ jobs:
   # so adding a job or changing a matrix only needs a change here, not in the repository settings
   checks-passed:
     if: always()
-    needs: [frontend-style-check, frontend-build, test, wasm-test, editor-wasm, docs, formatter, clippy-check, typo-checker, lua-runtime]
+    needs: [frontend-style-check, frontend-build, frontend-embed-check, test, wasm-test, editor-wasm, docs, formatter, clippy-check, typo-checker, lua-runtime]
     runs-on: ubuntu-22.04
     steps:
       - name: Fail unless every required job passed

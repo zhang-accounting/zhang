@@ -340,7 +340,14 @@
     "conflict_keep_editing": "Keep editing",
     "no_files_title": "No files",
     "no_files_description": "The ledger has no editable source files.",
-    "leave_confirm": "You have unsaved changes. Leave this page and discard them?"
+    "leave_confirm": "You have unsaved changes. Leave this page and discard them?",
+    "format": "Format",
+    "format_tooltip": "Format file or selection (Shift+Alt+F)",
+    "format_failed": "Failed to format the file",
+    "format_on_save": "Format on save",
+    "diagnostic_source_syntax": "Syntax",
+    "diagnostic_source_ledger": "Ledger",
+    "diagnostics_jump": "Jump to next diagnostic"
   },
   "tools": {
     "description": "Utilities for maintaining your ledger.",

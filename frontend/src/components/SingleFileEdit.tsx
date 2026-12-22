@@ -1,21 +1,34 @@
+import { nextDiagnostic } from '@codemirror/lint';
 import CodeMirror, { EditorView } from '@uiw/react-codemirror';
-import { Check, RefreshCw, RotateCcw, Save, TriangleAlert } from 'lucide-react';
+import { useAtomValue, useSetAtom } from 'jotai';
+import { AlignLeft, Check, CircleAlert, RefreshCw, RotateCcw, Save, TriangleAlert } from 'lucide-react';
 import { useTheme } from 'next-themes';
-import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useReducer, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 // eslint-disable-next-line no-restricted-imports -- the file content must not follow ledger reloads: one would overwrite unsaved text
 import { useAsync } from 'react-use';
 import { toast } from 'sonner';
-import { base64Path, retrieveFile, updateFile } from '@/api/requests';
+import { base64Path, retrieveFile, runBuiltinWithTotal, updateFile } from '@/api/requests';
 import { EmptyState } from '@/components/layout';
 import { editorReducer, initialEditorState, isConflict, isDirty } from '@/components/single-file-edit-state';
+import { filterServerErrorsForFile, mapServerErrorsToDiagnostics, mapWasmDiagnostics, mergeDiagnostics } from '@/editor/diagnostics';
+import { readFormatOnSave, writeFormatOnSave } from '@/editor/format-on-save';
+import { computeLineDiffChanges, selectionLineRange } from '@/editor/line-diff';
+import { type WasmDiagnostic, normalizeDialect } from '@/editor/protocol';
+import { ZHANG_EDITOR_THEME } from '@/editor/theme';
+import { getSharedEditorWorkerClient } from '@/editor/worker-client';
+import { applyEditorDiagnostics, zhangEditorExtension } from '@/editor/zhang-extension';
 import { useUnsavedChangesGuard } from '@/hooks/use-unsaved-changes-guard';
 import { apiErrorMessage } from '@/lib/api-error';
 import { cn } from '@/lib/utils';
+import { basicInfoAtom } from '@/states/basic';
+import { ledgerChangedAtom, useLedgerValue } from '@/states/ledger';
+import { type LedgerError, ledgerErrorOf } from '@/utils/ledger-errors';
 import { Button } from './ui/button';
 import { Kbd } from './ui/kbd';
 import { Skeleton } from './ui/skeleton';
 import { Spinner } from './ui/spinner';
+import { Switch } from './ui/switch';
 
 interface Props {
   path: string;
@@ -26,12 +39,8 @@ interface Props {
   className?: string;
 }
 
-const EDITOR_THEME = EditorView.theme({
-  '&': { height: '100%', fontSize: '13px' },
-  '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.6' },
-  '.cm-gutters': { backgroundColor: 'transparent', borderRight: '1px solid var(--border)' },
-  '&.cm-focused': { outline: 'none' },
-});
+const SERVER_ERRORS_PAGE_SIZE = 500;
+const SERVER_ERRORS_MAX_FETCH = 2000;
 
 /** Puts the cursor at the start of `line` (or of the last line, when the file is shorter) and scrolls it to the middle of the editor. */
 function revealLine(view: EditorView, line: number) {
@@ -41,7 +50,8 @@ function revealLine(view: EditorView, line: number) {
 }
 
 /**
- * CodeMirror editor for one ledger file, filling its container, with a save bar (Ctrl/Cmd+S) at the bottom.
+ * CodeMirror editor for one ledger file, filling its container, with syntax highlighting, lossless formatting,
+ * real-time syntax diagnostics merged with server ledger errors, and a save bar (Ctrl/Cmd+S) at the bottom.
  *
  * A save carries the fingerprint of the file as loaded, so the server refuses to overwrite a file that changed since (a
  * transaction recorded in the app, an uploaded document, an edit outside). The editor then offers to reload the file,
@@ -57,6 +67,18 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
   const { content, saved, sha256, saving, conflict } = state;
   // bumped to load the file again on the user's request, after a refused save
   const [reloads, setReloads] = useState(0);
+  const [formatting, setFormatting] = useState(false);
+  const [formatOnSave, setFormatOnSave] = useState(() => readFormatOnSave());
+  const formatOnSaveId = useId();
+  const isMac = useMemo(() => typeof navigator !== 'undefined' && navigator.platform.includes('Mac'), []);
+
+  const basicInfo = useAtomValue(basicInfoAtom);
+  const dialect = useMemo(() => normalizeDialect(basicInfo.state === 'hasData' ? basicInfo.data.format : undefined), [basicInfo]);
+  const dialectRef = useRef(dialect);
+  dialectRef.current = dialect;
+
+  const ledgerChanged = useSetAtom(ledgerChangedAtom);
+  const workerClient = useMemo(() => getSharedEditorWorkerClient(), []);
 
   const { error, loading } = useAsync(async () => {
     const response = await retrieveFile({ file_path: encodedPath });
@@ -64,22 +86,125 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
     return response.data.data;
   }, [encodedPath, reloads]);
 
+  // Pull server-side ledger errors (`journals.errors`) for the currently edited file and refresh after reloads/saves.
+  const { value: serverErrors } = useLedgerValue(async () => {
+    const collected: LedgerError[] = [];
+    let offset = 0;
+    while (offset < SERVER_ERRORS_MAX_FETCH) {
+      const { rows, total } = await runBuiltinWithTotal('journals.errors', { size: SERVER_ERRORS_PAGE_SIZE, offset });
+      collected.push(...rows.map(ledgerErrorOf));
+      offset += rows.length;
+      if (rows.length < SERVER_ERRORS_PAGE_SIZE || offset >= total) break;
+    }
+    return filterServerErrorsForFile(collected, path);
+  }, [path]);
+
+  const fileServerErrors = useMemo(() => serverErrors ?? [], [serverErrors]);
+  const [syntaxDiagState, setSyntaxDiagState] = useState<{ items: WasmDiagnostic[]; version: number }>({ items: [], version: 0 });
+
   const dirty = isDirty(state);
   useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   useUnsavedChangesGuard(dirty, t('raw_edit.leave_confirm'));
 
+  // the editor is created once the file is loaded, and again after a reload: the line is revealed in each (an editor
+  // whose DOM is gone was destroyed by the reload; the next one reveals the line itself)
+  const [view, setView] = useState<EditorView | null>(null);
+  const viewRef = useRef<EditorView | null>(null);
+
+  const handleCreateEditor = useCallback((editorView: EditorView) => {
+    viewRef.current = editorView;
+    setView(editorView);
+  }, []);
+
+  useEffect(() => {
+    if (view !== null && line != null && view.dom.isConnected) revealLine(view, line);
+  }, [view, line]);
+
+  const runFormat = useCallback(
+    async (targetView?: EditorView | null, forceFullDocument = false): Promise<string | null> => {
+      const activeView = targetView ?? viewRef.current;
+      if (!activeView || !activeView.dom.isConnected) return null;
+      const before = activeView.state.doc.toString();
+      const selection = activeView.state.selection.main;
+      const range = forceFullDocument ? null : selectionLineRange(activeView.state.doc, selection.from, selection.to);
+      const version = workerClient.nextVersion();
+
+      const formatted = range
+        ? await workerClient.formatRange(before, dialectRef.current, version, range.startLine, range.endLine)
+        : await workerClient.format(before, dialectRef.current, version);
+
+      // Discard stale format output if the user edited the buffer while the worker was running.
+      if (!activeView.dom.isConnected || activeView.state.doc.toString() !== before) {
+        return null;
+      }
+      if (formatted === before) {
+        return before;
+      }
+      const changes = computeLineDiffChanges(before, formatted);
+      if (changes.length > 0) {
+        activeView.dispatch({ changes, userEvent: 'input.format' });
+      }
+      return formatted;
+    },
+    [workerClient],
+  );
+
+  const onFormat = useCallback(
+    async (targetView?: EditorView | null) => {
+      if (formatting || saving || saved === null) return;
+      setFormatting(true);
+      try {
+        await runFormat(targetView, false);
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        toast.error(t('raw_edit.format_failed'), { description: message });
+      } finally {
+        setFormatting(false);
+      }
+    },
+    [formatting, runFormat, saved, saving, t],
+  );
+
+  const onFormatRef = useRef(onFormat);
+  onFormatRef.current = onFormat;
+
+  const onFormatShortcut = useCallback((editorView: EditorView) => {
+    void onFormatRef.current(editorView);
+  }, []);
+
+  const onSyntaxDiagnostics = useCallback((items: WasmDiagnostic[], version: number) => {
+    setSyntaxDiagState({ items, version });
+  }, []);
+
+  const onToggleFormatOnSave = useCallback((checked: boolean) => {
+    setFormatOnSave(checked);
+    writeFormatOnSave(checked);
+  }, []);
+
   const onUpdate = useCallback(async () => {
     if (!dirty || saving || sha256 === null) return;
     dispatch({ type: 'save_started' });
+    let contentToSave = content;
+    if (formatOnSave) {
+      try {
+        const formatted = await runFormat(viewRef.current, true);
+        if (formatted !== null) {
+          contentToSave = formatted;
+        }
+      } catch {
+        // Formatting failure must not block saving the user's edits.
+      }
+    }
     try {
-      await updateFile({ file_path: encodedPath, content, expected_sha256: sha256 });
+      await updateFile({ file_path: encodedPath, content: contentToSave, expected_sha256: sha256 });
       // the save answers with no body: the file is read back for the fingerprint the next save needs
       const written = await retrieveFile({ file_path: encodedPath })
         .then((response) => response.data.data)
         .catch(() => null);
-      dispatch({ type: 'saved', saved: written?.content ?? content, sha256: written?.sha256 ?? null });
+      dispatch({ type: 'saved', saved: written?.content ?? contentToSave, sha256: written?.sha256 ?? null });
+      ledgerChanged();
       toast.success(t('raw_edit.saved_toast'), { description: t('raw_edit.saved_toast_description') });
     } catch (e) {
       if (isConflict(e)) {
@@ -89,22 +214,51 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
         toast.error(t('raw_edit.save_failed'), { description: await apiErrorMessage(e) });
       }
     }
-  }, [content, dirty, encodedPath, saving, sha256, t]);
+  }, [content, dirty, encodedPath, formatOnSave, ledgerChanged, runFormat, saving, sha256, t]);
 
   const reloadFile = useCallback(() => {
     if (!window.confirm(t('raw_edit.conflict_reload_confirm'))) return;
     setReloads((count) => count + 1);
   }, [t]);
 
-  const extensions = useMemo(() => [EditorView.lineWrapping, EDITOR_THEME], []);
-  const lineCount = useMemo(() => content.split('\n').length, [content]);
+  const extensions = useMemo(
+    () => [
+      EditorView.lineWrapping,
+      ZHANG_EDITOR_THEME,
+      zhangEditorExtension({
+        client: workerClient,
+        dialect,
+        onSyntaxDiagnostics,
+        onFormatShortcut,
+      }),
+    ],
+    [dialect, onFormatShortcut, onSyntaxDiagnostics, workerClient],
+  );
 
-  // the editor is created once the file is loaded, and again after a reload: the line is revealed in each (an editor
-  // whose DOM is gone was destroyed by the reload; the next one reveals the line itself)
-  const [view, setView] = useState<EditorView | null>(null);
   useEffect(() => {
-    if (view !== null && line != null && view.dom.isConnected) revealLine(view, line);
-  }, [view, line]);
+    if (!view || !view.dom.isConnected) return;
+    const syntaxLabel = t('raw_edit.diagnostic_source_syntax');
+    const ledgerLabel = t('raw_edit.diagnostic_source_ledger');
+    const mappedSyntax = mapWasmDiagnostics(syntaxDiagState.items, view.state.doc, syntaxLabel);
+    const mappedServer = mapServerErrorsToDiagnostics(
+      fileServerErrors,
+      view.state.doc,
+      (err) => t(`ERROR.${err.error_type}`, { defaultValue: err.error_type, meta: err.metas }),
+      ledgerLabel,
+    );
+    applyEditorDiagnostics(view, mergeDiagnostics(mappedSyntax, mappedServer));
+  }, [fileServerErrors, syntaxDiagState, t, view]);
+
+  const lineCount = useMemo(() => content.split('\n').length, [content]);
+  const syntaxCount = syntaxDiagState.items.length;
+  const serverCount = fileServerErrors.length;
+  const hasDiagnostics = syntaxCount > 0 || serverCount > 0;
+
+  const jumpToNextDiagnostic = useCallback(() => {
+    if (!view || !view.dom.isConnected) return;
+    nextDiagnostic(view);
+    view.focus();
+  }, [view]);
 
   if (error) {
     return <EmptyState icon={TriangleAlert} title={t('raw_edit.load_failed')} description={error.message} className="m-4 flex-1" />;
@@ -116,7 +270,10 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
       onKeyDown={(event) => {
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
           event.preventDefault();
-          onUpdate();
+          void onUpdate();
+        } else if (!event.defaultPrevented && event.altKey && event.shiftKey && (event.code === 'KeyF' || event.key.toLowerCase() === 'f')) {
+          event.preventDefault();
+          void onFormat();
         }
       }}
     >
@@ -136,7 +293,7 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
             theme={resolvedTheme === 'dark' ? 'dark' : 'light'}
             extensions={extensions}
             onChange={(value) => dispatch({ type: 'edited', content: value })}
-            onCreateEditor={setView}
+            onCreateEditor={handleCreateEditor}
             aria-label={path}
           />
         )}
@@ -159,8 +316,8 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
           </div>
         </div>
       )}
-      <div className="flex shrink-0 items-center gap-2 border-t bg-muted/40 px-3 py-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted-foreground" aria-live="polite">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t bg-muted/40 px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground" aria-live="polite">
           {dirty ? (
             <>
               <span className="size-2 shrink-0 rounded-full bg-warning" aria-hidden />
@@ -172,23 +329,66 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
               <span className="truncate">{t('raw_edit.all_saved')}</span>
             </>
           )}
-          <span className="hidden tabular-nums sm:inline">· {t('raw_edit.line_count', { count: lineCount })}</span>
+          <span className="hidden tabular-nums xl:inline">· {t('raw_edit.line_count', { count: lineCount })}</span>
+          {hasDiagnostics && (
+            <button
+              type="button"
+              onClick={jumpToNextDiagnostic}
+              className={cn(
+                'inline-flex shrink-0 items-center gap-1.5 rounded-sm border border-border bg-card',
+                'px-1.5 py-0.5 text-xs tabular-nums transition-colors hover:bg-muted',
+              )}
+              title={t('raw_edit.diagnostics_jump')}
+              aria-label={t('raw_edit.diagnostics_jump')}
+            >
+              {syntaxCount > 0 && (
+                <span className="inline-flex items-center gap-1 text-destructive">
+                  <CircleAlert className="size-3 shrink-0" aria-hidden />
+                  <span>{syntaxCount}</span>
+                </span>
+              )}
+              {serverCount > 0 && (
+                <span className="inline-flex items-center gap-1 text-warning">
+                  <TriangleAlert className="size-3 shrink-0" aria-hidden />
+                  <span>{serverCount}</span>
+                </span>
+              )}
+            </button>
+          )}
         </div>
-        <Button
-          variant="ghost"
-          className="h-10 md:h-8"
-          aria-label={t('raw_edit.discard')}
-          disabled={!dirty || saving}
-          onClick={() => saved !== null && dispatch({ type: 'edited', content: saved })}
-        >
-          <RotateCcw />
-          <span className="hidden sm:inline">{t('raw_edit.discard')}</span>
-        </Button>
-        <Button className="h-10 md:h-8" disabled={!dirty || saving} onClick={onUpdate}>
-          {saving ? <Spinner /> : <Save />}
-          {t('SAVE')}
-          <Kbd className="hidden bg-primary-foreground/15 text-primary-foreground md:inline-flex">{navigator.platform.includes('Mac') ? '⌘S' : 'Ctrl S'}</Kbd>
-        </Button>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <label htmlFor={formatOnSaveId} className="flex cursor-pointer items-center gap-1.5 text-xs whitespace-nowrap text-muted-foreground select-none">
+            <Switch id={formatOnSaveId} checked={formatOnSave} onCheckedChange={onToggleFormatOnSave} aria-label={t('raw_edit.format_on_save')} />
+            <span>{t('raw_edit.format_on_save')}</span>
+          </label>
+          <Button
+            variant="outline"
+            className="h-10 md:h-8"
+            aria-label={t('raw_edit.format')}
+            title={t('raw_edit.format_tooltip')}
+            disabled={loading || saved === null || formatting || saving}
+            onClick={() => void onFormat()}
+          >
+            {formatting ? <Spinner /> : <AlignLeft />}
+            <span className="hidden sm:inline">{t('raw_edit.format')}</span>
+            <Kbd className="hidden xl:inline-flex">{isMac ? '⇧⌥F' : 'Shift Alt F'}</Kbd>
+          </Button>
+          <Button
+            variant="ghost"
+            className="h-10 md:h-8"
+            aria-label={t('raw_edit.discard')}
+            disabled={!dirty || saving}
+            onClick={() => saved !== null && dispatch({ type: 'edited', content: saved })}
+          >
+            <RotateCcw />
+            <span className="hidden xl:inline">{t('raw_edit.discard')}</span>
+          </Button>
+          <Button className="h-10 md:h-8" disabled={!dirty || saving} onClick={() => void onUpdate()}>
+            {saving ? <Spinner /> : <Save />}
+            {t('SAVE')}
+            <Kbd className="hidden bg-primary-foreground/15 text-primary-foreground lg:inline-flex">{isMac ? '⌘S' : 'Ctrl S'}</Kbd>
+          </Button>
+        </div>
       </div>
     </div>
   );
