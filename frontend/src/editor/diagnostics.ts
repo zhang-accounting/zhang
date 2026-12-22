@@ -1,6 +1,6 @@
 import type { Diagnostic } from '@codemirror/lint';
+import { type ChangeDesc, MapMode } from '@codemirror/state';
 import type { LedgerError } from '../utils/ledger-errors.ts';
-import { type TextChange, computeLineDiffChanges } from './line-diff.ts';
 import type { WasmDiagnostic } from './protocol.ts';
 
 export interface DiagnosticDoc {
@@ -9,7 +9,7 @@ export interface DiagnosticDoc {
   line(number: number): { from: number; to: number; length: number };
 }
 
-/** Builds a lightweight `DiagnosticDoc` index over plain UTF-16 text (used for saved-file line lookups). */
+/** Builds a lightweight `DiagnosticDoc` index over plain UTF-16 text. */
 export function docFromText(text: string): DiagnosticDoc {
   const rawLines = text.split('\n');
   const lines: Array<{ from: number; to: number; length: number }> = [];
@@ -27,39 +27,9 @@ export function docFromText(text: string): DiagnosticDoc {
   };
 }
 
-/**
- * Maps a UTF-16 offset through ascending non-overlapping `TextChange`s.
- *
- * `assoc > 0` pushes a position at an insertion point to the right of inserted text (start of a
- * span); `assoc < 0` keeps it on the left (end of a span).
- */
-export function mapOffsetThroughChanges(pos: number, changes: readonly TextChange[], assoc: -1 | 1): number {
-  let delta = 0;
-  for (const change of changes) {
-    if (change.to < pos) {
-      delta += change.insert.length - (change.to - change.from);
-      continue;
-    }
-    if (change.from > pos) {
-      break;
-    }
-    // Pure insertion right at `pos`: respect `assoc`.
-    if (change.from === change.to) {
-      if (assoc > 0) {
-        delta += change.insert.length;
-      }
-      break;
-    }
-    // Deletion or replacement covering or touching `pos`.
-    if (pos === change.from) {
-      return change.from + delta;
-    }
-    if (pos === change.to) {
-      return change.from + delta + change.insert.length;
-    }
-    return assoc < 0 ? change.from + delta : change.from + delta + change.insert.length;
-  }
-  return pos + delta;
+/** Normalizes line endings to LF for cross-platform directive source matching. */
+function normalizeLf(text: string): string {
+  return text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text;
 }
 
 /** Normalizes a ledger-relative path so `GET /api/files` entries and `journals.errors` filenames match reliably. */
@@ -99,73 +69,143 @@ export function mapWasmDiagnostics(items: readonly WasmDiagnostic[], doc: Diagno
 }
 
 /**
- * Maps server ledger errors (`journals.errors`) onto their directive line/column in `doc`.
+ * Resolves the `[from, to]` range of a server ledger error in `docText`.
+ *
+ * When the error carries its directive `source` text, verifies that the target line still matches
+ * that directive so stale errors from a failed server reload are never misattributed to a
+ * different transaction. If the directive shifted cleanly to a unique location in `docText`,
+ * relocates onto its first line; otherwise returns `null` to omit the stale marker.
+ */
+function resolveServerErrorRange(error: LedgerError, docText: string, doc: DiagnosticDoc, allowUnverifiedLine: boolean): { from: number; to: number } | null {
+  if (doc.lines === 0) return null;
+
+  const rawLine = error.span?.line;
+  const rawColumn = error.span?.column ?? 1;
+  const source = error.span?.content ? normalizeLf(error.span.content) : '';
+  const firstSourceLine = source.split('\n')[0]?.trim() ?? '';
+
+  const rangeOnLine = (lineNumber: number, column: number) => {
+    const clampedLine = Math.min(Math.max(lineNumber, 1), doc.lines);
+    const lineInfo = doc.line(clampedLine);
+    const colOffset = column > 1 ? Math.min(column - 1, lineInfo.length) : 0;
+    const from = lineInfo.from + colOffset;
+    const to = lineInfo.to > from ? lineInfo.to : lineInfo.from;
+    return { from, to, lineInfo };
+  };
+
+  if (rawLine != null && rawLine >= 1 && rawLine <= doc.lines) {
+    const candidate = rangeOnLine(rawLine, rawColumn);
+    if (source === '') {
+      return allowUnverifiedLine ? { from: candidate.from, to: candidate.to } : null;
+    }
+    // Check full directive match at the reported line first, then trimmed first-line match.
+    const docSlice = normalizeLf(docText.slice(candidate.lineInfo.from, candidate.lineInfo.from + source.length));
+    const lineText = docText.slice(candidate.lineInfo.from, candidate.lineInfo.to).trim();
+    if (docSlice === source || (firstSourceLine !== '' && lineText === firstSourceLine)) {
+      return { from: candidate.from, to: candidate.to };
+    }
+  } else if (source === '') {
+    if (!allowUnverifiedLine) return null;
+    const fallback = rangeOnLine(rawLine ?? 1, rawColumn);
+    return { from: fallback.from, to: fallback.to };
+  }
+
+  // Reported line no longer matches `source` (for example after a save whose server reload failed).
+  // Relocate only if the full directive source occurs uniquely once in the document.
+  if (source !== '') {
+    const normalizedDoc = normalizeLf(docText);
+    const firstMatch = normalizedDoc.indexOf(source);
+    if (firstMatch !== -1 && normalizedDoc.indexOf(source, firstMatch + 1) === -1) {
+      const firstLineEnd = normalizedDoc.indexOf('\n', firstMatch);
+      const lineEnd = firstLineEnd === -1 ? normalizedDoc.length : firstLineEnd;
+      const from = Math.min(firstMatch, docText.length);
+      const to = Math.min(Math.max(from, lineEnd), docText.length);
+      return { from, to };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Maps server ledger errors (`journals.errors`) onto their verified directive line/column in
+ * `docText`.
  *
  * Uses 1-based line/column positions rather than byte offsets because server spans are UTF-8
- * byte offsets while CodeMirror uses UTF-16 code unit offsets.
+ * byte offsets while CodeMirror uses UTF-16 code unit offsets. Pass `allowUnverifiedLine = false`
+ * when a server reload failed so errors without matching `source` are never placed on the wrong
+ * directive.
  */
 export function mapServerErrorsToDiagnostics(
   errors: readonly LedgerError[],
-  doc: DiagnosticDoc,
+  docText: string,
   formatTitle: (error: LedgerError) => string,
   sourceLabel: string,
+  allowUnverifiedLine = true,
 ): Diagnostic[] {
+  const doc = docFromText(docText);
   if (doc.lines === 0) return [];
-  return errors.map((error) => {
-    const rawLine = error.span?.line ?? 1;
-    const clampedLine = Math.min(Math.max(rawLine, 1), doc.lines);
-    const lineInfo = doc.line(clampedLine);
-    const rawColumn = error.span?.column ?? 1;
-    const colOffset = rawColumn > 1 ? Math.min(rawColumn - 1, lineInfo.length) : 0;
-    const from = lineInfo.from + colOffset;
-    const to = lineInfo.to > from ? lineInfo.to : lineInfo.from;
-    return {
-      from,
-      to,
+  const mapped: Diagnostic[] = [];
+  for (const error of errors) {
+    const range = resolveServerErrorRange(error, docText, doc, allowUnverifiedLine);
+    if (!range) continue;
+    mapped.push({
+      from: range.from,
+      to: range.to,
       severity: 'warning',
       source: sourceLabel,
       message: formatTitle(error),
       markClass: 'cm-zhang-diag-ledger',
-    };
-  });
+    });
+  }
+  return mapped;
 }
 
 /**
- * Maps server ledger errors (which refer to the last `savedText` on disk) onto `currentText`
- * by projecting each saved range through the line diff from `savedText` to `currentText`.
+ * Maps active diagnostics through a CodeMirror `ChangeDesc`.
  *
- * This keeps server diagnostics pinned to the original directive even after lines are inserted
- * or removed above it prior to saving.
+ * When `dropDeleted` is true, any diagnostic whose original non-empty range was completely deleted
+ * or replaced (`mappedTo <= mappedFrom`) is dropped instead of collapsing onto an adjacent line.
  */
-export function mapServerErrorsAcrossEdits(
-  errors: readonly LedgerError[],
-  savedText: string | null,
-  currentText: string,
-  formatTitle: (error: LedgerError) => string,
-  sourceLabel: string,
-): Diagnostic[] {
-  if (errors.length === 0) return [];
-  const baseText = savedText ?? currentText;
-  const baseDiagnostics = mapServerErrorsToDiagnostics(errors, docFromText(baseText), formatTitle, sourceLabel);
-  if (baseText === currentText) {
-    return baseDiagnostics;
+export function mapDiagnosticsThroughChanges(
+  diagnostics: readonly Diagnostic[],
+  changes: ChangeDesc,
+  dropDeleted: boolean,
+): { items: Diagnostic[]; dropped: boolean } {
+  if (diagnostics.length === 0) {
+    return { items: [], dropped: false };
   }
+  const next: Diagnostic[] = [];
+  let dropped = false;
+  const maxLen = changes.newLength;
 
-  const changes = computeLineDiffChanges(baseText, currentText);
-  if (changes.length === 0) {
-    return baseDiagnostics;
-  }
+  for (const diag of diagnostics) {
+    const hadSpan = diag.to > diag.from;
+    if (dropDeleted && hadSpan) {
+      const startTracked = changes.mapPos(diag.from, 1, MapMode.TrackDel);
+      const endTracked = changes.mapPos(diag.to, -1, MapMode.TrackDel);
+      if (startTracked === null && endTracked === null) {
+        dropped = true;
+        continue;
+      }
+    }
 
-  const maxLen = currentText.length;
-  return baseDiagnostics.map((diag) => {
-    const mappedFrom = Math.max(0, Math.min(mapOffsetThroughChanges(diag.from, changes, 1), maxLen));
-    const mappedTo = Math.max(mappedFrom, Math.min(mapOffsetThroughChanges(diag.to, changes, -1), maxLen));
-    return {
+    const mappedFrom = Math.max(0, Math.min(changes.mapPos(diag.from, 1), maxLen));
+    const mappedTo = Math.max(0, Math.min(changes.mapPos(diag.to, -1), maxLen));
+
+    if (dropDeleted && hadSpan && mappedTo <= mappedFrom) {
+      dropped = true;
+      continue;
+    }
+
+    next.push({
       ...diag,
       from: mappedFrom,
-      to: mappedTo,
-    };
-  });
+      to: Math.max(mappedFrom, mappedTo),
+    });
+  }
+
+  return { items: next, dropped };
 }
 
 /** Merges real-time Wasm syntax diagnostics with server ledger errors in ascending document order. */

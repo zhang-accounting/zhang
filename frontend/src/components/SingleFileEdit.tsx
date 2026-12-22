@@ -11,17 +11,17 @@ import { toast } from 'sonner';
 import { base64Path, retrieveFile, runBuiltinWithTotal, updateFile } from '@/api/requests';
 import { EmptyState } from '@/components/layout';
 import { editorReducer, initialEditorState, isConflict, isDirty } from '@/components/single-file-edit-state';
-import { filterServerErrorsForFile, mapServerErrorsAcrossEdits, mapWasmDiagnostics, mergeDiagnostics } from '@/editor/diagnostics';
+import { filterServerErrorsForFile, mapServerErrorsToDiagnostics } from '@/editor/diagnostics';
 import { readFormatOnSave, writeFormatOnSave } from '@/editor/format-on-save';
 import { computeLineDiffChanges, selectionLineRange } from '@/editor/line-diff';
-import { type LedgerDialect, type WasmDiagnostic, normalizeDialect, resolveStickyDialect } from '@/editor/protocol';
+import { type LedgerDialect, normalizeDialect, resolveStickyDialect } from '@/editor/protocol';
 import { ZHANG_EDITOR_THEME } from '@/editor/theme';
 import { getSharedEditorWorkerClient } from '@/editor/worker-client';
-import { applyEditorDiagnostics, zhangEditorExtension } from '@/editor/zhang-extension';
+import { type DiagnosticCounts, applyServerDiagnostics, zhangEditorExtension } from '@/editor/zhang-extension';
 import { useUnsavedChangesGuard } from '@/hooks/use-unsaved-changes-guard';
 import { apiErrorMessage } from '@/lib/api-error';
 import { cn } from '@/lib/utils';
-import { basicInfoAtom } from '@/states/basic';
+import { basicInfoAtom, reloadFailureAtom } from '@/states/basic';
 import { ledgerChangedAtom, useLedgerValue } from '@/states/ledger';
 import { type LedgerError, ledgerErrorOf } from '@/utils/ledger-errors';
 import { Button } from './ui/button';
@@ -69,12 +69,15 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
   const { content, saved, sha256, saving, conflict } = state;
   // bumped to load the file again on the user's request, after a refused save
   const [reloads, setReloads] = useState(0);
+  // bumped on discard so server diagnostics dropped during editing are restored cleanly
+  const [discardSeq, setDiscardSeq] = useState(0);
   const [formatting, setFormatting] = useState(false);
   const [formatOnSave, setFormatOnSave] = useState(() => readFormatOnSave());
   const formatOnSaveId = useId();
   const isMac = useMemo(() => typeof navigator !== 'undefined' && navigator.platform.includes('Mac'), []);
 
   const basicInfo = useAtomValue(basicInfoAtom);
+  const reloadFailure = useAtomValue(reloadFailureAtom);
   const [lastKnownDialect, setLastKnownDialect] = useState<LedgerDialect | null>(() => resolveStickyDialect(basicInfo, null));
   const dialect = resolveStickyDialect(basicInfo, lastKnownDialect);
   const dialectRef = useRef<LedgerDialect>(dialect ?? 'zhang');
@@ -110,7 +113,7 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
   }, [path]);
 
   const fileServerErrors = useMemo(() => serverErrors ?? [], [serverErrors]);
-  const [syntaxDiagState, setSyntaxDiagState] = useState<{ items: WasmDiagnostic[]; version: number }>({ items: [], version: 0 });
+  const [diagnosticCounts, setDiagnosticCounts] = useState<DiagnosticCounts>({ syntax: 0, server: 0 });
 
   const dirty = isDirty(state);
   useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
@@ -122,6 +125,8 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
   // whose DOM is gone was destroyed by the reload; the next one reveals the line itself)
   const [view, setView] = useState<EditorView | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  // Queue a save requested via Ctrl/Cmd+S while formatting is still in flight so it is never silently dropped.
+  const pendingSaveAfterFormatRef = useRef(false);
 
   const handleCreateEditor = useCallback((editorView: EditorView) => {
     viewRef.current = editorView;
@@ -184,19 +189,20 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
     void onFormatRef.current(editorView);
   }, []);
 
-  const onSyntaxDiagnostics = useCallback((items: WasmDiagnostic[], version: number) => {
-    setSyntaxDiagState({ items, version });
-  }, []);
-
   const onToggleFormatOnSave = useCallback((checked: boolean) => {
     setFormatOnSave(checked);
     writeFormatOnSave(checked);
   }, []);
 
   const onUpdate = useCallback(async () => {
-    if (!dirty || saving || formatting || sha256 === null) return;
+    if (saving || sha256 === null) return;
+    if (formatting) {
+      pendingSaveAfterFormatRef.current = true;
+      return;
+    }
+    if (!dirty) return;
     dispatch({ type: 'save_started' });
-    let contentToSave = content;
+    let contentToSave = viewRef.current?.dom.isConnected ? viewRef.current.state.doc.toString() : content;
     if (formatOnSave) {
       try {
         const formatted = await runFormat(viewRef.current, true, FORMAT_ON_SAVE_TIMEOUT_MS);
@@ -227,10 +233,19 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
     }
   }, [content, dirty, encodedPath, formatOnSave, formatting, ledgerChanged, runFormat, saving, sha256, t]);
 
+  useEffect(() => {
+    if (!formatting && pendingSaveAfterFormatRef.current) {
+      pendingSaveAfterFormatRef.current = false;
+      void onUpdate();
+    }
+  }, [formatting, onUpdate]);
+
   const reloadFile = useCallback(() => {
     if (!window.confirm(t('raw_edit.conflict_reload_confirm'))) return;
     setReloads((count) => count + 1);
   }, [t]);
+
+  const syntaxSourceLabel = t('raw_edit.diagnostic_source_syntax');
 
   const extensions = useMemo(
     () => [
@@ -239,32 +254,34 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
       zhangEditorExtension({
         client: workerClient,
         dialect,
-        onSyntaxDiagnostics,
+        syntaxSourceLabel,
+        onDiagnosticCountsChange: setDiagnosticCounts,
         onFormatShortcut,
       }),
     ],
-    [dialect, onFormatShortcut, onSyntaxDiagnostics, workerClient],
+    [dialect, onFormatShortcut, syntaxSourceLabel, workerClient],
   );
 
+  // Push server-side ledger errors into the CM6 `StateField` only when server errors, reload status,
+  // language, or explicit discard change — never on keystrokes, so CM6 natively maps both syntax and
+  // server diagnostics across typing, IME composition, long-file edits, and directive deletions.
   useEffect(() => {
     if (!view || !view.dom.isConnected) return;
-    const syntaxLabel = t('raw_edit.diagnostic_source_syntax');
     const ledgerLabel = t('raw_edit.diagnostic_source_ledger');
-    const currentText = view.state.doc.toString();
-    const mappedSyntax = mapWasmDiagnostics(syntaxDiagState.items, view.state.doc, syntaxLabel);
-    const mappedServer = mapServerErrorsAcrossEdits(
+    const docText = view.state.doc.toString();
+    const mappedServer = mapServerErrorsToDiagnostics(
       fileServerErrors,
-      saved,
-      currentText,
+      docText,
       (err) => t(`ERROR.${err.error_type}`, { defaultValue: err.error_type, meta: err.metas }),
       ledgerLabel,
+      reloadFailure === undefined,
     );
-    applyEditorDiagnostics(view, mergeDiagnostics(mappedSyntax, mappedServer));
-  }, [content, fileServerErrors, saved, syntaxDiagState, t, view]);
+    applyServerDiagnostics(view, mappedServer);
+  }, [discardSeq, fileServerErrors, reloadFailure, t, view]);
 
   const lineCount = useMemo(() => content.split('\n').length, [content]);
-  const syntaxCount = syntaxDiagState.items.length;
-  const serverCount = fileServerErrors.length;
+  const syntaxCount = diagnosticCounts.syntax;
+  const serverCount = diagnosticCounts.server;
   const hasDiagnostics = syntaxCount > 0 || serverCount > 0;
   const diagnosticsAriaLabel = useMemo(() => {
     const parts: string[] = [];
@@ -399,7 +416,11 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
                 className="h-10 md:h-8"
                 aria-label={t('raw_edit.discard')}
                 disabled={!dirty || saving || formatting}
-                onClick={() => saved !== null && dispatch({ type: 'edited', content: saved })}
+                onClick={() => {
+                  if (saved === null) return;
+                  dispatch({ type: 'edited', content: saved });
+                  setDiscardSeq((seq) => seq + 1);
+                }}
               >
                 <RotateCcw />
                 <span className="hidden @[50rem]:inline">{t('raw_edit.discard')}</span>

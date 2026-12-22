@@ -242,7 +242,7 @@ jobs:
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: jetli/wasm-pack-action@v0.4.0
         with:
-          version: 'v0.12.1'
+          version: 'v0.13.1'
       - name: Clippy zhang-syntax and editor-wasm for wasm32
         run: cargo clippy --target wasm32-unknown-unknown -p zhang-syntax -p zhang-editor-wasm -- -D warnings -D clippy::dbg_macro -A clippy::empty_docs
       - name: Build editor-wasm (size-optimized)

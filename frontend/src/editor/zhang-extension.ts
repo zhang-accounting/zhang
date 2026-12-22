@@ -1,6 +1,7 @@
-import { type Diagnostic, lintGutter, lintKeymap, linter, setDiagnostics } from '@codemirror/lint';
-import { type Extension, Prec, RangeSetBuilder, StateEffect } from '@codemirror/state';
+import { type Diagnostic, lintGutter, lintKeymap, linter, setDiagnosticsEffect } from '@codemirror/lint';
+import { EditorState, type Extension, Prec, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, keymap } from '@codemirror/view';
+import { mapDiagnosticsThroughChanges, mapWasmDiagnostics, mergeDiagnostics } from './diagnostics';
 import type { LedgerDialect, WasmDiagnostic } from './protocol';
 import { TOKEN_CLASS_NAMES } from './theme';
 import type { EditorWorkerClient } from './worker-client';
@@ -8,6 +9,83 @@ import type { EditorWorkerClient } from './worker-client';
 const TOKEN_MARKS = TOKEN_CLASS_NAMES.map((className) => Decoration.mark({ class: className }));
 
 const setHighlightDecorations = StateEffect.define<DecorationSet>();
+const setSyntaxDiagnosticsEffect = StateEffect.define<readonly Diagnostic[]>();
+const setServerDiagnosticsEffect = StateEffect.define<readonly Diagnostic[]>();
+
+interface DiagnosticsState {
+  syntax: readonly Diagnostic[];
+  server: readonly Diagnostic[];
+}
+
+/**
+ * CM6 `StateField` owning both diagnostic channels independently (`syntax` from the Wasm Worker
+ * and `server` from `journals.errors`).
+ *
+ * On document edits, both channels are mapped natively through `tr.changes` (`ChangeDesc.mapPos`),
+ * so syntax underlines never jump during typing or IME composition, arbitrary-length files stay
+ * accurate under simultaneous edits anywhere in the buffer, and server diagnostics whose directive
+ * was completely deleted are removed immediately.
+ */
+const diagnosticsChannelField = StateField.define<DiagnosticsState>({
+  create: () => ({ syntax: [], server: [] }),
+  update(value, tr) {
+    let syntax = value.syntax;
+    let server = value.server;
+
+    if (tr.docChanged) {
+      syntax = mapDiagnosticsThroughChanges(syntax, tr.changes, false).items;
+      server = mapDiagnosticsThroughChanges(server, tr.changes, true).items;
+    }
+
+    for (const effect of tr.effects) {
+      if (effect.is(setSyntaxDiagnosticsEffect)) {
+        syntax = effect.value;
+      } else if (effect.is(setServerDiagnosticsEffect)) {
+        server = effect.value;
+      }
+    }
+
+    if (syntax === value.syntax && server === value.server) {
+      return value;
+    }
+    return { syntax, server };
+  },
+});
+
+/**
+ * Synchronizes `diagnosticsChannelField` into `@codemirror/lint` atomically on the same
+ * transaction whenever either channel is explicitly updated or a server diagnostic is dropped by
+ * deletion. Normal keystrokes that only shift positions leave `@codemirror/lint`'s own native
+ * `tr.changes` mapping untouched for zero-flicker typing and IME composition.
+ */
+const syncDiagnosticsExtender = EditorState.transactionExtender.of((tr) => {
+  const prev = tr.startState.field(diagnosticsChannelField);
+  let syntax = prev.syntax;
+  let server = prev.server;
+  let shouldPush = false;
+
+  if (tr.docChanged) {
+    syntax = mapDiagnosticsThroughChanges(syntax, tr.changes, false).items;
+    const mappedServer = mapDiagnosticsThroughChanges(server, tr.changes, true);
+    server = mappedServer.items;
+    if (mappedServer.dropped) {
+      shouldPush = true;
+    }
+  }
+
+  for (const effect of tr.effects) {
+    if (effect.is(setSyntaxDiagnosticsEffect)) {
+      syntax = effect.value;
+      shouldPush = true;
+    } else if (effect.is(setServerDiagnosticsEffect)) {
+      server = effect.value;
+      shouldPush = true;
+    }
+  }
+
+  if (!shouldPush) return null;
+  return { effects: setDiagnosticsEffect.of(mergeDiagnostics(syntax, server)) };
+});
 
 /** Builds a sorted CodeMirror `DecorationSet` from a flat `[start, end, kind, ...]` UTF-16 token array. */
 export function buildHighlightDecorations(tokens: Uint32Array, docLength: number): DecorationSet {
@@ -43,12 +121,19 @@ export function buildHighlightDecorations(tokens: Uint32Array, docLength: number
   return builder.finish();
 }
 
+export interface DiagnosticCounts {
+  syntax: number;
+  server: number;
+}
+
 export interface ZhangLanguageOptions {
   client: EditorWorkerClient;
   /** Active dialect, or `null` while waiting for the first `/api/info` response (defers analysis). */
   dialect: LedgerDialect | null;
-  /** Called whenever fresh non-stale syntax diagnostics arrive for the current document version. */
-  onSyntaxDiagnostics?: (diagnostics: WasmDiagnostic[], version: number) => void;
+  /** Localized source label shown for real-time Wasm syntax diagnostics. */
+  syntaxSourceLabel: string;
+  /** Called whenever the active syntax or server diagnostic counts change (including on deletion). */
+  onDiagnosticCountsChange?: (counts: DiagnosticCounts) => void;
   /** Called when the user triggers `Shift-Alt-F` inside the editor. */
   onFormatShortcut?: (view: EditorView) => void;
   /** Debounce delay in milliseconds after typing before sending an analysis request (initial load runs immediately). */
@@ -60,9 +145,19 @@ export interface ZhangLanguageOptions {
  * - Zero-flicker semantic highlighting (`ViewPlugin` + `DecorationSet.map(tr.changes)`).
  * - Monotonic `docVersion` guard discarding stale async Worker responses.
  * - IME composition guard deferring async decoration/diagnostic updates while composing.
+ * - Native CM6 `StateField` diagnostic channels so typing, IME, long-file edits, and deletions keep
+ *   syntax and server diagnostics accurately positioned without React re-dispatch flicker.
+ * - Automatic re-analysis if the Worker is reset after a timeout or crash.
  * - `@codemirror/lint` support (`linter(null)` + `lintGutter` + `lintKeymap`) and `Shift-Alt-F` formatting shortcut.
  */
-export function zhangEditorExtension({ client, dialect, onSyntaxDiagnostics, onFormatShortcut, debounceMs = 40 }: ZhangLanguageOptions): Extension {
+export function zhangEditorExtension({
+  client,
+  dialect,
+  syntaxSourceLabel,
+  onDiagnosticCountsChange,
+  onFormatShortcut,
+  debounceMs = 40,
+}: ZhangLanguageOptions): Extension {
   const highlightPlugin = ViewPlugin.fromClass(
     class {
       decorations: DecorationSet = Decoration.none;
@@ -71,9 +166,16 @@ export function zhangEditorExtension({ client, dialect, onSyntaxDiagnostics, onF
       private destroyed = false;
       private timer: ReturnType<typeof setTimeout> | null = null;
       private pendingResult: { version: number; tokens: Uint32Array; diagnostics: WasmDiagnostic[] } | null = null;
+      private lastReportedCounts: DiagnosticCounts = { syntax: -1, server: -1 };
+      private readonly unsubscribeReset: () => void;
 
       constructor(private readonly view: EditorView) {
         this.composing = view.composing;
+        this.unsubscribeReset = client.onReset(() => {
+          if (!this.destroyed && !this.composing && !this.view.composing) {
+            this.scheduleAnalyze(0);
+          }
+        });
         this.scheduleAnalyze(0);
       }
 
@@ -87,6 +189,19 @@ export function zhangEditorExtension({ client, dialect, onSyntaxDiagnostics, onF
             if (effect.is(setHighlightDecorations)) {
               this.decorations = effect.value;
             }
+          }
+        }
+
+        const channels = update.state.field(diagnosticsChannelField);
+        if (channels.syntax.length !== this.lastReportedCounts.syntax || channels.server.length !== this.lastReportedCounts.server) {
+          const nextCounts = { syntax: channels.syntax.length, server: channels.server.length };
+          this.lastReportedCounts = nextCounts;
+          if (onDiagnosticCountsChange) {
+            queueMicrotask(() => {
+              if (!this.destroyed) {
+                onDiagnosticCountsChange(nextCounts);
+              }
+            });
           }
         }
 
@@ -177,12 +292,15 @@ export function zhangEditorExtension({ client, dialect, onSyntaxDiagnostics, onF
       private applyResult(version: number, tokens: Uint32Array, diagnostics: WasmDiagnostic[]) {
         if (this.destroyed || version !== this.version || !this.view.dom.isConnected) return;
         const nextDecorations = buildHighlightDecorations(tokens, this.view.state.doc.length);
-        this.view.dispatch({ effects: setHighlightDecorations.of(nextDecorations) });
-        onSyntaxDiagnostics?.(diagnostics, version);
+        const mappedSyntax = mapWasmDiagnostics(diagnostics, this.view.state.doc, syntaxSourceLabel);
+        this.view.dispatch({
+          effects: [setHighlightDecorations.of(nextDecorations), setSyntaxDiagnosticsEffect.of(mappedSyntax)],
+        });
       }
 
       destroy() {
         this.destroyed = true;
+        this.unsubscribeReset();
         this.clearTimer();
         this.pendingResult = null;
       }
@@ -200,7 +318,7 @@ export function zhangEditorExtension({ client, dialect, onSyntaxDiagnostics, onF
     },
   );
 
-  const extensions: Extension[] = [highlightPlugin, linter(null), lintGutter(), keymap.of(lintKeymap)];
+  const extensions: Extension[] = [diagnosticsChannelField, syncDiagnosticsExtender, highlightPlugin, linter(null), lintGutter(), keymap.of(lintKeymap)];
 
   if (onFormatShortcut) {
     extensions.push(
@@ -221,8 +339,8 @@ export function zhangEditorExtension({ client, dialect, onSyntaxDiagnostics, onF
   return extensions;
 }
 
-/** Dispatches a merged set of diagnostics into a mounted CodeMirror `EditorView`. */
-export function applyEditorDiagnostics(view: EditorView, diagnostics: readonly Diagnostic[]): void {
+/** Dispatches fresh server-side ledger diagnostics into the CM6 `StateField` without disturbing syntax diagnostics. */
+export function applyServerDiagnostics(view: EditorView, diagnostics: readonly Diagnostic[]): void {
   if (!view.dom.isConnected) return;
-  view.dispatch(setDiagnostics(view.state, diagnostics));
+  view.dispatch({ effects: setServerDiagnosticsEffect.of(diagnostics) });
 }

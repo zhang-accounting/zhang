@@ -41,7 +41,7 @@ Writes go the other way: a route builds a directive, the data type exports it as
 
 ## Building and running locally
 
-You need a stable Rust toolchain, the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), [wasm-pack](https://rustwasm.github.io/wasm-pack/) (0.12.1 in CI), and Node.js 22.22 or newer with [pnpm](https://pnpm.io/) 9. The plugin SDK tests also use `wasm32-unknown-unknown`; without it they are skipped locally.
+You need a stable Rust toolchain, the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), [wasm-pack](https://rustwasm.github.io/wasm-pack/) (0.13.1 in CI), and Node.js 22.22 or newer with [pnpm](https://pnpm.io/) 9. The plugin SDK tests also use `wasm32-unknown-unknown`; without it they are skipped locally.
 
 Before running `pnpm dev` or `pnpm build` in `frontend/`, build the editor WebAssembly package once (and rerun it after changing `zhang-syntax` or `bindings/editor-wasm`):
 

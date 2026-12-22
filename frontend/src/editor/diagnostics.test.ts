@@ -1,10 +1,11 @@
+import { ChangeSet } from '@codemirror/state';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { LedgerError } from '../utils/ledger-errors.ts';
 import {
   docFromText,
   filterServerErrorsForFile,
-  mapServerErrorsAcrossEdits,
+  mapDiagnosticsThroughChanges,
   mapServerErrorsToDiagnostics,
   mapWasmDiagnostics,
   mergeDiagnostics,
@@ -61,11 +62,11 @@ test('mapServerErrorsToDiagnostics and mergeDiagnostics keep syntax and ledger e
       id: 'srv-1',
       error_type: 'UnbalancedTransaction',
       metas: {},
-      span: { start: 999, end: 1050, content: '', filename: 'main.zhang', line: 2, column: 1 },
+      span: { start: 999, end: 1050, content: '2026-04-02 * "午饭"\n  Expenses:餐饮 50 CNY', filename: 'main.zhang', line: 2, column: 1 },
     },
   ];
 
-  const mappedServer = mapServerErrorsToDiagnostics(serverErrors, doc, (e) => `Ledger: ${e.error_type}`, 'Ledger');
+  const mappedServer = mapServerErrorsToDiagnostics(serverErrors, text, (e) => `Ledger: ${e.error_type}`, 'Ledger');
   assert.equal(mappedServer.length, 1);
   assert.equal(mappedServer[0].from, doc.line(2).from);
   assert.equal(mappedServer[0].to, doc.line(2).to);
@@ -86,43 +87,110 @@ test('mapServerErrorsToDiagnostics and mergeDiagnostics keep syntax and ledger e
   assert.ok(merged[0].from < merged[1].from);
 });
 
-test('mapServerErrorsAcrossEdits keeps server diagnostics pinned to original directive after insertions and deletions above it', () => {
-  const saved = [
-    '; header',
-    '2026-04-01 * "Acme" "Salary"',
-    '  Assets:Bank 100.00 CNY',
-    '  Income:Salary -100.00 CNY',
-    '',
-    '2026-04-11 * "Metro" "Unbalanced"',
-    '  Expenses:Transit 100.00 CNY',
-    '  Assets:Bank -80.00 CNY',
-    '',
-  ].join('\n');
+test('mapDiagnosticsThroughChanges drops deleted server error transaction instead of marking the next transaction', () => {
+  const metroBlock = '2026-04-11 * "Metro" "Unbalanced"\n  Expenses:Transit 100.00 CNY\n  Assets:Bank -80.00 CNY\n';
+  const nextBlock = '2026-04-14 * "Bookstore" "Valid"\n  Expenses:Books 50.00 CNY\n  Assets:Bank -50.00 CNY\n';
+  const text = `; header\n${metroBlock}\n${nextBlock}`;
 
   const serverErrors: LedgerError[] = [
     {
       id: 'err-metro',
       error_type: 'UnbalancedTransaction',
       metas: {},
-      span: { start: 0, end: 0, content: '', filename: 'data/2026/04.zhang', line: 6, column: 1 },
+      span: { start: 0, end: 0, content: metroBlock.trimEnd(), filename: 'data/2026/04.zhang', line: 2, column: 1 },
     },
   ];
 
-  // Insert 4 lines at the top: "Metro" moves from line 6 to line 10 while "Acme" moves onto line 6.
-  const insertedAbove = ['; added 1', '; added 2', '; added 3', '; added 4', saved].join('\n');
-  const afterInsert = mapServerErrorsAcrossEdits(serverErrors, saved, insertedAbove, (e) => e.error_type, 'Ledger');
-  assert.equal(afterInsert.length, 1);
-  assert.equal(insertedAbove.slice(afterInsert[0].from, afterInsert[0].to), '2026-04-11 * "Metro" "Unbalanced"');
+  const initial = mapServerErrorsToDiagnostics(serverErrors, text, (e) => e.error_type, 'Ledger');
+  assert.equal(initial.length, 1);
+  assert.equal(text.slice(initial[0].from, initial[0].to), '2026-04-11 * "Metro" "Unbalanced"');
 
-  // Delete lines above: "Metro" moves from line 6 up to line 2.
-  const deletedAbove = ['; header', '2026-04-11 * "Metro" "Unbalanced"', '  Expenses:Transit 100.00 CNY', '  Assets:Bank -80.00 CNY', ''].join('\n');
-  const afterDelete = mapServerErrorsAcrossEdits(serverErrors, saved, deletedAbove, (e) => e.error_type, 'Ledger');
-  assert.equal(afterDelete.length, 1);
-  assert.equal(deletedAbove.slice(afterDelete[0].from, afterDelete[0].to), '2026-04-11 * "Metro" "Unbalanced"');
+  // Delete the entire Metro transaction block.
+  const delFrom = text.indexOf(metroBlock);
+  const delTo = delFrom + metroBlock.length;
+  const changes = ChangeSet.of({ from: delFrom, to: delTo, insert: '' }, text.length);
 
-  // Edit below the error: original directive stays untouched.
-  const editedBelow = `${saved}\n2026-04-15 open ???\n`;
-  const afterBelow = mapServerErrorsAcrossEdits(serverErrors, saved, editedBelow, (e) => e.error_type, 'Ledger');
-  assert.equal(afterBelow.length, 1);
-  assert.equal(editedBelow.slice(afterBelow[0].from, afterBelow[0].to), '2026-04-11 * "Metro" "Unbalanced"');
+  const afterDelete = mapDiagnosticsThroughChanges(initial, changes, true);
+  assert.equal(afterDelete.dropped, true);
+  assert.equal(afterDelete.items.length, 0, 'deleted errored transaction must not jump onto the next transaction');
+});
+
+test('mapDiagnosticsThroughChanges keeps server diagnostics accurate on 600+ line files edited at both top and bottom', () => {
+  const lines: string[] = [];
+  for (let i = 1; i <= 620; i++) {
+    if (i === 41) {
+      lines.push('2026-04-11 * "Metro" "Unbalanced"');
+    } else {
+      lines.push(`; filler line ${i}`);
+    }
+  }
+  const text = `${lines.join('\n')}\n`;
+
+  const serverErrors: LedgerError[] = [
+    {
+      id: 'err-41',
+      error_type: 'UnbalancedTransaction',
+      metas: {},
+      span: { start: 0, end: 0, content: '2026-04-11 * "Metro" "Unbalanced"', filename: 'big.zhang', line: 41, column: 1 },
+    },
+  ];
+
+  const initial = mapServerErrorsToDiagnostics(serverErrors, text, (e) => e.error_type, 'Ledger');
+  assert.equal(initial.length, 1);
+  assert.equal(text.slice(initial[0].from, initial[0].to), '2026-04-11 * "Metro" "Unbalanced"');
+
+  // Simultaneously insert 3 lines at the very top and append 3 lines at the very bottom of a 620-line file.
+  const topInsert = '; top 1\n; top 2\n; top 3\n';
+  const bottomInsert = '; tail 1\n; tail 2\n; tail 3\n';
+  const changes = ChangeSet.of(
+    [
+      { from: 0, to: 0, insert: topInsert },
+      { from: text.length, to: text.length, insert: bottomInsert },
+    ],
+    text.length,
+  );
+  const updatedText = `${topInsert}${text}${bottomInsert}`;
+  const mapped = mapDiagnosticsThroughChanges(initial, changes, true);
+  assert.equal(mapped.dropped, false);
+  assert.equal(mapped.items.length, 1);
+  assert.equal(updatedText.slice(mapped.items[0].from, mapped.items[0].to), '2026-04-11 * "Metro" "Unbalanced"');
+});
+
+test('mapServerErrorsToDiagnostics handles stale line numbers after a failed server reload without misattributing', () => {
+  const metroSource = '2026-04-11 * "Metro" "Unbalanced"\n  Expenses:Transit 100.00 CNY\n  Assets:Bank -80.00 CNY';
+  const staleError: LedgerError = {
+    id: 'err-metro',
+    error_type: 'UnbalancedTransaction',
+    metas: {},
+    span: { start: 0, end: 0, content: metroSource, filename: 'data/2026/04.zhang', line: 2, column: 1 },
+  };
+
+  // Case A: User inserted lines above Metro and introduced a syntax error, so server reload failed and still reports line 2.
+  const shiftedDoc = [
+    '; header',
+    '2026-04-01 * "Acme" "Salary"',
+    '  Assets:Bank 100.00 CNY',
+    '  Income:Salary -100.00 CNY',
+    '',
+    metroSource,
+    '2026-04-15 open ???',
+  ].join('\n');
+
+  const relocated = mapServerErrorsToDiagnostics([staleError], shiftedDoc, (e) => e.error_type, 'Ledger', false);
+  assert.equal(relocated.length, 1);
+  assert.equal(shiftedDoc.slice(relocated[0].from, relocated[0].to), '2026-04-11 * "Metro" "Unbalanced"');
+
+  // Case B: User deleted Metro and introduced a syntax error, so reload failed and server still returns stale error at line 2.
+  const deletedDoc = ['; header', '2026-04-01 * "Acme" "Salary"', '  Assets:Bank 100.00 CNY', '2026-04-15 open ???'].join('\n');
+  const omitted = mapServerErrorsToDiagnostics([staleError], deletedDoc, (e) => e.error_type, 'Ledger', false);
+  assert.equal(omitted.length, 0, 'stale error whose source is gone must not be placed on Acme');
+
+  // Case C: Error without source text during failed reload is omitted when allowUnverifiedLine=false.
+  const noSourceError: LedgerError = {
+    id: 'err-nosrc',
+    error_type: 'UnbalancedTransaction',
+    metas: {},
+    span: { start: 0, end: 0, content: '', filename: 'data/2026/04.zhang', line: 2, column: 1 },
+  };
+  assert.equal(mapServerErrorsToDiagnostics([noSourceError], deletedDoc, (e) => e.error_type, 'Ledger', false).length, 0);
 });

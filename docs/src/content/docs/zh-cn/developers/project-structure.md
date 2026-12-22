@@ -41,7 +41,7 @@ sidebar:
 
 ## 在本地构建和运行
 
-你需要稳定版 Rust 工具链、`wasm32-unknown-unknown` target（`rustup target add wasm32-unknown-unknown`）、[wasm-pack](https://rustwasm.github.io/wasm-pack/)（CI 固定为 0.12.1），以及 Node.js 22.22 或更高版本和 [pnpm](https://pnpm.io/) 9。插件 SDK 的测试也使用 `wasm32-unknown-unknown`；没有它时，这些测试在本地会被跳过。
+你需要稳定版 Rust 工具链、`wasm32-unknown-unknown` target（`rustup target add wasm32-unknown-unknown`）、[wasm-pack](https://rustwasm.github.io/wasm-pack/)（CI 固定为 0.13.1），以及 Node.js 22.22 或更高版本和 [pnpm](https://pnpm.io/) 9。插件 SDK 的测试也使用 `wasm32-unknown-unknown`；没有它时，这些测试在本地会被跳过。
 
 在 `frontend/` 中运行 `pnpm dev` 或 `pnpm build` 之前，需先构建一次编辑器 WebAssembly 包（修改 `zhang-syntax` 或 `bindings/editor-wasm` 后也需重新运行）：
 

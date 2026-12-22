@@ -170,7 +170,7 @@ test('resolveStickyDialect preserves last known beancount dialect across reloads
   assert.equal(resolveStickyDialect({ state: 'hasError', error: new Error('offline') }, null), 'zhang');
 });
 
-test('format times out when worker hangs, resets the worker, and recovers on next request', async () => {
+test('format times out when worker hangs, resets the worker, notifies reset listeners, and recovers on next request', async () => {
   const workers: MockWorker[] = [];
   const client = new EditorWorkerClient(() => {
     const w = new MockWorker();
@@ -178,11 +178,19 @@ test('format times out when worker hangs, resets the worker, and recovers on nex
     return w;
   });
 
+  let resets = 0;
+  const unsubscribe = client.onReset(() => {
+    resets++;
+  });
+
   // Never reply from workers[0] to simulate a hung .wasm fetch or stalled worker.
   const hung = client.format('2026-04-01 * "Coffee"\n', 'zhang', client.nextVersion(), undefined, 30);
   await assert.rejects(hung, /timed out/i);
   assert.equal(workers[0].terminated, true);
   assert.equal(client.isStarted, false);
+  assert.equal(resets, 1, 'onReset listener must fire so active editors immediately re-analyze');
+
+  unsubscribe();
 
   // Subsequent request respawns a clean worker and resolves normally.
   const next = client.format('2026-04-01 * "Tea"\n', 'zhang', client.nextVersion(), undefined, 500);

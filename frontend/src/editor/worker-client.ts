@@ -29,9 +29,18 @@ export class EditorWorkerClient {
   private nextDocVersion = 1;
   private latestAnalyzeVersion = 0;
   private pending = new Map<number, PendingRequest>();
+  private resetListeners = new Set<() => void>();
 
   constructor(createWorker?: () => WorkerLike) {
     this.createWorker = createWorker ?? (() => new Worker(new URL('./editor-worker.ts', import.meta.url), { type: 'module' }) as unknown as WorkerLike);
+  }
+
+  /** Subscribes to worker resets (after a timeout or crash) so active editors can re-analyze immediately. */
+  onReset(listener: () => void): () => void {
+    this.resetListeners.add(listener);
+    return () => {
+      this.resetListeners.delete(listener);
+    };
   }
 
   /** Allocates a monotonically increasing document version across files and dialect switches. */
@@ -58,11 +67,17 @@ export class EditorWorkerClient {
   }
 
   private resetWorker(): void {
+    const hadWorker = this.worker !== null;
     if (this.worker) {
       this.worker.onmessage = null;
       this.worker.onerror = null;
       this.worker.terminate();
       this.worker = null;
+    }
+    if (hadWorker) {
+      for (const listener of [...this.resetListeners]) {
+        listener();
+      }
     }
   }
 

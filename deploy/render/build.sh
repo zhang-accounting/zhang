@@ -6,7 +6,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 # Build the lightweight editor Wasm package before building the frontend bundle.
 rustup target add wasm32-unknown-unknown
 if ! command -v wasm-pack >/dev/null 2>&1; then
-  cargo install --locked wasm-pack --version 0.12.1
+  cargo install --locked wasm-pack --version 0.13.1
 fi
 bash ./scripts/build-editor-wasm.sh
 

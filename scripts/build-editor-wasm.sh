@@ -8,7 +8,7 @@ if ! command -v wasm-pack >/dev/null 2>&1; then
 error: wasm-pack is required to build bindings/editor-wasm for the frontend.
 Install it with:
   rustup target add wasm32-unknown-unknown
-  cargo install --locked wasm-pack --version 0.12.1
+  cargo install --locked wasm-pack --version 0.13.1
 EOF
   exit 1
 fi
