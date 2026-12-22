@@ -9,6 +9,15 @@ export interface DiagnosticDoc {
   line(number: number): { from: number; to: number; length: number };
 }
 
+/** CodeMirror diagnostic augmented with a stable key identifying the originating server `LedgerError`. */
+export interface ServerDiagnostic extends Diagnostic {
+  readonly serverErrorKey?: string;
+}
+
+function serverErrorKeyOf(error: LedgerError, index: number): string {
+  return `${index}:${error.id}:${error.error_type}`;
+}
+
 /** Builds a lightweight `DiagnosticDoc` index over plain UTF-16 text. */
 export function docFromText(text: string): DiagnosticDoc {
   const rawLines = text.split('\n');
@@ -77,8 +86,31 @@ function lineTextAt(docText: string, doc: DiagnosticDoc, lineNumber: number): st
 function matchesLineEndOrComment(actualLine: string, expectedLine: string): boolean {
   if (actualLine === expectedLine) return true;
   if (!actualLine.startsWith(expectedLine)) return false;
-  const nextChar = actualLine[expectedLine.length];
-  return nextChar === ' ' || nextChar === '\t' || nextChar === ';';
+  const trailing = actualLine.slice(expectedLine.length).trimStart();
+  return trailing === '' || trailing.startsWith(';') || trailing.startsWith('//');
+}
+
+/**
+ * Returns true if indented non-blank, non-comment body lines (additional postings or metadata)
+ * continue immediately after `startLine`, meaning the directive in `docText` extends past the
+ * matched `source` block.
+ */
+function hasDirectiveContinuationBody(docText: string, doc: DiagnosticDoc, startLine: number): boolean {
+  for (let lineNum = startLine; lineNum <= doc.lines; lineNum++) {
+    const line = lineTextAt(docText, doc, lineNum);
+    if (line.length === 0 || (line[0] !== ' ' && line[0] !== '\t')) {
+      return false;
+    }
+    const trimmed = line.trim();
+    if (trimmed === '') {
+      return false;
+    }
+    if (trimmed.startsWith(';') || trimmed.startsWith('//')) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 function matchesSourceAtLine(docText: string, doc: DiagnosticDoc, lineNumber: number, column: number, sourceLines: readonly string[]): boolean {
@@ -89,7 +121,10 @@ function matchesSourceAtLine(docText: string, doc: DiagnosticDoc, lineNumber: nu
   const colOffset = column > 1 ? Math.min(column - 1, firstLine.length) : 0;
 
   if (sourceLines.length === 1) {
-    return matchesLineEndOrComment(firstLine.slice(colOffset), sourceLines[0]);
+    if (!matchesLineEndOrComment(firstLine.slice(colOffset), sourceLines[0])) {
+      return false;
+    }
+    return column > 1 || !hasDirectiveContinuationBody(docText, doc, lineNumber + 1);
   }
 
   if (firstLine.slice(colOffset) !== sourceLines[0]) {
@@ -101,7 +136,10 @@ function matchesSourceAtLine(docText: string, doc: DiagnosticDoc, lineNumber: nu
     }
   }
   const lastLine = lineTextAt(docText, doc, lineNumber + sourceLines.length - 1);
-  return matchesLineEndOrComment(lastLine, sourceLines[sourceLines.length - 1]);
+  if (!matchesLineEndOrComment(lastLine, sourceLines[sourceLines.length - 1])) {
+    return false;
+  }
+  return column > 1 || !hasDirectiveContinuationBody(docText, doc, lineNumber + sourceLines.length);
 }
 
 /**
@@ -180,11 +218,12 @@ export function mapServerErrorsToDiagnostics(
   formatTitle: (error: LedgerError) => string,
   sourceLabel: string,
   allowUnverifiedLine = true,
-): Diagnostic[] {
+): ServerDiagnostic[] {
   const doc = docFromText(docText);
   if (doc.lines === 0) return [];
-  const mapped: Diagnostic[] = [];
-  for (const error of errors) {
+  const mapped: ServerDiagnostic[] = [];
+  for (let i = 0; i < errors.length; i++) {
+    const error = errors[i];
     const range = resolveServerErrorRange(error, docText, doc, allowUnverifiedLine);
     if (!range) continue;
     mapped.push({
@@ -194,6 +233,7 @@ export function mapServerErrorsToDiagnostics(
       source: sourceLabel,
       message: formatTitle(error),
       markClass: 'cm-zhang-diag-ledger',
+      serverErrorKey: serverErrorKeyOf(error, i),
     });
   }
   return mapped;
@@ -262,26 +302,67 @@ export function shouldRestoreServerDiagnosticsOnClean(prevDirty: boolean, nextDi
 }
 
 /**
- * After an Undo/Redo transaction while the buffer may still contain other unsaved edits, checks
- * whether any previously dropped server ledger errors now match their full verified directive in
- * `docText` and returns the merged server diagnostic list when at least one error is restored.
+ * After an Undo/Redo transaction while the buffer may still contain other unsaved edits, reconciles
+ * active server diagnostics against verified directive matches in `docText`:
+ * - Replaces any existing diagnostic sharing the same `serverErrorKey` with its verified range so
+ *   edits + Undo on a header line never duplicate the same error.
+ * - Restores any verified server diagnostic that had been dropped when its directive was deleted.
  *
- * Returns `null` when nothing needs to be restored so the editor avoids unnecessary dispatches.
+ * Returns `null` when nothing changed so the editor avoids unnecessary dispatches.
  */
 export function restoreMissingServerDiagnostics(
-  currentServer: readonly Diagnostic[],
+  currentServer: readonly ServerDiagnostic[],
   errors: readonly LedgerError[],
   docText: string,
   formatTitle: (error: LedgerError) => string,
   sourceLabel: string,
-): Diagnostic[] | null {
+): ServerDiagnostic[] | null {
   if (errors.length === 0) return null;
   const verified = mapServerErrorsToDiagnostics(errors, docText, formatTitle, sourceLabel, false);
   if (verified.length === 0) return null;
-  const missing = verified.filter(
-    (candidate) =>
-      !currentServer.some((existing) => existing.from === candidate.from && existing.to === candidate.to && existing.message === candidate.message),
-  );
-  if (missing.length === 0) return null;
-  return [...currentServer, ...missing].sort((a, b) => a.from - b.from || a.to - b.to);
+
+  const verifiedByKey = new Map<string, ServerDiagnostic>();
+  for (const diag of verified) {
+    if (diag.serverErrorKey) {
+      verifiedByKey.set(diag.serverErrorKey, diag);
+    }
+  }
+
+  const next: ServerDiagnostic[] = [];
+  const seenKeys = new Set<string>();
+  let changed = false;
+
+  for (const existing of currentServer) {
+    const key = existing.serverErrorKey;
+    if (key && seenKeys.has(key)) {
+      changed = true;
+      continue;
+    }
+    if (key) {
+      seenKeys.add(key);
+      const updated = verifiedByKey.get(key);
+      if (updated) {
+        if (updated.from !== existing.from || updated.to !== existing.to || updated.message !== existing.message) {
+          changed = true;
+        }
+        next.push(updated);
+        continue;
+      }
+    }
+    next.push(existing);
+  }
+
+  for (const candidate of verified) {
+    const key = candidate.serverErrorKey;
+    if (key && seenKeys.has(key)) continue;
+    if (!key && next.some((existing) => existing.from === candidate.from && existing.to === candidate.to && existing.message === candidate.message)) {
+      continue;
+    }
+    if (key) seenKeys.add(key);
+    next.push(candidate);
+    changed = true;
+  }
+
+  if (!changed) return null;
+  return next.sort((a, b) => a.from - b.from || a.to - b.to);
 }

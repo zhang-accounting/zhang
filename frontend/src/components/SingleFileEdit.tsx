@@ -28,7 +28,7 @@ import { useUnsavedChangesGuard } from '@/hooks/use-unsaved-changes-guard';
 import { apiErrorMessage } from '@/lib/api-error';
 import { cn } from '@/lib/utils';
 import { basicInfoAtom, reloadFailureAtom } from '@/states/basic';
-import { ledgerChangedAtom, useLedgerValue } from '@/states/ledger';
+import { ledgerChangedAtom, ledgerRevisionAtom, useLedgerValue } from '@/states/ledger';
 import { type LedgerError, ledgerErrorOf } from '@/utils/ledger-errors';
 import { Button } from './ui/button';
 import { Kbd } from './ui/kbd';
@@ -94,8 +94,18 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
     }
   }, [basicInfo]);
 
+  const ledgerRevision = useAtomValue(ledgerRevisionAtom);
+  const ledgerRevisionRef = useRef(ledgerRevision);
+  ledgerRevisionRef.current = ledgerRevision;
   const ledgerChanged = useSetAtom(ledgerChangedAtom);
+  // Target ledger revision set right after this file is saved so the post-save `journals.errors`
+  // fetch always forces a clean diagnostic re-sync even when the serialized error list is unchanged.
+  const [pendingSaveSyncRevision, setPendingSaveSyncRevision] = useState<number | null>(null);
   const workerClient = useMemo(() => getSharedEditorWorkerClient(), []);
+
+  useEffect(() => {
+    setPendingSaveSyncRevision(null);
+  }, [path]);
 
   const { error, loading } = useAsync(async () => {
     const response = await retrieveFile({ file_path: encodedPath });
@@ -104,7 +114,7 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
   }, [encodedPath, reloads]);
 
   // Pull server-side ledger errors (`journals.errors`) for the currently edited file and refresh after reloads/saves.
-  const { value: serverErrors } = useLedgerValue(async () => {
+  const { value: serverErrorsFetch } = useLedgerValue(async () => {
     const collected: LedgerError[] = [];
     let offset = 0;
     while (offset < SERVER_ERRORS_MAX_FETCH) {
@@ -113,13 +123,13 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
       offset += rows.length;
       if (rows.length < SERVER_ERRORS_PAGE_SIZE || offset >= total) break;
     }
-    return filterServerErrorsForFile(collected, path);
+    return { errors: filterServerErrorsForFile(collected, path), revision: ledgerRevision };
   }, [path]);
 
   // Keep `fileServerErrors` referentially stable when an external ledger reload returns the exact
   // same errors for this file, so live CM6-mapped diagnostics (edited postings or deleted directives)
   // are never clobbered by unrelated file reloads.
-  const serverErrorsSignature = useMemo(() => JSON.stringify(serverErrors ?? []), [serverErrors]);
+  const serverErrorsSignature = useMemo(() => JSON.stringify(serverErrorsFetch?.errors ?? []), [serverErrorsFetch]);
   const fileServerErrors = useMemo<LedgerError[]>(() => JSON.parse(serverErrorsSignature) as LedgerError[], [serverErrorsSignature]);
   const [diagnosticCounts, setDiagnosticCounts] = useState<DiagnosticCounts>({ syntax: 0, server: 0 });
 
@@ -229,6 +239,7 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
         .then((response) => response.data.data)
         .catch(() => null);
       dispatch({ type: 'saved', saved: written?.content ?? contentToSave, sha256: written?.sha256 ?? null });
+      setPendingSaveSyncRevision(ledgerRevisionRef.current + 1);
       ledgerChanged();
       toast.success(t('raw_edit.saved_toast'), { description: t('raw_edit.saved_toast_description') });
     } catch (e) {
@@ -329,6 +340,16 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
       syncServerDiagnostics();
     }
   }, [dirty, saved, syncServerDiagnostics]);
+
+  // After this file is saved and the subsequent `journals.errors` fetch finishes, force a clean
+  // diagnostic sync even if the returned error list matches the pre-save snapshot (e.g. an errored
+  // transaction was deleted and manually re-entered before saving).
+  useEffect(() => {
+    if (pendingSaveSyncRevision === null || !serverErrorsFetch) return;
+    if (serverErrorsFetch.revision < pendingSaveSyncRevision) return;
+    setPendingSaveSyncRevision(null);
+    syncServerDiagnostics();
+  }, [pendingSaveSyncRevision, serverErrorsFetch, syncServerDiagnostics]);
 
   const editorValue = useMemo(() => normalizeLf(content), [content]);
   const lineCount = useMemo(() => editorValue.split('\n').length, [editorValue]);

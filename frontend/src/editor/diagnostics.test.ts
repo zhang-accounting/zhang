@@ -353,3 +353,97 @@ test('mapServerErrorsToDiagnostics matches and relocates multi-line directives c
   assert.equal(inLf.length, 1);
   assert.equal(lfDoc.slice(inLf[0].from, inLf[0].to), '2026-04-11 * "Metro" "Commute"');
 });
+
+test('full directive matching rejects valid transactions that extend an errored prefix with extra postings or trailing tokens', () => {
+  const incompleteMetro = '2026-04-11 * "Metro" "Commute"\n  Expenses:Transit 100.00 CNY';
+  const completedMetro = `${incompleteMetro}\n  Assets:Bank -100.00 CNY`;
+  const completedWithComment = `${incompleteMetro}\n  ; balancing leg\n  Assets:Bank -100.00 CNY`;
+  const errIncomplete: LedgerError = {
+    id: 'err-inc',
+    error_type: 'UnbalancedTransaction',
+    metas: {},
+    span: { start: 0, end: 0, content: incompleteMetro, filename: 'main.zhang', line: 2, column: 1 },
+  };
+
+  // Same line or 28 lines away: extra indented posting means this is a different (completed) transaction.
+  assert.equal(mapServerErrorsToDiagnostics([errIncomplete], `; header\n${completedMetro}\n`, (e) => e.error_type, 'Ledger', false).length, 0);
+  const filler = Array.from({ length: 28 }, (_, i) => `; filler ${i}`).join('\n');
+  assert.equal(mapServerErrorsToDiagnostics([errIncomplete], `${filler}\n${completedMetro}\n`, (e) => e.error_type, 'Ledger', false).length, 0);
+  assert.equal(mapServerErrorsToDiagnostics([errIncomplete], `; header\n${completedWithComment}\n`, (e) => e.error_type, 'Ledger', false).length, 0);
+
+  // Extra price syntax on last line (`@ 7.00 CNY`) must not match the shorter errored posting.
+  const withoutPrice = '2026-04-11 * "FX"\n  Expenses:Travel 10.00 USD\n  Assets:Bank -70.00 CNY';
+  const withPrice = '2026-04-11 * "FX"\n  Expenses:Travel 10.00 USD\n  Assets:Bank -70.00 CNY @ 7.00 CNY';
+  const errFx: LedgerError = {
+    id: 'err-fx',
+    error_type: 'UnbalancedTransaction',
+    metas: {},
+    span: { start: 0, end: 0, content: withoutPrice, filename: 'main.zhang', line: 1, column: 1 },
+  };
+  assert.equal(mapServerErrorsToDiagnostics([errFx], `${withPrice}\n`, (e) => e.error_type, 'Ledger', false).length, 0);
+
+  // `balance ...` must not match `balance ... with pad ...`.
+  const balanceOnly = '2026-04-11 balance Assets:Bank 100.00 CNY';
+  const balanceWithPad = '2026-04-11 balance Assets:Bank 100.00 CNY with pad Equity:Open';
+  const errBal: LedgerError = {
+    id: 'err-bal',
+    error_type: 'BalanceCheckError',
+    metas: {},
+    span: { start: 0, end: 0, content: balanceOnly, filename: 'main.zhang', line: 1, column: 1 },
+  };
+  assert.equal(mapServerErrorsToDiagnostics([errBal], `${balanceWithPad}\n`, (e) => e.error_type, 'Ledger', false).length, 0);
+
+  // Controls: trailing inline comments, whitespace, EOF without newline, and adjacent top-level directive still match.
+  assert.equal(mapServerErrorsToDiagnostics([errIncomplete], `; header\n${incompleteMetro} ; inline note`, (e) => e.error_type, 'Ledger', false).length, 1);
+  assert.equal(mapServerErrorsToDiagnostics([errIncomplete], `; header\n${incompleteMetro} // slash note\n`, (e) => e.error_type, 'Ledger', false).length, 1);
+  assert.equal(
+    mapServerErrorsToDiagnostics(
+      [errIncomplete],
+      `; header\n${incompleteMetro}\n  ; trailing comment\n\n2026-04-12 open Assets:Cash\n`,
+      (e) => e.error_type,
+      'Ledger',
+      false,
+    ).length,
+    1,
+  );
+  assert.equal(
+    mapServerErrorsToDiagnostics([errIncomplete], `; header\n${incompleteMetro}\n2026-04-12 open Assets:Cash\n`, (e) => e.error_type, 'Ledger', false).length,
+    1,
+  );
+});
+
+test('restoreMissingServerDiagnostics deduplicates by server error identity when editing a header and pressing Undo repeatedly', () => {
+  const metroBlock = '2026-04-11 * "Metro" "Commute"\n  Expenses:Transit 100.00 CNY\n  Assets:Bank -80.00 CNY';
+  const doc = `; unsaved edit\n${metroBlock}\n`;
+  const errors: LedgerError[] = [
+    {
+      id: 'err-metro-uuid',
+      error_type: 'UnbalancedTransaction',
+      metas: {},
+      span: { start: 0, end: 0, content: metroBlock, filename: 'main.zhang', line: 2, column: 1 },
+    },
+  ];
+
+  let active = mapServerErrorsToDiagnostics(errors, doc, (e) => e.error_type, 'Ledger');
+  assert.equal(active.length, 1);
+  const fullFrom = active[0].from;
+  const fullTo = active[0].to;
+
+  // Simulate 3 rounds of Backspace at the end of the header line followed by Undo on a dirty buffer.
+  for (let round = 0; round < 3; round++) {
+    const deleteLastChar = ChangeSet.of({ from: fullTo - 1, to: fullTo, insert: '' }, doc.length);
+    active = mapDiagnosticsThroughChanges(active, deleteLastChar, true).items;
+    assert.equal(active.length, 1);
+    assert.equal(active[0].to, fullTo - 1, 'deletion shortens the CM6 diagnostic range by 1');
+
+    const undoInsert = ChangeSet.of({ from: fullTo - 1, to: fullTo - 1, insert: '"' }, doc.length - 1);
+    active = mapDiagnosticsThroughChanges(active, undoInsert, true).items;
+    // After CM6 maps `to` with bias -1, `to` stays shortened until reconciliation restores the full range.
+    const reconciled = restoreMissingServerDiagnostics(active, errors, doc, (e) => e.error_type, 'Ledger');
+    assert.ok(reconciled, `round ${round + 1}: shortened range must be updated in place`);
+    assert.equal(reconciled.length, 1, `round ${round + 1}: must never accumulate duplicate diagnostics`);
+    assert.equal(reconciled[0].from, fullFrom);
+    assert.equal(reconciled[0].to, fullTo);
+    active = reconciled;
+  }
+});
