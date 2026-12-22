@@ -11,11 +11,12 @@
 //!   column.
 
 use std::borrow::Cow;
-use std::fmt::Write;
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::analyze::{Analyzer, DirectivePart, ParsedBlock, ParsedCost, ParsedDirective, ParsedMetaLine, ParsedPosting, ParsedTransaction, ParsedTxnLine};
+use crate::analyze::{
+    Analyzer, DirectivePart, ParsedBlock, ParsedCost, ParsedCostComponent, ParsedDirective, ParsedMetaLine, ParsedPosting, ParsedTransaction, ParsedTxnLine,
+};
 use crate::lex::Dialect;
 use crate::string::quoted_string;
 
@@ -80,7 +81,7 @@ impl Formatter {
     }
 
     fn format_inner(&self, source: &str, range: Option<(usize, usize)>) -> String {
-        let doc = Analyzer::run(source, self.dialect);
+        let doc = Analyzer::run_for_format(source, self.dialect);
         let mut out = String::with_capacity(source.len() + 64);
 
         if doc.base_offset > 0 {
@@ -131,7 +132,9 @@ impl Formatter {
             }
         }
         if let Some(comment) = dir.head_comment {
-            out.push_str("  ");
+            if !dir.flush_head_comment {
+                out.push_str("  ");
+            }
             out.push_str(comment);
         }
         out.push_str(dir.head_eol);
@@ -147,7 +150,7 @@ impl Formatter {
             out.push(' ');
             out.push_str(flag);
         }
-        for s in &txn.strings {
+        for s in &txn.strings[..txn.strings_len] {
             out.push(' ');
             out.push_str(s);
         }
@@ -227,9 +230,18 @@ struct PostingAlignment {
     max_frac: usize,
 }
 
+#[inline]
+fn display_width(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        UnicodeWidthStr::width(s)
+    }
+}
+
 fn posting_prefix_width(posting: &ParsedPosting<'_>) -> usize {
-    let flag_width = posting.flag.map_or(0, |f| UnicodeWidthStr::width(f) + 1);
-    2 + flag_width + UnicodeWidthStr::width(posting.account)
+    let flag_width = posting.flag.map_or(0, |f| display_width(f) + 1);
+    2 + flag_width + display_width(posting.account)
 }
 
 /// Split a raw number expression into `(anchor_width, frac_width)` for decimal-point
@@ -240,7 +252,7 @@ fn number_alignment_widths(raw: &str) -> (usize, usize) {
             return (dot_idx, raw.len() - dot_idx);
         }
     }
-    (UnicodeWidthStr::width(raw), 0)
+    (display_width(raw), 0)
 }
 
 fn is_plain_decimal(s: &str) -> bool {
@@ -307,7 +319,12 @@ fn write_posting_line(out: &mut String, posting: &ParsedPosting<'_>, alignment: 
     }
 
     if let Some((op, num_raw, comm_raw)) = posting.price {
-        let _ = write!(out, " {op} {num_raw} {comm_raw}");
+        out.push(' ');
+        out.push_str(op);
+        out.push(' ');
+        out.push_str(num_raw);
+        out.push(' ');
+        out.push_str(comm_raw);
     }
 
     if let Some(comment) = posting.comment {
@@ -318,7 +335,7 @@ fn write_posting_line(out: &mut String, posting: &ParsedPosting<'_>, alignment: 
     out.push_str(posting.eol);
 }
 
-fn write_cost(out: &mut String, cost: &ParsedCost) {
+fn write_cost(out: &mut String, cost: &ParsedCost<'_>) {
     out.push_str(if cost.total { "{{" } else { "{" });
     if cost.leading_comma {
         out.push(',');
@@ -330,7 +347,21 @@ fn write_cost(out: &mut String, cost: &ParsedCost) {
         if idx > 0 {
             out.push_str(", ");
         }
-        out.push_str(comp);
+        match comp {
+            ParsedCostComponent::Raw(s) => out.push_str(s),
+            ParsedCostComponent::Amount(num, comm) => {
+                out.push_str(num);
+                out.push(' ');
+                out.push_str(comm);
+            }
+            ParsedCostComponent::Compound(num, total_num, comm) => {
+                out.push_str(num);
+                out.push_str(" # ");
+                out.push_str(total_num);
+                out.push(' ');
+                out.push_str(comm);
+            }
+        }
     }
     out.push_str(if cost.total { "}}" } else { "}" });
 }

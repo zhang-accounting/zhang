@@ -218,11 +218,15 @@ fn formats_2000_lines_with_bare_numeric_and_date_meta_under_5ms_in_release() {
     let fmt_elapsed = t0.elapsed();
 
     let t1 = Instant::now();
+    let out2 = format(&out, Dialect::Zhang, FormatOptions::default());
+    let refmt_elapsed = t1.elapsed();
+
+    let t2 = Instant::now();
     let analysis = analyze(&ledger, Dialect::Zhang);
-    let ana_elapsed = t1.elapsed();
+    let ana_elapsed = t2.elapsed();
 
     assert!(analysis.diagnostics.is_empty(), "{:?}", analysis.diagnostics);
-    assert_eq!(out, format(&out, Dialect::Zhang, FormatOptions::default()));
+    assert_eq!(out, out2);
     let limit_ms = if cfg!(debug_assertions) { 250 } else { 5 };
     assert!(
         fmt_elapsed.as_millis() < limit_ms,
@@ -231,11 +235,104 @@ fn formats_2000_lines_with_bare_numeric_and_date_meta_under_5ms_in_release() {
         limit_ms
     );
     assert!(
+        refmt_elapsed.as_millis() < limit_ms,
+        "re-formatting 2,000 lines with bare meta took {:?} (budget < {} ms)",
+        refmt_elapsed,
+        limit_ms
+    );
+    assert!(
         ana_elapsed.as_millis() < limit_ms,
         "analyzing 2,000 lines with bare meta took {:?} (budget < {} ms)",
         ana_elapsed,
         limit_ms
     );
+}
+
+#[test]
+fn keeps_flush_comments_on_custom_and_plugin_without_inserting_spaces() {
+    for dialect in [Dialect::Zhang, Dialect::Beancount] {
+        for prefix in [";", "#", "//"] {
+            let custom_colon = format!("2026-01-01   custom   \"fava-option\"   \"language\"   \"zh\"{prefix} note: 界面语言\n");
+            assert!(analyze(&custom_colon, dialect).diagnostics.is_empty());
+            let fmt = format(&custom_colon, dialect, FormatOptions::default());
+            assert_eq!(fmt, format!("2026-01-01 custom \"fava-option\" \"language\" \"zh\"{prefix} note: 界面语言\n"));
+            assert_eq!(fmt, format(&fmt, dialect, FormatOptions::default()));
+
+            let plugin_colon = format!("plugin   \"beancount.plugins.auto\"{prefix} see: docs\n");
+            assert!(analyze(&plugin_colon, dialect).diagnostics.is_empty());
+            let fmt = format(&plugin_colon, dialect, FormatOptions::default());
+            assert_eq!(fmt, format!("plugin \"beancount.plugins.auto\"{prefix} see: docs\n"));
+            assert_eq!(fmt, format(&fmt, dialect, FormatOptions::default()));
+
+            let custom_cjk = format!("2026-01-01 custom \"fava-option\" \"language\" \"zh\"{prefix}中文\n");
+            assert!(analyze(&custom_cjk, dialect).diagnostics.is_empty());
+            let fmt = format(&custom_cjk, dialect, FormatOptions::default());
+            assert_eq!(fmt, custom_cjk);
+            assert_eq!(fmt, format(&fmt, dialect, FormatOptions::default()));
+        }
+    }
+
+    // Beancount `*` flush comments on `custom`/`plugin` also stay flush.
+    let bean_star = "plugin \"beancount.plugins.auto\"* see: docs\n2026-01-01 custom \"fava\" \"zh\"* note: x\n";
+    assert!(analyze(bean_star, Dialect::Beancount).diagnostics.is_empty());
+    let fmt = format(bean_star, Dialect::Beancount, FormatOptions::default());
+    assert_eq!(fmt, bean_star);
+    assert_eq!(fmt, format(&fmt, Dialect::Beancount, FormatOptions::default()));
+
+    // Beancount fixed-arity `custom "budget"` still formats spaced comments normally.
+    let bean_budget = "2026-01-01 custom \"budget\" \"Food\" \"CNY\" ; monthly\n";
+    assert!(analyze(bean_budget, Dialect::Beancount).diagnostics.is_empty());
+    let fmt = format(bean_budget, Dialect::Beancount, FormatOptions::default());
+    assert_eq!(fmt, "2026-01-01 custom \"budget\" \"Food\" \"CNY\"  ; monthly\n");
+    assert_eq!(fmt, format(&fmt, Dialect::Beancount, FormatOptions::default()));
+}
+
+#[test]
+fn flush_inline_comments_with_odd_quotes_stay_single_line_and_idempotent() {
+    for dialect in [Dialect::Zhang, Dialect::Beancount] {
+        for prefix in [";", "#", "//"] {
+            let txn =
+                format!("2026-04-01 * \"京东\" \"显示器\"\n  Expenses:数码 1000 CNY{prefix}屏27\"\n  Expenses:大件 2000 CNY{prefix}屏32\"\n  Assets:现金\n");
+            let res = analyze(&txn, dialect);
+            assert!(res.diagnostics.is_empty(), "{dialect:?} {prefix}: {:?}", res.diagnostics);
+            let comment_tokens: Vec<_> = res.tokens.iter().filter(|t| t.kind == zhang_syntax::TokenKind::Comment).collect();
+            assert_eq!(comment_tokens.len(), 2, "expected 2 separate comments for {dialect:?} {prefix}");
+            let units: Vec<u16> = txn.encode_utf16().collect();
+            for tok in comment_tokens {
+                let text = String::from_utf16(&units[tok.start as usize..tok.end as usize]).unwrap();
+                assert!(!text.contains('\n'), "comment token crossed newline: {text:?}");
+            }
+            let once = format(&txn, dialect, FormatOptions::default());
+            let twice = format(&once, dialect, FormatOptions::default());
+            assert_eq!(once, twice, "not idempotent for {dialect:?} {prefix}:\n{once}");
+        }
+    }
+
+    // Beancount `*` inline comments (flush and spaced) with odd quotes, plus multiplication before multi-line lot.
+    let bean_star = "\
+2026-04-01 * \"京东\" \"显示器\"
+  Expenses:数码 1000 CNY*屏27\"
+  Expenses:大件 2000 CNY * 屏32\"
+  Assets:券商 10 * 2 USD {\"lot
+2\"}
+  Assets:现金
+";
+    let res = analyze(bean_star, Dialect::Beancount);
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+    let once = format(bean_star, Dialect::Beancount, FormatOptions::default());
+    assert!(once.contains("{\"lot\n2\"}"), "multi-line lot label corrupted:\n{once}");
+    assert_eq!(once, format(&once, Dialect::Beancount, FormatOptions::default()));
+
+    // Adjacent `open` and bare numeric meta lines with flush `;` comments carrying odd quotes.
+    let adjacent = "\
+2026-01-01 open Assets:A CNY;屏27\"
+2026-01-02 open Assets:B CNY;屏32\"
+  k1: 100;屏27\"
+  k2: 200;屏32\"
+";
+    assert!(analyze(adjacent, Dialect::Zhang).diagnostics.is_empty());
+    let once = format(adjacent, Dialect::Zhang, FormatOptions::default());
+    assert_eq!(once, format(&once, Dialect::Zhang, FormatOptions::default()));
 }
 
 #[test]

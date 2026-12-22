@@ -190,6 +190,40 @@ fn deeply_nested_arithmetic_parentheses_report_error_without_stack_overflow() {
 }
 
 #[test]
+fn flush_comment_with_odd_quote_does_not_swallow_next_line_error() {
+    let src = "\
+2026-04-01 * \"京东\" \"显示器\"
+  Expenses:数码 1000 CNY;屏27\"
+  Expenses:大件 2000;屏32\"
+  Assets:现金
+";
+    for dialect in [Dialect::Zhang, Dialect::Beancount] {
+        let diags = diagnostics(src, dialect);
+        assert_eq!(diags.len(), 1, "{dialect:?}: {diags:?}");
+        assert_eq!(diags[0].line, 3, "{dialect:?}: {diags:?}");
+        assert!(diags[0].message.contains("commodity"), "{dialect:?}: {diags:?}");
+    }
+}
+
+#[test]
+fn spaced_comment_with_colon_on_plugin_and_custom_reports_error() {
+    let cases = [
+        "plugin \"beancount.plugins.auto\" ; see: docs\n",
+        "2026-01-01 custom \"fava-option\" \"language\" \"zh\" ; note: 界面语言\n",
+    ];
+    for input in cases {
+        for dialect in [Dialect::Zhang, Dialect::Beancount] {
+            let diags = diagnostics(input, dialect);
+            assert!(!diags.is_empty(), "expected diagnostic for {dialect:?} {input:?}");
+        }
+    }
+
+    // Flush `!^link` and arithmetic-like date+commodity bare meta (`2026-01-01 CNY`) are valid in backend.
+    assert!(diagnostics("2026-04-01 !^link\n  Assets:Cash 10 CNY\n", Dialect::Zhang).is_empty());
+    assert!(diagnostics("2026-04-01 open Assets:Cash\n  k: 2026-01-01 CNY\n", Dialect::Zhang).is_empty());
+}
+
+#[test]
 fn random_utf8_inputs_never_panic_across_all_entrypoints() {
     const TOKENS: &[&str] = &[
         "2026-04-12",

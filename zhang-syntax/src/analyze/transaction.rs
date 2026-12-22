@@ -3,8 +3,8 @@
 use nom::character::complete::{char, one_of};
 use nom::combinator::opt;
 
-use super::{Analyzer, ParsedBlock, ParsedCost, ParsedMetaLine, ParsedPosting, ParsedTransaction, ParsedTxnLine, Reported};
-use crate::blocks::{Block, LogicalLine};
+use super::{Analyzer, ParsedBlock, ParsedCost, ParsedCostComponent, ParsedMetaLine, ParsedPosting, ParsedTransaction, ParsedTxnLine, Reported};
+use crate::blocks::LogicalLine;
 use crate::lex::{account_name_raw, commodity_name_raw, date_raw, indentation_width, meta_key, number_raw, transaction_flag_raw, Dialect};
 use crate::tokens::TokenKind;
 
@@ -15,8 +15,8 @@ impl<'a> Analyzer<'a> {
     /// Analyze a transaction block (header + indented body lines) with line-level
     /// recovery so a half-typed posting never suppresses highlighting or creates
     /// cascading errors on subsequent postings or transactions.
-    pub(crate) fn parse_transaction(&mut self, block: &Block<'a>, date_slice: &'a str, after_date: &'a str) -> ParsedBlock<'a> {
-        let (flag, raw_strings, rest, mut has_error) = self.parse_transaction_header_fields(after_date);
+    pub(crate) fn parse_transaction(&mut self, lines: &[LogicalLine<'a>], date_slice: &'a str, after_date: &'a str) -> ParsedBlock<'a> {
+        let (flag, raw_strings, strings_len, rest, mut has_error) = self.parse_transaction_header_fields(after_date);
 
         let (rest, tags_links) = self.parse_tags_and_links(rest);
         let head_comment = if !has_error {
@@ -31,14 +31,14 @@ impl<'a> Analyzer<'a> {
             self.try_inline_comment(rest)
         };
 
-        if block.lines.len() < 2 {
+        if lines.len() < 2 {
             if !has_error {
-                self.push_error_slice(block.lines[0].text, "transaction must have at least one indented posting or metadata line");
+                self.push_error_slice(lines[0].text, "transaction must have at least one indented posting or metadata line");
             }
             return ParsedBlock::Invalid;
         }
 
-        let (body, body_ok) = self.analyze_transaction_body(&block.lines[1..]);
+        let (body, body_ok) = self.analyze_transaction_body(&lines[1..]);
         if has_error || !body_ok {
             return ParsedBlock::Invalid;
         }
@@ -47,19 +47,20 @@ impl<'a> Analyzer<'a> {
             date: date_slice,
             flag,
             strings: raw_strings,
+            strings_len,
             tags_links,
             head_comment,
-            head_eol: block.lines[0].eol,
+            head_eol: lines[0].eol,
             body,
         })
     }
 
-    fn parse_transaction_header_fields(&mut self, after_date: &'a str) -> (Option<&'a str>, Vec<&'a str>, &'a str, bool) {
+    fn parse_transaction_header_fields(&mut self, after_date: &'a str) -> (Option<&'a str>, [&'a str; 2], usize, &'a str, bool) {
         let mut rest = after_date;
         let mut has_error = false;
 
         let flag = if let Ok((after_flag, flag_raw)) = transaction_flag_raw(rest) {
-            let boundary = after_flag.is_empty() || after_flag.starts_with([' ', '\t']) || self.dialect.comment_prefix(after_flag).is_ok();
+            let boundary = after_flag.is_empty() || after_flag.starts_with([' ', '\t', '^']) || self.dialect.comment_prefix(after_flag).is_ok();
             if boundary {
                 self.emit_slice(flag_raw, TokenKind::Flag);
                 rest = after_flag;
@@ -71,8 +72,9 @@ impl<'a> Analyzer<'a> {
             None
         };
 
-        let mut raw_strings: Vec<&'a str> = Vec::with_capacity(2);
-        let mut string_token_indices: Vec<usize> = Vec::with_capacity(2);
+        let mut raw_strings: [&'a str; 2] = ["", ""];
+        let mut string_token_indices: [usize; 2] = [0, 0];
+        let mut strings_len = 0usize;
         for idx_in_header in 0..2 {
             let need_space = flag.is_some() || idx_in_header > 0;
             let trimmed = rest.trim_start_matches([' ', '\t']);
@@ -82,8 +84,9 @@ impl<'a> Analyzer<'a> {
             let idx = self.tokens.len();
             match self.parse_quoted(trimmed, TokenKind::Narration) {
                 Ok((after_str, raw)) => {
-                    raw_strings.push(raw);
-                    string_token_indices.push(idx);
+                    raw_strings[strings_len] = raw;
+                    string_token_indices[strings_len] = idx;
+                    strings_len += 1;
                     rest = after_str;
                 }
                 Err(Reported) => {
@@ -93,22 +96,24 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        match (flag.is_some(), string_token_indices.len()) {
-            (_, 2) => {
-                self.tokens[string_token_indices[0]].kind = TokenKind::Payee;
-                self.tokens[string_token_indices[1]].kind = TokenKind::Narration;
+        if self.collect_tokens {
+            match (flag.is_some(), strings_len) {
+                (_, 2) => {
+                    self.tokens[string_token_indices[0]].kind = TokenKind::Payee;
+                    self.tokens[string_token_indices[1]].kind = TokenKind::Narration;
+                }
+                (false, 1) => self.tokens[string_token_indices[0]].kind = TokenKind::Payee,
+                (true, 1) => self.tokens[string_token_indices[0]].kind = TokenKind::Narration,
+                _ => {}
             }
-            (false, 1) => self.tokens[string_token_indices[0]].kind = TokenKind::Payee,
-            (true, 1) => self.tokens[string_token_indices[0]].kind = TokenKind::Narration,
-            _ => {}
         }
 
-        if flag.is_none() && raw_strings.is_empty() && !has_error {
+        if flag.is_none() && strings_len == 0 && !has_error {
             self.push_error_slice(after_date, "expected directive keyword, transaction flag, or payee string");
             has_error = true;
         }
 
-        (flag, raw_strings, rest, has_error)
+        (flag, raw_strings, strings_len, rest, has_error)
     }
 
     /// Analyze every indented body line of a transaction block independently,
@@ -261,7 +266,7 @@ impl<'a> Analyzer<'a> {
     #[allow(clippy::type_complexity)] // Internal parsed tuple of (rest, amount, cost, price).
     fn parse_posting_unit(
         &mut self, mut rest: &'a str,
-    ) -> Result<(&'a str, Option<(&'a str, &'a str)>, Option<ParsedCost>, Option<(&'a str, &'a str, &'a str)>), Reported> {
+    ) -> Result<(&'a str, Option<(&'a str, &'a str)>, Option<ParsedCost<'a>>, Option<(&'a str, &'a str, &'a str)>), Reported> {
         let mut amount = None;
         let mut cost = None;
         let mut price = None;
@@ -310,13 +315,13 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Parse and tokenize `posting_cost`: `{ ... }` or `{{ ... }}`.
-    fn parse_posting_cost(&mut self, i: &'a str) -> Result<(&'a str, ParsedCost), Reported> {
+    fn parse_posting_cost(&mut self, i: &'a str) -> Result<(&'a str, ParsedCost<'a>), Reported> {
         let (total, open_len) = if i.starts_with("{{") { (true, 2) } else { (false, 1) };
         self.emit_slice(&i[..open_len], TokenKind::Punctuation);
         let mut rest = i[open_len..].trim_start_matches([' ', '\t']);
 
         let close_tok = if total { "}}" } else { "}" };
-        let mut components: Vec<String> = Vec::new();
+        let mut components: Vec<ParsedCostComponent<'a>> = Vec::new();
         let mut has_amount = false;
         let mut has_compound = false;
         let mut leading_comma = false;
@@ -334,7 +339,7 @@ impl<'a> Analyzer<'a> {
                 }
             }
             loop {
-                let (after_comp, comp_text, is_amt, is_compound) = self.parse_cost_component(rest)?;
+                let (after_comp, comp, is_amt, is_compound) = self.parse_cost_component(rest)?;
                 if is_amt {
                     if has_amount {
                         self.push_error_slice(&rest[..rest.len() - after_comp.len()], "duplicate cost amount in cost specification");
@@ -345,7 +350,7 @@ impl<'a> Analyzer<'a> {
                 if is_compound {
                     has_compound = true;
                 }
-                components.push(comp_text);
+                components.push(comp);
                 rest = after_comp.trim_start_matches([' ', '\t']);
                 if let Some(after_comma) = rest.strip_prefix(',') {
                     self.emit_slice(&rest[..1], TokenKind::Punctuation);
@@ -381,21 +386,22 @@ impl<'a> Analyzer<'a> {
         ))
     }
 
-    fn parse_cost_component(&mut self, i: &'a str) -> Result<(&'a str, String, bool, bool), Reported> {
+    fn parse_cost_component(&mut self, i: &'a str) -> Result<(&'a str, ParsedCostComponent<'a>, bool, bool), Reported> {
         if let Ok((after_d, d)) = date_raw(self.dialect, i) {
             let boundary = after_d.is_empty() || after_d.starts_with([' ', '\t', ',', '}']);
             if boundary {
                 self.emit_slice(d, TokenKind::Date);
-                return Ok((after_d, d.to_owned(), false, false));
+                return Ok((after_d, ParsedCostComponent::Raw(d), false, false));
             }
         }
         if i.starts_with('"') {
             let (after_q, raw) = self.parse_quoted(i, TokenKind::String)?;
-            return Ok((after_q, raw.to_owned(), false, false));
+            return Ok((after_q, ParsedCostComponent::Raw(raw), false, false));
         }
         if let Some(after_star) = i.strip_prefix('*') {
-            self.emit_slice(&i[..1], TokenKind::Operator);
-            return Ok((after_star, "*".to_owned(), false, false));
+            let star = &i[..1];
+            self.emit_slice(star, TokenKind::Operator);
+            return Ok((after_star, ParsedCostComponent::Raw(star), false, false));
         }
         let (after_num, num) = self.parse_number_expr(i)?;
         let mut rest = after_num.trim_start_matches([' ', '\t']);
@@ -412,11 +418,11 @@ impl<'a> Analyzer<'a> {
             return Err(Reported);
         };
         self.emit_slice(comm, TokenKind::Commodity);
-        let formatted = match compound_total {
-            Some(total_num) => format!("{num} # {total_num} {comm}"),
-            None => format!("{num} {comm}"),
+        let comp = match compound_total {
+            Some(total_num) => ParsedCostComponent::Compound(num, total_num, comm),
+            None => ParsedCostComponent::Amount(num, comm),
         };
-        Ok((after_comm, formatted, true, compound_total.is_some()))
+        Ok((after_comm, comp, true, compound_total.is_some()))
     }
 
     fn parse_posting_price(&mut self, i: &'a str) -> Result<(&'a str, (&'a str, &'a str, &'a str)), Reported> {

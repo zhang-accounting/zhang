@@ -83,12 +83,37 @@ fn every_valid_zhang_fixture_has_zero_syntax_diagnostics_and_preserves_ast_after
         checked += 1;
     }
 
+    let valid_edge_cases = [
+        "2026-01-01 custom \"fava-option\" \"language\" \"zh\"; note: 界面语言\n",
+        "plugin \"beancount.plugins.auto\"; see: docs\n",
+        "2026-01-01 custom \"fava-option\" \"language\" \"zh\";中文\n",
+        "2026-04-01 * \"京东\" \"显示器\"\n  Expenses:数码 1000 CNY;屏27\"\n  Expenses:大件 2000 CNY;屏32\"\n  Assets:现金\n",
+        "2026-04-01 !^link\n  Assets:Cash 10 CNY\n",
+        "2026-04-01 open Assets:Cash\n  k: 2026-01-01 CNY\n",
+    ];
+    for input in valid_edge_cases {
+        let before = directives_only(input);
+        let diags = diagnostics(input, Dialect::Zhang);
+        assert!(diags.is_empty(), "zhang-syntax reported diagnostics on valid input {input:?}: {diags:?}");
+        let formatted = format(input, Dialect::Zhang, FormatOptions::default());
+        assert_eq!(
+            formatted,
+            format(&formatted, Dialect::Zhang, FormatOptions::default()),
+            "not idempotent on {input:?}"
+        );
+        let after = directives_only(&formatted);
+        assert_eq!(before, after, "formatted AST diverged on {input:?}\nformatted:\n{formatted}");
+    }
+
     assert!(checked >= 20, "expected to verify >= 20 real .zhang fixtures, only checked {checked}");
 }
 
 #[test]
 fn backend_rejected_zhang_inputs_produce_syntax_diagnostics() {
     let invalid_cases = [
+        "plugin \"beancount.plugins.auto\" ; see: docs\n",
+        "2026-01-01 custom \"fava-option\" \"language\" \"zh\" ; note: 界面语言\n",
+        "2026-04-01 * \"京东\" \"显示器\"\n  Expenses:数码 1000 CNY;屏27\"\n  Expenses:大件 2000;屏32\"\n  Assets:现金\n",
         "2026-04-12 open Assets:Bank\n  at: 2026-04-12 09:30\n",
         "2026-02-30 open Assets:Bank\n",
         "* heading comment is invalid in zhang\n",

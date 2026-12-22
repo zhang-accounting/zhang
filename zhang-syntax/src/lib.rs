@@ -36,7 +36,7 @@ pub fn tokenize(source: &str, dialect: Dialect) -> Vec<Token> {
 
 /// Produce line-level error-recovery syntax diagnostics for `source` in `dialect`.
 pub fn diagnostics(source: &str, dialect: Dialect) -> Vec<Diagnostic> {
-    analyze(source, dialect).diagnostics
+    Analyzer::run_diagnostics(source, dialect)
 }
 
 /// Losslessly format the entire `source` document in `dialect`.

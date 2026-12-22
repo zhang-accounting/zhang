@@ -69,12 +69,46 @@ fn every_valid_beancount_fixture_has_zero_syntax_diagnostics_and_preserves_ast_a
         checked += 1;
     }
 
+    let valid_edge_cases = [
+        "2026-01-01 custom \"fava-option\" \"language\" \"zh\"; note: 界面语言\n",
+        "plugin \"beancount.plugins.auto\"; see: docs\n",
+        "plugin \"beancount.plugins.auto\"* see: docs\n",
+        "2026-01-01 custom \"fava-option\" \"language\" \"zh\";中文\n",
+        "2026-01-01 custom \"budget\" \"Food\" \"CNY\" ; monthly\n",
+        "2026-04-01 * \"京东\" \"显示器\"\n  Expenses:数码 1000 CNY;屏27\"\n  Expenses:大件 2000 CNY;屏32\"\n  Assets:现金\n",
+        "2026-04-01 * \"京东\" \"显示器\"\n  Expenses:数码 1000 CNY*屏27\"\n  Expenses:大件 2000 CNY * 屏32\"\n  Assets:券商 10 * 2 USD {\"lot\n2\"}\n  Assets:现金\n",
+        "2026-04-01 !^link\n  Assets:Cash 10 USD\n",
+    ];
+    for input in valid_edge_cases {
+        let before: Vec<BeancountDirective> = parse(input, None).expect("beancount parses").into_iter().map(|s| s.data).collect();
+        let diags = diagnostics(input, Dialect::Beancount);
+        assert!(
+            diags.is_empty(),
+            "zhang-syntax reported diagnostics on valid beancount input {input:?}: {diags:?}"
+        );
+        let formatted = format(input, Dialect::Beancount, FormatOptions::default());
+        assert_eq!(
+            formatted,
+            format(&formatted, Dialect::Beancount, FormatOptions::default()),
+            "not idempotent on {input:?}"
+        );
+        let after: Vec<BeancountDirective> = parse(&formatted, None)
+            .unwrap_or_else(|e| panic!("formatted {input:?} failed to parse: {e}\nformatted:\n{formatted}"))
+            .into_iter()
+            .map(|s| s.data)
+            .collect();
+        assert_eq!(before, after, "formatted AST diverged on {input:?}\nformatted:\n{formatted}");
+    }
+
     assert!(checked >= 20, "expected to verify >= 20 real beancount fixtures, only checked {checked}");
 }
 
 #[test]
 fn backend_rejected_beancount_inputs_produce_syntax_diagnostics() {
     let invalid_cases = [
+        "plugin \"beancount.plugins.auto\" ; see: docs\n",
+        "2026-01-01 custom \"fava-option\" \"language\" \"zh\" ; note: 界面语言\n",
+        "2026-04-01 * \"京东\" \"显示器\"\n  Expenses:数码 1000 CNY;屏27\"\n  Expenses:大件 2000;屏32\"\n  Assets:现金\n",
         "2026-04-12 09:30 open Assets:Bank\n",
         "2026-04-12 open Assets:Bank\n  at: 2026-04-12 09:30\n",
         "2026-02-30 open Assets:Bank\n",

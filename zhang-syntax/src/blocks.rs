@@ -60,28 +60,35 @@ pub enum BlockKind {
     Entry,
 }
 
-/// A top-level block sliced from the source text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Block<'a> {
+/// A top-level block sliced from the source text, referencing a contiguous
+/// slice of the flat logical-line table with zero per-block heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Block {
     /// Kind of block.
     pub kind: BlockKind,
-    /// Logical lines belonging to this block (non-empty).
-    pub lines: Vec<LogicalLine<'a>>,
+    /// Inclusive index into the logical-line slice returned by [`slice_blocks`].
+    pub line_start: usize,
+    /// Exclusive index into the logical-line slice returned by [`slice_blocks`].
+    pub line_end: usize,
+    /// 1-based starting physical line number of this block.
+    pub start_line: usize,
+    /// 1-based ending physical line number of this block.
+    pub end_line: usize,
     /// Inclusive byte start in the original source.
     pub start: usize,
     /// Exclusive byte end in the original source (including the last line's EOL).
     pub end: usize,
 }
 
-impl Block<'_> {
+impl Block {
     /// 1-based starting line number of this block.
     pub fn start_line(&self) -> usize {
-        self.lines[0].line_number
+        self.start_line
     }
 
     /// 1-based ending line number of this block.
     pub fn end_line(&self) -> usize {
-        self.lines[self.lines.len() - 1].end_line_number
+        self.end_line
     }
 }
 
@@ -108,7 +115,7 @@ impl<'a> LineSplitter<'a> {
     }
 
     fn split_all(&mut self) -> Vec<LogicalLine<'a>> {
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity((self.source.len() / 24).max(8));
         let bytes = self.source.as_bytes();
         let mut pos = 0usize;
         let mut line_no = 1usize;
@@ -130,16 +137,17 @@ impl<'a> LineSplitter<'a> {
             return self.physical_line(line_start, start_line_no);
         }
 
-        // Skip leading date + transaction flag (`#`) or indented posting flag (`#`)
-        // + account so `#` flags before multi-line strings are never treated as comments.
+        // Skip leading date + transaction flag (`#`/`*`) or indented posting flag + account
+        // so `#`/`*` flags before multi-line strings are never treated as comments.
         let mut i = self.skip_leading_flag_prefix(line_start, first_non_space);
-        let variadic_directive = is_variadic_bare_arg_directive(&self.source[first_non_space..]);
+        let policy = self.classify_line_policy(line_start, first_non_space, i);
         let mut line_no = start_line_no;
         let mut in_quote = false;
         let mut quote_open_pos = 0usize;
         let mut escaped = false;
         let mut in_comment = false;
         let mut brace_depth = 0usize;
+        let mut seen_colon = false;
         let mut cur_phys_line_start = line_start;
 
         while i < bytes.len() {
@@ -180,9 +188,17 @@ impl<'a> LineSplitter<'a> {
                 continue;
             }
 
-            // Skip intact account names (e.g. `Assets:A;b`) so `;` or `//` inside
-            // an account component never starts an inline comment.
-            if self.at_token_start(line_start, i) {
+            // Fast-skip contiguous horizontal whitespace (especially alignment padding).
+            if matches!(b, b' ' | b'\t') {
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                continue;
+            }
+
+            // Skip intact account names (e.g. `Assets:A;b`) so `;`, `#`, `//`, or `*`
+            // inside an account component never starts an inline comment.
+            if matches!(b, b'A' | b'L' | b'E' | b'I') && self.at_token_start(line_start, i) {
                 if let Ok((_, acct)) = account_name_raw(&self.source[i..]) {
                     i += acct.len();
                     continue;
@@ -190,7 +206,23 @@ impl<'a> LineSplitter<'a> {
             }
 
             match b {
+                b':' if policy == LineCommentPolicy::MetaLine && !seen_colon => {
+                    seen_colon = true;
+                    i += 1;
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        i += 1;
+                    }
+                    // A bare metadata value cannot start a quoted string later on the line,
+                    // so ignore any quotes in trailing comments (e.g. `k: 100;屏27"`).
+                    if bytes.get(i) != Some(&b'"') {
+                        in_comment = true;
+                    }
+                }
                 b'"' => {
+                    if !is_valid_before_opening_quote(bytes, line_start, i) {
+                        i += 1;
+                        continue;
+                    }
                     if self.is_known_unterminated(i) {
                         return self.physical_line(line_start, start_line_no);
                     }
@@ -207,7 +239,7 @@ impl<'a> LineSplitter<'a> {
                     i += 1;
                 }
                 b'\n' => return self.finish_line(line_start, start_line_no, i, line_no + 1),
-                _ if self.starts_inline_comment(line_start, i, brace_depth, variadic_directive) => {
+                _ if self.starts_inline_comment(line_start, i, brace_depth, policy, seen_colon) => {
                     in_comment = true;
                     i += 1;
                 }
@@ -309,21 +341,59 @@ impl<'a> LineSplitter<'a> {
         pos == line_start || matches!(self.source.as_bytes()[pos - 1], b' ' | b'\t')
     }
 
-    fn starts_inline_comment(&self, line_start: usize, pos: usize, brace_depth: usize, variadic_directive: bool) -> bool {
+    fn classify_line_policy(&self, line_start: usize, first_non_space: usize, after_prefix: usize) -> LineCommentPolicy {
+        let trimmed = &self.source[first_non_space..];
+        if first_non_space > line_start {
+            // Indented line: valid posting (with or without flag) uses `Standard`;
+            // anything else is metadata (or broken line).
+            if after_prefix > line_start || account_name_raw(trimmed).is_ok() {
+                return LineCommentPolicy::Standard;
+            }
+            return LineCommentPolicy::MetaLine;
+        }
+        if starts_with_word(trimmed, "pushmeta") || starts_with_word(trimmed, "popmeta") {
+            return LineCommentPolicy::MetaLine;
+        }
+        if starts_with_word(trimmed, "plugin") {
+            return LineCommentPolicy::VariadicDirective;
+        }
+        if starts_with_word(trimmed, "option") {
+            return LineCommentPolicy::UnquotedFirstArg;
+        }
+        if let Some(after_date) = strip_date_shape_prefix(trimmed) {
+            let rest = after_date.trim_start_matches([' ', '\t']);
+            if starts_with_word(rest, "custom") {
+                if self.dialect == Dialect::Beancount && is_beancount_custom_budget_args(&rest[6..]) {
+                    return LineCommentPolicy::Standard;
+                }
+                return LineCommentPolicy::VariadicDirective;
+            }
+            if starts_with_word(rest, "event") || starts_with_word(rest, "query") {
+                return LineCommentPolicy::UnquotedFirstArg;
+            }
+        }
+        LineCommentPolicy::Standard
+    }
+
+    fn starts_inline_comment(&self, line_start: usize, pos: usize, brace_depth: usize, policy: LineCommentPolicy, seen_colon: bool) -> bool {
         let bytes = self.source.as_bytes();
         let b = bytes[pos];
-        let after_delim = pos == line_start || matches!(bytes[pos - 1], b' ' | b'\t' | b'"' | b'}' | b')');
-        if b == b';' || (b == b'/' && bytes.get(pos + 1) == Some(&b'/')) {
-            return after_delim;
+        let is_comment_char = match b {
+            b';' => true,
+            b'/' => bytes.get(pos + 1) == Some(&b'/'),
+            b'#' => brace_depth == 0,
+            b'*' if self.dialect == Dialect::Beancount && brace_depth == 0 => !is_mul_operator(bytes, line_start, pos),
+            _ => false,
+        };
+        if !is_comment_char {
+            return false;
         }
-        if b == b'#' && brace_depth == 0 && after_delim {
-            let space_after = matches!(bytes.get(pos + 1), Some(b' ' | b'\t' | b'\r' | b'\n') | None);
-            // Outside `{...}` and after skipping header/posting flags, `#` starts a comment
-            // (or transaction/note `#tag` after which no valid quoted string can follow),
-            // except bare `#word` arguments on variadic `custom`/`plugin` directives.
-            return space_after || !variadic_directive;
+        match policy {
+            LineCommentPolicy::VariadicDirective => pos > line_start && bytes[pos - 1] == b'"',
+            LineCommentPolicy::UnquotedFirstArg => pos == line_start || matches!(bytes[pos - 1], b' ' | b'\t' | b'"'),
+            LineCommentPolicy::MetaLine => seen_colon,
+            LineCommentPolicy::Standard => true,
         }
-        false
     }
 
     fn physical_line(&self, line_start: usize, line_no: usize) -> (LogicalLine<'a>, usize, usize) {
@@ -368,19 +438,67 @@ impl<'a> LineSplitter<'a> {
     }
 }
 
-/// Whether `trimmed_line` is a `plugin` or `date custom` directive that accepts
-/// arbitrary bare `#word` arguments before a later quoted string.
-fn is_variadic_bare_arg_directive(trimmed_line: &str) -> bool {
-    if trimmed_line.starts_with("plugin") && trimmed_line[6..].starts_with([' ', '\t']) {
-        return true;
-    }
-    if let Some(after_date) = strip_date_shape_prefix(trimmed_line) {
-        let rest = after_date.trim_start_matches([' ', '\t']);
-        if let Some(after_custom) = rest.strip_prefix("custom") {
-            return after_custom.starts_with([' ', '\t']);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineCommentPolicy {
+    /// Postings, dated non-variadic directives, and transaction headers:
+    /// `;`, `//`, `#` (outside `{...}`), and beancount `*` (outside multiplication)
+    /// always begin inline comments even when flush against commodities or numbers.
+    Standard,
+    /// `plugin` and generic `custom`: space-separated tokens are parsed as bare
+    /// arguments, so an inline comment only starts flush after a closing `"`.
+    VariadicDirective,
+    /// `option`, `event`, `query`: an unquoted first argument may contain `;`/`#`/`//`/`*`
+    /// mid-word before a second quoted string, so comments require whitespace or `"`.
+    UnquotedFirstArg,
+    /// Indented metadata lines and `pushmeta`/`popmeta`: comment characters may appear
+    /// mid-word in `meta_key` before `:`, whereas after `:` comments end the line.
+    MetaLine,
+}
+
+fn starts_with_word(s: &str, word: &str) -> bool {
+    s.strip_prefix(word).is_some_and(|rest| rest.starts_with([' ', '\t']))
+}
+
+fn is_beancount_custom_budget_args(after_custom: &str) -> bool {
+    let rest = after_custom.trim_start_matches([' ', '\t']);
+    for kw in [
+        "\"budget\"",
+        "\"budget-add\"",
+        "\"budget-transfer\"",
+        "\"budget-close\"",
+        "budget",
+        "budget-add",
+        "budget-transfer",
+        "budget-close",
+    ] {
+        if starts_with_word(rest, kw) {
+            return true;
         }
     }
     false
+}
+
+/// Whether `*` at `pos` looks like a binary multiplication operator in a `number_expr`
+/// (`<digit|)> space* '*' space* <digit|-|(>`) rather than a beancount inline comment.
+fn is_mul_operator(bytes: &[u8], line_start: usize, pos: usize) -> bool {
+    let mut prev = pos;
+    while prev > line_start && matches!(bytes[prev - 1], b' ' | b'\t') {
+        prev -= 1;
+    }
+    if prev == line_start || !matches!(bytes[prev - 1], b'0'..=b'9' | b')') {
+        return false;
+    }
+    let mut next = pos + 1;
+    while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+        next += 1;
+    }
+    matches!(bytes.get(next), Some(b'0'..=b'9' | b'-' | b'('))
+}
+
+/// Characters that may legally precede an opening `"` of a double-quoted string
+/// in any valid zhang or beancount construct.
+fn is_valid_before_opening_quote(bytes: &[u8], line_start: usize, pos: usize) -> bool {
+    pos == line_start || matches!(bytes[pos - 1], b' ' | b'\t' | b':' | b'{' | b',')
 }
 
 /// Characters that may legally appear immediately after a closing `"` in any
@@ -388,7 +506,7 @@ fn is_variadic_bare_arg_directive(trimmed_line: &str) -> bool {
 fn is_valid_after_closing_quote(bytes: &[u8], next_pos: usize) -> bool {
     match bytes.get(next_pos) {
         None => true,
-        Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b':' | b';' | b'#' | b'^') => true,
+        Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b':' | b';' | b'#' | b'^' | b'*') => true,
         Some(b'/') => bytes.get(next_pos + 1) == Some(&b'/'),
         Some(_) => false,
     }
@@ -404,9 +522,9 @@ pub fn split_logical_lines(source: &str, base_offset: usize, dialect: Dialect) -
 ///
 /// The concatenation of `&source[block.start..block.end]` across all returned
 /// blocks equals `&source[base_offset..]` byte-for-byte.
-pub fn slice_blocks<'a>(source: &'a str, base_offset: usize, dialect: Dialect) -> Vec<Block<'a>> {
+pub fn slice_blocks<'a>(source: &'a str, base_offset: usize, dialect: Dialect) -> (Vec<LogicalLine<'a>>, Vec<Block>) {
     let lines = split_logical_lines(&source[base_offset..], base_offset, dialect);
-    let mut blocks = Vec::new();
+    let mut blocks = Vec::with_capacity((lines.len() / 3).max(8));
     let mut idx = 0usize;
 
     while idx < lines.len() {
@@ -414,7 +532,10 @@ pub fn slice_blocks<'a>(source: &'a str, base_offset: usize, dialect: Dialect) -
         if line.is_blank() {
             blocks.push(Block {
                 kind: BlockKind::Blank,
-                lines: vec![line],
+                line_start: idx,
+                line_end: idx + 1,
+                start_line: line.line_number,
+                end_line: line.end_line_number,
                 start: line.start,
                 end: line.end,
             });
@@ -426,7 +547,10 @@ pub fn slice_blocks<'a>(source: &'a str, base_offset: usize, dialect: Dialect) -
         if dialect.comment_prefix(trimmed).is_ok() {
             blocks.push(Block {
                 kind: BlockKind::Comment,
-                lines: vec![line],
+                line_start: idx,
+                line_end: idx + 1,
+                start_line: line.line_number,
+                end_line: line.end_line_number,
                 start: line.start,
                 end: line.end,
             });
@@ -434,7 +558,7 @@ pub fn slice_blocks<'a>(source: &'a str, base_offset: usize, dialect: Dialect) -
             continue;
         }
 
-        let mut group = vec![line];
+        let group_start = idx;
         let body_mode = top_level_body_mode(line.text, dialect);
         idx += 1;
 
@@ -445,7 +569,6 @@ pub fn slice_blocks<'a>(source: &'a str, base_offset: usize, dialect: Dialect) -
             }
             match body_mode {
                 BodyMode::Transaction => {
-                    group.push(next);
                     idx += 1;
                 }
                 BodyMode::Metable => {
@@ -453,24 +576,25 @@ pub fn slice_blocks<'a>(source: &'a str, base_offset: usize, dialect: Dialect) -
                     if next.is_blank() || dialect.comment_prefix(next_trimmed).is_ok() {
                         break;
                     }
-                    group.push(next);
                     idx += 1;
                 }
                 BodyMode::None => break,
             }
         }
 
-        let start = group[0].start;
-        let end = group[group.len() - 1].end;
+        let last = lines[idx - 1];
         blocks.push(Block {
             kind: BlockKind::Entry,
-            lines: group,
-            start,
-            end,
+            line_start: group_start,
+            line_end: idx,
+            start_line: line.line_number,
+            end_line: last.end_line_number,
+            start: line.start,
+            end: last.end,
         });
     }
 
-    blocks
+    (lines, blocks)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

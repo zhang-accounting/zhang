@@ -4,7 +4,7 @@ use nom::character::complete::char;
 use nom::combinator::recognize;
 
 use super::{Analyzer, DirectivePart, ParsedBlock, ParsedDirective, ParsedMetaLine, Reported};
-use crate::blocks::Block;
+use crate::blocks::LogicalLine;
 use crate::lex::{account_name_raw, booking_method_raw, commodity_name_raw, date_only_raw, is_valid_date_str, meta_key, unquote_string_raw, Dialect};
 use crate::string::quoted_string_raw;
 use crate::tokens::TokenKind;
@@ -59,19 +59,19 @@ impl DatedKeyword {
 impl<'a> Analyzer<'a> {
     /// Attempt to parse an undated top-level directive (`option`, `include`,
     /// `plugin`, `pushtag`, `poptag`, `pushmeta`, `popmeta`).
-    pub(crate) fn try_undated_directive(&mut self, block: &Block<'a>) -> Option<ParsedBlock<'a>> {
-        let head = block.lines[0];
+    pub(crate) fn try_undated_directive(&mut self, lines: &[LogicalLine<'a>]) -> Option<ParsedBlock<'a>> {
+        let head = lines[0];
         let text = head.text;
         let Ok((after_kw, kw)) = unquote_string_raw(text) else {
             return None;
         };
         match kw {
-            "option" => Some(self.parse_option(block, kw, after_kw)),
-            "include" => Some(self.parse_include(block, kw, after_kw)),
-            "plugin" => Some(self.parse_plugin(block, kw, after_kw)),
-            "pushtag" | "poptag" => Some(self.parse_push_pop_tag(block, kw, after_kw)),
-            "pushmeta" => Some(self.parse_push_meta(block, kw, after_kw)),
-            "popmeta" => Some(self.parse_pop_meta(block, kw, after_kw)),
+            "option" => Some(self.parse_option(lines, kw, after_kw)),
+            "include" => Some(self.parse_include(lines, kw, after_kw)),
+            "plugin" => Some(self.parse_plugin(lines, kw, after_kw)),
+            "pushtag" | "poptag" => Some(self.parse_push_pop_tag(lines, kw, after_kw)),
+            "pushmeta" => Some(self.parse_push_meta(lines, kw, after_kw)),
+            "popmeta" => Some(self.parse_pop_meta(lines, kw, after_kw)),
             _ => None,
         }
     }
@@ -79,7 +79,7 @@ impl<'a> Analyzer<'a> {
     /// Attempt to parse a dated directive (`open`, `close`, `balance`, `pad`,
     /// `note`, `document`, `price`, `event`, `query`, `commodity`, `custom`,
     /// `budget`, `budget-add`, `budget-transfer`, `budget-close`).
-    pub(crate) fn try_dated_directive(&mut self, block: &Block<'a>, date_slice: &'a str, after_date: &'a str) -> Option<ParsedBlock<'a>> {
+    pub(crate) fn try_dated_directive(&mut self, lines: &[LogicalLine<'a>], date_slice: &'a str, after_date: &'a str) -> Option<ParsedBlock<'a>> {
         let kw_len = after_date.bytes().take_while(|b| b.is_ascii_lowercase() || *b == b'-').count();
         if kw_len == 0 {
             return None;
@@ -95,11 +95,12 @@ impl<'a> Analyzer<'a> {
 
         if keyword.is_zhang_budget() && self.dialect == Dialect::Beancount {
             self.push_error_slice(kw, format!("`{kw}` is only supported in zhang format; use `custom \"{kw}\"` in beancount"));
-            self.analyze_directive_metas(&block.lines[1..]);
+            self.analyze_directive_metas(&lines[1..]);
             return Some(ParsedBlock::Invalid);
         }
 
         let mut parts = vec![DirectivePart::Word(date_slice), DirectivePart::Word(kw)];
+        let mut flush_head_comment = false;
         let tail_res = match keyword {
             DatedKeyword::Open => self.parse_open_body(rest, &mut parts),
             DatedKeyword::Close => self.parse_close_body(rest, &mut parts),
@@ -110,7 +111,10 @@ impl<'a> Analyzer<'a> {
             DatedKeyword::Event => self.parse_event_body(rest, &mut parts),
             DatedKeyword::Query => self.parse_query_body(rest, &mut parts),
             DatedKeyword::Commodity => self.parse_commodity_body(rest, &mut parts),
-            DatedKeyword::Custom => self.parse_custom_body(rest, &mut parts),
+            DatedKeyword::Custom => self.parse_custom_body(rest, &mut parts).map(|(after, flush)| {
+                flush_head_comment = flush;
+                after
+            }),
             DatedKeyword::Budget => self.parse_budget_body(rest, &mut parts),
             DatedKeyword::BudgetAdd => self.parse_budget_add_body(rest, &mut parts),
             DatedKeyword::BudgetTransfer => self.parse_budget_transfer_body(rest, &mut parts),
@@ -118,27 +122,28 @@ impl<'a> Analyzer<'a> {
         };
 
         let Ok(after_body) = tail_res else {
-            self.analyze_directive_metas(&block.lines[1..]);
+            self.analyze_directive_metas(&lines[1..]);
             return Some(ParsedBlock::Invalid);
         };
         let Ok(head_comment) = self.parse_line_tail(after_body) else {
-            self.analyze_directive_metas(&block.lines[1..]);
+            self.analyze_directive_metas(&lines[1..]);
             return Some(ParsedBlock::Invalid);
         };
 
-        let Some(metas) = self.analyze_directive_metas(&block.lines[1..]) else {
+        let Some(metas) = self.analyze_directive_metas(&lines[1..]) else {
             return Some(ParsedBlock::Invalid);
         };
 
         Some(ParsedBlock::Directive(ParsedDirective {
             head_tokens: parts,
             head_comment,
-            head_eol: block.lines[0].eol,
+            flush_head_comment,
+            head_eol: lines[0].eol,
             metas,
         }))
     }
 
-    fn parse_option(&mut self, block: &Block<'a>, kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
+    fn parse_option(&mut self, lines: &[LogicalLine<'a>], kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
         self.emit_slice(kw, TokenKind::Directive);
         let Ok(rest) = self.require_space(rest, "expected option key") else {
             return ParsedBlock::Invalid;
@@ -158,12 +163,13 @@ impl<'a> Analyzer<'a> {
         ParsedBlock::Directive(ParsedDirective {
             head_tokens: vec![DirectivePart::Word(kw), DirectivePart::Word(key), DirectivePart::Word(val)],
             head_comment,
-            head_eol: block.lines[0].eol,
+            flush_head_comment: false,
+            head_eol: lines[0].eol,
             metas: Vec::new(),
         })
     }
 
-    fn parse_include(&mut self, block: &Block<'a>, kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
+    fn parse_include(&mut self, lines: &[LogicalLine<'a>], kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
         self.emit_slice(kw, TokenKind::Directive);
         let Ok(rest) = self.require_space(rest, "expected quoted include path") else {
             return ParsedBlock::Invalid;
@@ -177,49 +183,54 @@ impl<'a> Analyzer<'a> {
         ParsedBlock::Directive(ParsedDirective {
             head_tokens: vec![DirectivePart::Word(kw), DirectivePart::Word(path)],
             head_comment,
-            head_eol: block.lines[0].eol,
+            flush_head_comment: false,
+            head_eol: lines[0].eol,
             metas: Vec::new(),
         })
     }
 
-    fn parse_plugin(&mut self, block: &Block<'a>, kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
+    fn parse_plugin(&mut self, lines: &[LogicalLine<'a>], kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
         self.emit_slice(kw, TokenKind::Directive);
         let Ok(rest) = self.require_space(rest, "expected plugin module name") else {
-            self.analyze_directive_metas(&block.lines[1..]);
+            self.analyze_directive_metas(&lines[1..]);
             return ParsedBlock::Invalid;
         };
         let Ok((mut rest, module)) = self.parse_string(rest, TokenKind::String) else {
-            self.analyze_directive_metas(&block.lines[1..]);
+            self.analyze_directive_metas(&lines[1..]);
             return ParsedBlock::Invalid;
         };
         let mut parts = vec![DirectivePart::Word(kw), DirectivePart::Word(module)];
+        // Match backend `many0(preceded(space1, string))`: any space-separated token
+        // (including `;`, `#`, `//`, `*`) is consumed as a plugin argument; only a
+        // comment flush against the previous closing quote reaches `parse_line_tail`.
         while let Some(next_arg) = rest.strip_prefix([' ', '\t']).map(|s| s.trim_start_matches([' ', '\t'])) {
-            if next_arg.is_empty() || self.dialect.comment_prefix(next_arg).is_ok() {
+            if next_arg.is_empty() {
                 break;
             }
             let Ok((after, val)) = self.parse_string(next_arg, TokenKind::String) else {
-                self.analyze_directive_metas(&block.lines[1..]);
+                self.analyze_directive_metas(&lines[1..]);
                 return ParsedBlock::Invalid;
             };
             parts.push(DirectivePart::Word(val));
             rest = after;
         }
         let Ok(head_comment) = self.parse_line_tail(rest) else {
-            self.analyze_directive_metas(&block.lines[1..]);
+            self.analyze_directive_metas(&lines[1..]);
             return ParsedBlock::Invalid;
         };
-        let Some(metas) = self.analyze_directive_metas(&block.lines[1..]) else {
+        let Some(metas) = self.analyze_directive_metas(&lines[1..]) else {
             return ParsedBlock::Invalid;
         };
         ParsedBlock::Directive(ParsedDirective {
             head_tokens: parts,
             head_comment,
-            head_eol: block.lines[0].eol,
+            flush_head_comment: true,
+            head_eol: lines[0].eol,
             metas,
         })
     }
 
-    fn parse_push_pop_tag(&mut self, block: &Block<'a>, kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
+    fn parse_push_pop_tag(&mut self, lines: &[LogicalLine<'a>], kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
         self.emit_slice(kw, TokenKind::Directive);
         if self.dialect == Dialect::Zhang {
             self.push_error_slice(kw, format!("`{kw}` is only supported in beancount format"));
@@ -240,12 +251,13 @@ impl<'a> Analyzer<'a> {
         ParsedBlock::Directive(ParsedDirective {
             head_tokens: vec![DirectivePart::Word(kw), DirectivePart::Word(tag_raw)],
             head_comment,
-            head_eol: block.lines[0].eol,
+            flush_head_comment: false,
+            head_eol: lines[0].eol,
             metas: Vec::new(),
         })
     }
 
-    fn parse_push_meta(&mut self, block: &Block<'a>, kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
+    fn parse_push_meta(&mut self, lines: &[LogicalLine<'a>], kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
         self.emit_slice(kw, TokenKind::Directive);
         if self.dialect == Dialect::Zhang {
             self.push_error_slice(kw, "`pushmeta` is only supported in beancount format");
@@ -263,12 +275,13 @@ impl<'a> Analyzer<'a> {
         ParsedBlock::Directive(ParsedDirective {
             head_tokens: vec![DirectivePart::Word(kw), DirectivePart::ColonAfter(key), DirectivePart::Word(val)],
             head_comment,
-            head_eol: block.lines[0].eol,
+            flush_head_comment: false,
+            head_eol: lines[0].eol,
             metas: Vec::new(),
         })
     }
 
-    fn parse_pop_meta(&mut self, block: &Block<'a>, kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
+    fn parse_pop_meta(&mut self, lines: &[LogicalLine<'a>], kw: &'a str, rest: &'a str) -> ParsedBlock<'a> {
         self.emit_slice(kw, TokenKind::Directive);
         if self.dialect == Dialect::Zhang {
             self.push_error_slice(kw, "`popmeta` is only supported in beancount format");
@@ -289,7 +302,8 @@ impl<'a> Analyzer<'a> {
         ParsedBlock::Directive(ParsedDirective {
             head_tokens: vec![DirectivePart::Word(kw), DirectivePart::ColonAfter(key)],
             head_comment,
-            head_eol: block.lines[0].eol,
+            flush_head_comment: false,
+            head_eol: lines[0].eol,
             metas: Vec::new(),
         })
     }
@@ -501,7 +515,7 @@ impl<'a> Analyzer<'a> {
         Ok(rest)
     }
 
-    fn parse_custom_body(&mut self, rest: &'a str, parts: &mut Vec<DirectivePart<'a>>) -> Result<&'a str, Reported> {
+    fn parse_custom_body(&mut self, rest: &'a str, parts: &mut Vec<DirectivePart<'a>>) -> Result<(&'a str, bool), Reported> {
         let rest = self.require_space(rest, "expected custom directive type")?;
         let (mut rest, custom_type) = self.parse_string(rest, TokenKind::String)?;
         parts.push(DirectivePart::Word(custom_type));
@@ -514,7 +528,7 @@ impl<'a> Analyzer<'a> {
                 if let Ok(after_budget) = self.try_beancount_custom_budget(plain_type, rest, parts) {
                     let rem = after_budget.trim_start_matches([' ', '\t']);
                     if rem.is_empty() || self.dialect.comment_prefix(rem).is_ok() {
-                        return Ok(after_budget);
+                        return Ok((after_budget, false));
                     }
                 }
                 self.restore(cp);
@@ -522,9 +536,12 @@ impl<'a> Analyzer<'a> {
             }
         }
 
+        // Match backend `many1(preceded(space1, string_or_account))`: space-separated
+        // comment prefixes are parsed as bare string values, while a comment flush
+        // against a closing quote stays a comment and must remain flush when formatted.
         let mut value_count = 0usize;
         while let Some(next_val) = rest.strip_prefix([' ', '\t']).map(|s| s.trim_start_matches([' ', '\t'])) {
-            if next_val.is_empty() || self.dialect.comment_prefix(next_val).is_ok() {
+            if next_val.is_empty() {
                 break;
             }
             if let Ok((after_acct, acct)) = account_name_raw(next_val) {
@@ -545,7 +562,7 @@ impl<'a> Analyzer<'a> {
             );
             return Err(Reported);
         }
-        Ok(rest)
+        Ok((rest, true))
     }
 
     fn try_beancount_custom_budget(&mut self, kind: &str, rest: &'a str, parts: &mut Vec<DirectivePart<'a>>) -> Result<&'a str, Reported> {
@@ -724,32 +741,33 @@ impl<'a> Analyzer<'a> {
         }
 
         if let Ok((after, date_str)) = date_only_raw(i) {
-            if is_valid_date_str(date_str) && is_bare_end(after) {
+            let trimmed_after = after.trim_start_matches([' ', '\t']);
+            if is_valid_date_str(date_str) && is_bare_end(after) && (trimmed_after.is_empty() || self.dialect.comment_prefix(trimmed_after).is_ok()) {
                 self.emit_slice(date_str, TokenKind::Date);
                 return Ok((after, date_str));
             }
         }
 
-        // Speculatively try `posting_amount` (`10 USD`), then `number_expr` (`1,000`, `(1+2)*3`),
-        // preserving `Utf16Cursor` via `Checkpoint` so backtracking is O(1).
-        let cp = self.checkpoint();
-        if let Ok((after, _, _)) = self.parse_posting_amount(i) {
-            if is_bare_end(after) {
-                return Ok((after, &i[..i.len() - after.len()]));
+        // Speculatively try `number_expr` (and optional `commodity` for `10 USD`) in a
+        // single pass, skipping non-numeric starts so bare words never push speculative errors.
+        if matches!(i.as_bytes().first(), Some(b'0'..=b'9' | b'-' | b'(')) {
+            let cp = self.checkpoint();
+            if let Ok((after_num, num_raw)) = self.parse_number_expr(i) {
+                let after_ws = after_num.trim_start_matches([' ', '\t']);
+                if let Ok((after_comm, comm)) = commodity_name_raw(after_ws) {
+                    if is_bare_end(after_comm) {
+                        self.emit_slice(comm, TokenKind::Commodity);
+                        return Ok((after_comm, &i[..i.len() - after_comm.len()]));
+                    }
+                }
+                if is_bare_end(after_num) {
+                    return Ok((after_num, num_raw));
+                }
+            } else if self.last_diag_is_division_by_zero(cp.diagnostics) {
+                return Err(Reported);
             }
-        } else if self.last_diag_is_division_by_zero(cp.diagnostics) {
-            return Err(Reported);
+            self.restore(cp);
         }
-        self.restore(cp);
-
-        if let Ok((after, num_raw)) = self.parse_number_expr(i) {
-            if is_bare_end(after) {
-                return Ok((after, num_raw));
-            }
-        } else if self.last_diag_is_division_by_zero(cp.diagnostics) {
-            return Err(Reported);
-        }
-        self.restore(cp);
 
         if let Ok((after, word)) = unquote_string_raw(i) {
             self.emit_slice(word, TokenKind::String);

@@ -7,7 +7,7 @@ mod transaction;
 
 use nom::character::complete::{char, space0};
 
-use crate::blocks::{slice_blocks, starts_with_dated_keyword, strip_date_shape_prefix, Block, BlockKind};
+use crate::blocks::{slice_blocks, starts_with_dated_keyword, strip_date_shape_prefix, Block, BlockKind, LogicalLine};
 use crate::lex::{
     account_name_raw, date_hour_raw, date_only_raw, date_raw, datetime_raw, is_valid_date_str, offset, tag_or_link_raw, unquote_string_raw, Dialect, BOM,
 };
@@ -48,6 +48,10 @@ pub(crate) enum ParsedBlock<'a> {
 pub(crate) struct ParsedDirective<'a> {
     pub(crate) head_tokens: Vec<DirectivePart<'a>>,
     pub(crate) head_comment: Option<&'a str>,
+    /// True for variadic directives (`plugin`, generic `custom`) where inserting
+    /// whitespace before `head_comment` would cause the backend parser to read
+    /// the comment prefix as additional bare arguments.
+    pub(crate) flush_head_comment: bool,
     pub(crate) head_eol: &'a str,
     pub(crate) metas: Vec<ParsedMetaLine<'a>>,
 }
@@ -76,7 +80,8 @@ pub(crate) struct ParsedMetaLine<'a> {
 pub(crate) struct ParsedTransaction<'a> {
     pub(crate) date: &'a str,
     pub(crate) flag: Option<&'a str>,
-    pub(crate) strings: Vec<&'a str>,
+    pub(crate) strings: [&'a str; 2],
+    pub(crate) strings_len: usize,
     pub(crate) tags_links: Vec<&'a str>,
     pub(crate) head_comment: Option<&'a str>,
     pub(crate) head_eol: &'a str,
@@ -97,23 +102,30 @@ pub(crate) struct ParsedPosting<'a> {
     pub(crate) flag: Option<&'a str>,
     pub(crate) account: &'a str,
     pub(crate) amount: Option<(&'a str, &'a str)>,
-    pub(crate) cost: Option<ParsedCost>,
+    pub(crate) cost: Option<ParsedCost<'a>>,
     pub(crate) price: Option<(&'a str, &'a str, &'a str)>,
     pub(crate) comment: Option<&'a str>,
     pub(crate) eol: &'a str,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ParsedCost {
+pub(crate) struct ParsedCost<'a> {
     pub(crate) total: bool,
     pub(crate) leading_comma: bool,
-    pub(crate) components: Vec<String>,
+    pub(crate) components: Vec<ParsedCostComponent<'a>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ParsedCostComponent<'a> {
+    Raw(&'a str),
+    Amount(&'a str, &'a str),
+    Compound(&'a str, &'a str, &'a str),
 }
 
 /// Output of full block analysis, used by both `analyze()` and `Formatter`.
 pub(crate) struct AnalyzedDocument<'a> {
     pub(crate) base_offset: usize,
-    pub(crate) blocks: Vec<(Block<'a>, ParsedBlock<'a>)>,
+    pub(crate) blocks: Vec<(Block, ParsedBlock<'a>)>,
     pub(crate) analysis: Analysis,
 }
 
@@ -121,30 +133,50 @@ pub(crate) struct AnalyzedDocument<'a> {
 pub(crate) struct Analyzer<'a> {
     source: &'a str,
     dialect: Dialect,
+    collect_tokens: bool,
     cursor: Utf16Cursor<'a>,
-    line_index: LineIndex<'a>,
+    line_index: Option<LineIndex<'a>>,
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl<'a> Analyzer<'a> {
-    /// Analyze `source` in `dialect`, returning blocks, tokens, and diagnostics.
+    /// Analyze `source` in `dialect`, producing semantic tokens and diagnostics.
     pub(crate) fn run(source: &'a str, dialect: Dialect) -> AnalyzedDocument<'a> {
+        Self::run_with_options(source, dialect, true, false)
+    }
+
+    /// Analyze `source` for formatting without allocating or encoding highlight tokens.
+    pub(crate) fn run_for_format(source: &'a str, dialect: Dialect) -> AnalyzedDocument<'a> {
+        Self::run_with_options(source, dialect, false, true)
+    }
+
+    /// Collect syntax diagnostics for `source` without allocating highlight tokens or block ASTs.
+    pub(crate) fn run_diagnostics(source: &'a str, dialect: Dialect) -> Vec<Diagnostic> {
+        Self::run_with_options(source, dialect, false, false).analysis.diagnostics
+    }
+
+    fn run_with_options(source: &'a str, dialect: Dialect, collect_tokens: bool, collect_blocks: bool) -> AnalyzedDocument<'a> {
         let base_offset = if source.starts_with(BOM) { BOM.len_utf8() } else { 0 };
-        let blocks = slice_blocks(source, base_offset, dialect);
+        let (all_lines, blocks) = slice_blocks(source, base_offset, dialect);
+        let token_cap = if collect_tokens { blocks.len() * 6 } else { 0 };
         let mut analyzer = Self {
             source,
             dialect,
+            collect_tokens,
             cursor: Utf16Cursor::new(source),
-            line_index: LineIndex::new(source),
-            tokens: Vec::with_capacity(blocks.len() * 6),
+            line_index: None,
+            tokens: Vec::with_capacity(token_cap),
             diagnostics: Vec::new(),
         };
 
-        let mut parsed_blocks = Vec::with_capacity(blocks.len());
+        let mut parsed_blocks = if collect_blocks { Vec::with_capacity(blocks.len()) } else { Vec::new() };
         for block in blocks {
-            let parsed = analyzer.analyze_block(&block);
-            parsed_blocks.push((block, parsed));
+            let block_lines = &all_lines[block.line_start..block.line_end];
+            let parsed = analyzer.analyze_block(block.kind, block_lines);
+            if collect_blocks {
+                parsed_blocks.push((block, parsed));
+            }
         }
 
         AnalyzedDocument {
@@ -157,21 +189,21 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn analyze_block(&mut self, block: &Block<'a>) -> ParsedBlock<'a> {
-        match block.kind {
-            BlockKind::Blank => ParsedBlock::Blank(block.lines[0].eol),
+    fn analyze_block(&mut self, kind: BlockKind, lines: &[LogicalLine<'a>]) -> ParsedBlock<'a> {
+        match kind {
+            BlockKind::Blank => ParsedBlock::Blank(lines[0].eol),
             BlockKind::Comment => {
-                let line = block.lines[0];
+                let line = lines[0];
                 let trimmed = line.text.trim_start_matches([' ', '\t']);
                 self.emit_slice(trimmed, TokenKind::Comment);
                 ParsedBlock::Comment
             }
-            BlockKind::Entry => self.analyze_entry(block),
+            BlockKind::Entry => self.analyze_entry(lines),
         }
     }
 
-    fn analyze_entry(&mut self, block: &Block<'a>) -> ParsedBlock<'a> {
-        let head = block.lines[0];
+    fn analyze_entry(&mut self, lines: &[LogicalLine<'a>]) -> ParsedBlock<'a> {
+        let head = lines[0];
         let text = head.text;
 
         if head.is_indented() {
@@ -179,7 +211,7 @@ impl<'a> Analyzer<'a> {
             return ParsedBlock::Invalid;
         }
 
-        if let Some(parsed) = self.try_undated_directive(block) {
+        if let Some(parsed) = self.try_undated_directive(lines) {
             return parsed;
         }
 
@@ -188,16 +220,16 @@ impl<'a> Analyzer<'a> {
             return ParsedBlock::Invalid;
         }
 
-        if let Some(parsed) = self.try_dated_entry(block) {
+        if let Some(parsed) = self.try_dated_entry(lines) {
             return parsed;
         }
 
-        self.diagnose_invalid_head(block);
+        self.diagnose_invalid_head(lines);
         ParsedBlock::Invalid
     }
 
-    fn try_dated_entry(&mut self, block: &Block<'a>) -> Option<ParsedBlock<'a>> {
-        let head = block.lines[0];
+    fn try_dated_entry(&mut self, lines: &[LogicalLine<'a>]) -> Option<ParsedBlock<'a>> {
+        let head = lines[0];
         let text = head.text;
 
         if self.dialect == Dialect::Beancount {
@@ -210,7 +242,7 @@ impl<'a> Analyzer<'a> {
                     } else {
                         self.push_error_slice(dt, "timestamps are not supported in beancount format");
                     }
-                    self.recover_attached_body(block, after_dt.trim_start_matches([' ', '\t']));
+                    self.recover_attached_body(lines, after_dt.trim_start_matches([' ', '\t']));
                     return Some(ParsedBlock::Invalid);
                 }
             }
@@ -224,7 +256,7 @@ impl<'a> Analyzer<'a> {
             if let Ok((after_raw, raw_date)) = raw_candidate {
                 if !is_valid_date_str(raw_date) {
                     self.push_error_slice(raw_date, "invalid calendar date or time");
-                    self.recover_attached_body(block, after_raw.trim_start_matches([' ', '\t']));
+                    self.recover_attached_body(lines, after_raw.trim_start_matches([' ', '\t']));
                     return Some(ParsedBlock::Invalid);
                 }
             }
@@ -236,31 +268,31 @@ impl<'a> Analyzer<'a> {
 
         if after_date.is_empty() {
             self.push_error_slice(date_slice, "incomplete directive or transaction after date");
-            self.recover_attached_body(block, "");
+            self.recover_attached_body(lines, "");
             return Some(ParsedBlock::Invalid);
         }
 
         let after_ws = after_date.trim_start_matches([' ', '\t']);
         if after_ws.len() == after_date.len() {
             self.push_error_slice(after_date, "expected whitespace after date");
-            self.recover_attached_body(block, "");
+            self.recover_attached_body(lines, "");
             return Some(ParsedBlock::Invalid);
         }
 
-        if let Some(parsed) = self.try_dated_directive(block, date_slice, after_ws) {
+        if let Some(parsed) = self.try_dated_directive(lines, date_slice, after_ws) {
             return Some(parsed);
         }
 
-        Some(self.parse_transaction(block, date_slice, after_ws))
+        Some(self.parse_transaction(lines, date_slice, after_ws))
     }
 
-    fn diagnose_invalid_head(&mut self, block: &Block<'a>) {
-        let head = block.lines[0];
+    fn diagnose_invalid_head(&mut self, lines: &[LogicalLine<'a>]) {
+        let head = lines[0];
         let text = head.text;
         if let Some(after_prefix) = strip_date_shape_prefix(text) {
             let bad_date = &text[..text.len() - after_prefix.len()];
             self.push_error_slice(bad_date, "invalid date");
-            self.recover_attached_body(block, after_prefix.trim_start_matches([' ', '\t']));
+            self.recover_attached_body(lines, after_prefix.trim_start_matches([' ', '\t']));
             return;
         }
 
@@ -275,14 +307,14 @@ impl<'a> Analyzer<'a> {
     /// Analyze indented body lines attached to an entry whose header failed to parse,
     /// keeping postings/metadata highlighted without cascading `unexpected indented line`
     /// errors while the user edits a header date.
-    fn recover_attached_body(&mut self, block: &Block<'a>, after_date_ws: &'a str) {
-        if block.lines.len() < 2 {
+    fn recover_attached_body(&mut self, lines: &[LogicalLine<'a>], after_date_ws: &'a str) {
+        if lines.len() < 2 {
             return;
         }
         if !after_date_ws.is_empty() && starts_with_dated_keyword(after_date_ws, self.dialect) {
-            self.analyze_directive_metas(&block.lines[1..]);
+            self.analyze_directive_metas(&lines[1..]);
         } else {
-            self.analyze_transaction_body(&block.lines[1..]);
+            self.analyze_transaction_body(&lines[1..]);
         }
     }
 
@@ -304,7 +336,7 @@ impl<'a> Analyzer<'a> {
 
     /// Emit a single semantic token covering `slice` (which must be a sub-slice of `self.source`).
     pub(crate) fn emit_slice(&mut self, slice: &'a str, kind: TokenKind) {
-        if slice.is_empty() {
+        if !self.collect_tokens || slice.is_empty() {
             return;
         }
         let start_byte = offset(self.source, slice);
@@ -323,8 +355,9 @@ impl<'a> Analyzer<'a> {
 
     /// Record a diagnostic spanning `[start_byte, end_byte)`.
     pub(crate) fn push_error_range(&mut self, start_byte: usize, end_byte: usize, message: impl Into<String>) {
-        let (start, line, column) = self.line_index.position(start_byte);
-        let end = self.line_index.utf16_offset(end_byte.max(start_byte));
+        let line_index = self.line_index.get_or_insert_with(|| LineIndex::new(self.source));
+        let (start, line, column) = line_index.position(start_byte);
+        let end = line_index.utf16_offset(end_byte.max(start_byte));
         self.diagnostics.push(Diagnostic {
             start,
             end,
@@ -337,6 +370,9 @@ impl<'a> Analyzer<'a> {
 
     /// Emit `AccountRoot`, `:`, and `AccountSegment` tokens for a valid account slice.
     pub(crate) fn emit_account(&mut self, account: &'a str) {
+        if !self.collect_tokens {
+            return;
+        }
         let mut parts = account.split(':');
         if let Some(root) = parts.next() {
             self.emit_slice(root, TokenKind::AccountRoot);
