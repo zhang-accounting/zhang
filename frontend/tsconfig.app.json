@@ -3,6 +3,9 @@
     "paths": {
       "@/*": [
         "./src/*"
+      ],
+      "@editor-wasm/*": [
+        "../bindings/editor-wasm/pkg/*"
       ]
     },
     "target": "ES2020",

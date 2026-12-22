@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "node ./scripts/check-editor-wasm.mjs && tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
     "test": "node --test 'src/**/*.test.ts'",
@@ -16,6 +16,9 @@
   },
   "dependencies": {
     "@base-ui/react": "^1.8.0",
+    "@codemirror/lint": "^6.8.4",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.13",
     "@uiw/react-codemirror": "^4.25.12",
     "bignumber.js": "^9.3.1",
     "buffer": "^6.0.3",

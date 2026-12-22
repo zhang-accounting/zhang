@@ -11,6 +11,7 @@ sidebar:
 
 | 路径 | Crate | 作用 |
 | --- | --- | --- |
+| `zhang-syntax/` | `zhang-syntax` | 零 IO 的共享词法、语义高亮 token、无损块偏移格式化器与行级语法诊断，同时服务张记账与 Beancount。 |
 | `zhang-ast/` | `zhang-ast` | 所有 crate 共用的指令类型（`Directive`、`Transaction`、`Posting`、`Account`、金额、日期），以及表示账本错误种类的 `ErrorKind`。 |
 | `zhang-core/` | `zhang-core` | 加载账本：张记账文本格式的解析器和导出器（`src/data_type/text/`）、`DataSource` trait、选项、处理流水线（`src/pipeline/`）、记账、加载对每条指令的判定结果（`src/outcome.rs`），以及 WASM 插件运行时（`src/plugin/`，feature `plugin_runtime`，基于 [Extism](https://extism.org/)）。 |
 | `extensions/beancount/` | `beancount` | Beancount 的解析器和导出器，用于以 `.bean`、`.beancount` 或 `.bc` 结尾的主文件。 |
@@ -18,6 +19,7 @@ sidebar:
 | `zhang-server/` | `zhang-server` | HTTP API（axum 和 gotcha，后者也负责生成 OpenAPI 描述）、身份认证（`src/auth/`）、文件监视和重新加载（`src/watch.rs`），以及网页界面：启用 `frontend` feature 时从 `frontend/dist` 嵌入。 |
 | `zhang-cli/` | `zhang` | `zhang` 二进制文件（`src/main.rs`），以及本地文件系统、S3、WebDAV 和 GitHub 的数据源，基于 [Apache OpenDAL](https://opendal.apache.org/)（`src/opendal.rs`）。 |
 | `zhang-plugin-sdk/` | `zhang-plugin-sdk` | WASM 插件的 Rust SDK，`examples/` 中有两个示例插件。见[编写插件](/zh-cn/developers/writing-plugins/)。 |
+| `bindings/editor-wasm/` | `zhang-editor-wasm` | 供网页版源码编辑器使用的轻量 WebAssembly 绑定（高亮、无损格式化与语法诊断），通过 `wasm-pack --target web` 构建。 |
 | `bindings/wasm/` | `zhang-wasm` | 用 wasm-pack 编译为 WebAssembly 的解析器，供在线 Playground 使用。 |
 | `frontend/` | | 网页界面：React、TypeScript、Vite 和 Tailwind CSS。 |
 | `docs/` | | 本站点，用 Astro 和 Starlight 构建。见 `docs/README.md`。 |
@@ -39,7 +41,13 @@ sidebar:
 
 ## 在本地构建和运行
 
-你需要稳定版 Rust 工具链，以及 Node.js 22.22 或更高版本和 [pnpm](https://pnpm.io/) 9。插件 SDK 的测试还需要 `wasm32-unknown-unknown` target（`rustup target add wasm32-unknown-unknown`）；没有它时，这些测试在本地会被跳过。
+你需要稳定版 Rust 工具链、`wasm32-unknown-unknown` target（`rustup target add wasm32-unknown-unknown`）、[wasm-pack](https://rustwasm.github.io/wasm-pack/)（CI 固定为 0.13.1），以及 Node.js 22.22 或更高版本和 [pnpm](https://pnpm.io/) 9。插件 SDK 的测试也使用 `wasm32-unknown-unknown`；没有它时，这些测试在本地会被跳过。
+
+在 `frontend/` 中运行 `pnpm dev` 或 `pnpm build` 之前，需先构建一次编辑器 WebAssembly 包（修改 `zhang-syntax` 或 `bindings/editor-wasm` 后也需重新运行）：
+
+```shell
+./scripts/build-editor-wasm.sh
+```
 
 `zhang-server` 的 `frontend` feature 会嵌入 `frontend/dist`，启用这个 feature 时该文件夹必须存在。如果你还没有构建网页界面，可以像 CI 一样创建一个空文件夹：
 
@@ -66,6 +74,7 @@ pnpm dev
 像发布工作流那样构建嵌入了网页界面的发布版二进制文件：
 
 ```shell
+./scripts/build-editor-wasm.sh
 cd frontend && pnpm install && pnpm build && cd ..
 cargo build --release --bin zhang --features frontend
 ```
@@ -79,8 +88,8 @@ CI（`.github/workflows/build-latest.yml`）会在每个 pull request 上运行�
 | Rust 测试 | 分三组运行的 `cargo nextest run`（`zhang-query`、`zhang-server`、其余部分）、`cargo test --doc`，以及 `cargo test -p zhang-core`（不含插件运行时） |
 | 格式 | `cargo +nightly fmt --all -- --check` |
 | Lint | `cargo clippy --all-features --all-targets -- -D warnings -D clippy::dbg_macro -A clippy::empty_docs`，以及针对 `--target wasm32-unknown-unknown -p zhang-plugin-sdk -p zhang-plugin-example-guard -p zhang-plugin-example-summary` 的同样检查 |
-| WebAssembly 绑定 | 在 `bindings/wasm` 中运行 `wasm-pack build` |
-| 网页界面 | 在 `frontend` 中运行 `pnpm run prettier:check` 和 `pnpm build` |
+| WebAssembly 绑定 | 在 `bindings/wasm` 中运行 `wasm-pack build`，以及运行 `./scripts/build-editor-wasm.sh` 并在 `bindings/editor-wasm` 中运行 `wasm-pack test --node` |
+| 网页界面 | 在 `frontend` 中运行 `pnpm run prettier:check`、`pnpm lint`、`pnpm test` 和 `pnpm build`，并验证 `zhang-server --features frontend` 的 `.wasm` 嵌入与 MIME |
 | 拼写 | [typos](https://github.com/crate-ci/typos)，配置在 `_typos.toml` 中 |
 
 Rust 测试包含 `integration-tests/` 中的端到端用例。每个文件夹包含一个 `main.zhang` 或 `main.bean`，以及一个 `validations.json`：一组 API URI，每个 URI 带有若干 JSONPath 表达式及其必须返回的值。网页界面也有单元测试：在 `frontend` 中运行 `pnpm test`。测试如何分层、新测试放在哪里以及它们遵循的约定，见[测试](/zh-cn/developers/testing/)页。

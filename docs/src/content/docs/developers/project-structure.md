@@ -11,6 +11,7 @@ Zhang is a Rust workspace, a React web UI and this documentation site, all in th
 
 | Path | Crate | What it does |
 | --- | --- | --- |
+| `zhang-syntax/` | `zhang-syntax` | Zero-IO lexical grammar, semantic syntax highlighting tokens, lossless block-offset formatter, and line-level syntax diagnostics shared by Zhang and beancount. |
 | `zhang-ast/` | `zhang-ast` | The directive types shared by every crate (`Directive`, `Transaction`, `Posting`, `Account`, amounts, dates), and `ErrorKind`, the kinds of ledger errors. |
 | `zhang-core/` | `zhang-core` | Loading a ledger: the Zhang text parser and exporter (`src/data_type/text/`), the `DataSource` trait, options, the processing pipeline (`src/pipeline/`), booking, what a load decides about each directive (`src/outcome.rs`), and the WASM plugin runtime (`src/plugin/`, feature `plugin_runtime`, built on [Extism](https://extism.org/)). |
 | `extensions/beancount/` | `beancount` | The beancount parser and exporter, used for main files ending in `.bean`, `.beancount` or `.bc`. |
@@ -18,6 +19,7 @@ Zhang is a Rust workspace, a React web UI and this documentation site, all in th
 | `zhang-server/` | `zhang-server` | The HTTP API (axum and gotcha, which also generates the OpenAPI description), authentication (`src/auth/`), file watching and reloads (`src/watch.rs`), and the web UI, embedded from `frontend/dist` with the `frontend` feature. |
 | `zhang-cli/` | `zhang` | The `zhang` binary (`src/main.rs`) and the data source for the local file system, S3, WebDAV and GitHub, built on [Apache OpenDAL](https://opendal.apache.org/) (`src/opendal.rs`). |
 | `zhang-plugin-sdk/` | `zhang-plugin-sdk` | The Rust SDK for WASM plugins, with two example plugins in `examples/`. See [Writing Plugins](/developers/writing-plugins/). |
+| `bindings/editor-wasm/` | `zhang-editor-wasm` | Lightweight WebAssembly binding for the web UI raw editor (highlighting, lossless formatting, and syntax diagnostics), built with `wasm-pack --target web`. |
 | `bindings/wasm/` | `zhang-wasm` | The parsers compiled to WebAssembly with wasm-pack, for the online playground. |
 | `frontend/` | | The web UI: React, TypeScript, Vite and Tailwind CSS. |
 | `docs/` | | This site, built with Astro and Starlight. See `docs/README.md`. |
@@ -39,7 +41,13 @@ Writes go the other way: a route builds a directive, the data type exports it as
 
 ## Building and running locally
 
-You need a stable Rust toolchain and Node.js 22.22 or newer with [pnpm](https://pnpm.io/) 9. The plugin SDK tests also need the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`); without it they are skipped locally.
+You need a stable Rust toolchain, the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`), [wasm-pack](https://rustwasm.github.io/wasm-pack/) (0.13.1 in CI), and Node.js 22.22 or newer with [pnpm](https://pnpm.io/) 9. The plugin SDK tests also use `wasm32-unknown-unknown`; without it they are skipped locally.
+
+Before running `pnpm dev` or `pnpm build` in `frontend/`, build the editor WebAssembly package once (and rerun it after changing `zhang-syntax` or `bindings/editor-wasm`):
+
+```shell
+./scripts/build-editor-wasm.sh
+```
 
 The `frontend` feature of `zhang-server` embeds `frontend/dist`, which must exist when the feature is on. Like CI, create an empty folder if you have not built the web UI:
 
@@ -66,6 +74,7 @@ and open `http://localhost:3000`.
 To build a release binary with the web UI embedded, as the release workflow does:
 
 ```shell
+./scripts/build-editor-wasm.sh
 cd frontend && pnpm install && pnpm build && cd ..
 cargo build --release --bin zhang --features frontend
 ```
@@ -79,8 +88,8 @@ CI (`.github/workflows/build-latest.yml`) runs these on every pull request:
 | Rust tests | `cargo nextest run` in three groups (`zhang-query`, `zhang-server`, the rest), `cargo test --doc`, and `cargo test -p zhang-core` (without the plugin runtime) |
 | Formatting | `cargo +nightly fmt --all -- --check` |
 | Lints | `cargo clippy --all-features --all-targets -- -D warnings -D clippy::dbg_macro -A clippy::empty_docs`, and the same for `--target wasm32-unknown-unknown -p zhang-plugin-sdk -p zhang-plugin-example-guard -p zhang-plugin-example-summary` |
-| WebAssembly bindings | `wasm-pack build` in `bindings/wasm` |
-| Web UI | `pnpm run prettier:check` and `pnpm build` in `frontend` |
+| WebAssembly bindings | `wasm-pack build` in `bindings/wasm`, and `./scripts/build-editor-wasm.sh` + `wasm-pack test --node` in `bindings/editor-wasm` |
+| Web UI | `pnpm run prettier:check`, `pnpm lint`, `pnpm test`, and `pnpm build` in `frontend`, plus `zhang-server --features frontend` `.wasm` MIME/embed tests |
 | Spelling | [typos](https://github.com/crate-ci/typos), configured in `_typos.toml` |
 
 The Rust tests include the end-to-end cases of `integration-tests/`. Each folder holds a `main.zhang` or `main.bean` and a `validations.json`: a list of API URIs, each with JSONPath expressions and the values they must return. The web UI has unit tests too: `pnpm test` in `frontend`. How the tests are layered, where a new one goes and the conventions they follow are on the [Testing](/developers/testing/) page.

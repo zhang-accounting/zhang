@@ -91,11 +91,14 @@ The Windows (x86-64) and FreeBSD (x86-64) binaries are built by the same release
 
 ## Building from source
 
-You need a stable Rust toolchain, Node.js with [pnpm](https://pnpm.io/) 9 for the web UI, and a C compiler, `make` and `perl` (OpenSSL is compiled from source).
+You need a stable Rust toolchain with the `wasm32-unknown-unknown` target, [wasm-pack](https://rustwasm.github.io/wasm-pack/) (for the browser editor's WebAssembly bundle), Node.js with [pnpm](https://pnpm.io/) 9 for the web UI, and a C compiler, `make` and `perl` (OpenSSL is compiled from source).
 
 ```shell
 git clone https://github.com/zhang-accounting/zhang.git
-cd zhang/frontend
+cd zhang
+rustup target add wasm32-unknown-unknown
+./scripts/build-editor-wasm.sh
+cd frontend
 pnpm install
 pnpm build
 cd ..
