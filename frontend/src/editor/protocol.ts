@@ -9,6 +9,25 @@ export function normalizeDialect(format: string | null | undefined): LedgerDiale
   return 'zhang';
 }
 
+export type LoadableLike<T> = { state: 'hasData'; data: T } | { state: 'loading' } | { state: 'hasError'; error: unknown };
+
+/**
+ * Resolves the active syntax dialect from a loadable `/api/info` snapshot without flickering back
+ * to a default dialect during reloads or transient fetch failures.
+ *
+ * Returns `null` before the first `/api/info` response arrives so initial analysis waits for the
+ * real ledger format instead of flashing wrong-dialect syntax errors.
+ */
+export function resolveStickyDialect(info: LoadableLike<{ format?: string | null }>, previous: LedgerDialect | null): LedgerDialect | null {
+  if (info.state === 'hasData') {
+    return normalizeDialect(info.data.format);
+  }
+  if (previous !== null) {
+    return previous;
+  }
+  return info.state === 'hasError' ? 'zhang' : null;
+}
+
 export type WasmDiagnosticSeverity = 'error' | 'warning';
 
 /** Syntax diagnostic emitted by `zhang-editor-wasm` with UTF-16 code unit offsets. */

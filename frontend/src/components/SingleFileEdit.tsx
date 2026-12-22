@@ -11,10 +11,10 @@ import { toast } from 'sonner';
 import { base64Path, retrieveFile, runBuiltinWithTotal, updateFile } from '@/api/requests';
 import { EmptyState } from '@/components/layout';
 import { editorReducer, initialEditorState, isConflict, isDirty } from '@/components/single-file-edit-state';
-import { filterServerErrorsForFile, mapServerErrorsToDiagnostics, mapWasmDiagnostics, mergeDiagnostics } from '@/editor/diagnostics';
+import { filterServerErrorsForFile, mapServerErrorsAcrossEdits, mapWasmDiagnostics, mergeDiagnostics } from '@/editor/diagnostics';
 import { readFormatOnSave, writeFormatOnSave } from '@/editor/format-on-save';
 import { computeLineDiffChanges, selectionLineRange } from '@/editor/line-diff';
-import { type WasmDiagnostic, normalizeDialect } from '@/editor/protocol';
+import { type LedgerDialect, type WasmDiagnostic, normalizeDialect, resolveStickyDialect } from '@/editor/protocol';
 import { ZHANG_EDITOR_THEME } from '@/editor/theme';
 import { getSharedEditorWorkerClient } from '@/editor/worker-client';
 import { applyEditorDiagnostics, zhangEditorExtension } from '@/editor/zhang-extension';
@@ -41,6 +41,8 @@ interface Props {
 
 const SERVER_ERRORS_PAGE_SIZE = 500;
 const SERVER_ERRORS_MAX_FETCH = 2000;
+const FORMAT_ON_SAVE_TIMEOUT_MS = 2000;
+const MANUAL_FORMAT_TIMEOUT_MS = 5000;
 
 /** Puts the cursor at the start of `line` (or of the last line, when the file is shorter) and scrolls it to the middle of the editor. */
 function revealLine(view: EditorView, line: number) {
@@ -73,9 +75,17 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
   const isMac = useMemo(() => typeof navigator !== 'undefined' && navigator.platform.includes('Mac'), []);
 
   const basicInfo = useAtomValue(basicInfoAtom);
-  const dialect = useMemo(() => normalizeDialect(basicInfo.state === 'hasData' ? basicInfo.data.format : undefined), [basicInfo]);
-  const dialectRef = useRef(dialect);
-  dialectRef.current = dialect;
+  const [lastKnownDialect, setLastKnownDialect] = useState<LedgerDialect | null>(() => resolveStickyDialect(basicInfo, null));
+  const dialect = resolveStickyDialect(basicInfo, lastKnownDialect);
+  const dialectRef = useRef<LedgerDialect>(dialect ?? 'zhang');
+  if (dialect !== null) {
+    dialectRef.current = dialect;
+  }
+  useEffect(() => {
+    if (basicInfo.state === 'hasData') {
+      setLastKnownDialect(normalizeDialect(basicInfo.data.format));
+    }
+  }, [basicInfo]);
 
   const ledgerChanged = useSetAtom(ledgerChangedAtom);
   const workerClient = useMemo(() => getSharedEditorWorkerClient(), []);
@@ -123,7 +133,7 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
   }, [view, line]);
 
   const runFormat = useCallback(
-    async (targetView?: EditorView | null, forceFullDocument = false): Promise<string | null> => {
+    async (targetView?: EditorView | null, forceFullDocument = false, timeoutMs = MANUAL_FORMAT_TIMEOUT_MS): Promise<string | null> => {
       const activeView = targetView ?? viewRef.current;
       if (!activeView || !activeView.dom.isConnected) return null;
       const before = activeView.state.doc.toString();
@@ -132,8 +142,8 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
       const version = workerClient.nextVersion();
 
       const formatted = range
-        ? await workerClient.formatRange(before, dialectRef.current, version, range.startLine, range.endLine)
-        : await workerClient.format(before, dialectRef.current, version);
+        ? await workerClient.formatRange(before, dialectRef.current, version, range.startLine, range.endLine, undefined, timeoutMs)
+        : await workerClient.format(before, dialectRef.current, version, undefined, timeoutMs);
 
       // Discard stale format output if the user edited the buffer while the worker was running.
       if (!activeView.dom.isConnected || activeView.state.doc.toString() !== before) {
@@ -156,7 +166,7 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
       if (formatting || saving || saved === null) return;
       setFormatting(true);
       try {
-        await runFormat(targetView, false);
+        await runFormat(targetView, false, MANUAL_FORMAT_TIMEOUT_MS);
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         toast.error(t('raw_edit.format_failed'), { description: message });
@@ -184,17 +194,18 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
   }, []);
 
   const onUpdate = useCallback(async () => {
-    if (!dirty || saving || sha256 === null) return;
+    if (!dirty || saving || formatting || sha256 === null) return;
     dispatch({ type: 'save_started' });
     let contentToSave = content;
     if (formatOnSave) {
       try {
-        const formatted = await runFormat(viewRef.current, true);
+        const formatted = await runFormat(viewRef.current, true, FORMAT_ON_SAVE_TIMEOUT_MS);
         if (formatted !== null) {
           contentToSave = formatted;
         }
       } catch {
-        // Formatting failure must not block saving the user's edits.
+        // Formatting failure or timeout must never block saving the user's edits.
+        toast.warning(t('raw_edit.format_on_save_skipped'));
       }
     }
     try {
@@ -214,7 +225,7 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
         toast.error(t('raw_edit.save_failed'), { description: await apiErrorMessage(e) });
       }
     }
-  }, [content, dirty, encodedPath, formatOnSave, ledgerChanged, runFormat, saving, sha256, t]);
+  }, [content, dirty, encodedPath, formatOnSave, formatting, ledgerChanged, runFormat, saving, sha256, t]);
 
   const reloadFile = useCallback(() => {
     if (!window.confirm(t('raw_edit.conflict_reload_confirm'))) return;
@@ -239,20 +250,28 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
     if (!view || !view.dom.isConnected) return;
     const syntaxLabel = t('raw_edit.diagnostic_source_syntax');
     const ledgerLabel = t('raw_edit.diagnostic_source_ledger');
+    const currentText = view.state.doc.toString();
     const mappedSyntax = mapWasmDiagnostics(syntaxDiagState.items, view.state.doc, syntaxLabel);
-    const mappedServer = mapServerErrorsToDiagnostics(
+    const mappedServer = mapServerErrorsAcrossEdits(
       fileServerErrors,
-      view.state.doc,
+      saved,
+      currentText,
       (err) => t(`ERROR.${err.error_type}`, { defaultValue: err.error_type, meta: err.metas }),
       ledgerLabel,
     );
     applyEditorDiagnostics(view, mergeDiagnostics(mappedSyntax, mappedServer));
-  }, [fileServerErrors, syntaxDiagState, t, view]);
+  }, [content, fileServerErrors, saved, syntaxDiagState, t, view]);
 
   const lineCount = useMemo(() => content.split('\n').length, [content]);
   const syntaxCount = syntaxDiagState.items.length;
   const serverCount = fileServerErrors.length;
   const hasDiagnostics = syntaxCount > 0 || serverCount > 0;
+  const diagnosticsAriaLabel = useMemo(() => {
+    const parts: string[] = [];
+    if (syntaxCount > 0) parts.push(`${syntaxCount} ${t('raw_edit.diagnostic_source_syntax')}`);
+    if (serverCount > 0) parts.push(`${serverCount} ${t('raw_edit.diagnostic_source_ledger')}`);
+    return parts.length > 0 ? t('raw_edit.diagnostics_jump_summary', { details: parts.join(', ') }) : t('raw_edit.diagnostics_jump');
+  }, [serverCount, syntaxCount, t]);
 
   const jumpToNextDiagnostic = useCallback(() => {
     if (!view || !view.dom.isConnected) return;
@@ -316,78 +335,82 @@ export default function SingleFileEdit({ path, line, onDirtyChange, className }:
           </div>
         </div>
       )}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t bg-muted/40 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground" aria-live="polite">
-          {dirty ? (
-            <>
-              <span className="size-2 shrink-0 rounded-full bg-warning" aria-hidden />
-              <span className="truncate font-medium text-foreground">{t('raw_edit.unsaved')}</span>
-            </>
-          ) : (
-            <>
-              <Check className="size-3.5 shrink-0" />
-              <span className="truncate">{t('raw_edit.all_saved')}</span>
-            </>
-          )}
-          <span className="hidden tabular-nums xl:inline">· {t('raw_edit.line_count', { count: lineCount })}</span>
-          {hasDiagnostics && (
-            <button
-              type="button"
-              onClick={jumpToNextDiagnostic}
-              className={cn(
-                'inline-flex shrink-0 items-center gap-1.5 rounded-sm border border-border bg-card',
-                'px-1.5 py-0.5 text-xs tabular-nums transition-colors hover:bg-muted',
-              )}
-              title={t('raw_edit.diagnostics_jump')}
-              aria-label={t('raw_edit.diagnostics_jump')}
-            >
-              {syntaxCount > 0 && (
-                <span className="inline-flex items-center gap-1 text-destructive">
-                  <CircleAlert className="size-3 shrink-0" aria-hidden />
-                  <span>{syntaxCount}</span>
-                </span>
-              )}
-              {serverCount > 0 && (
-                <span className="inline-flex items-center gap-1 text-warning">
-                  <TriangleAlert className="size-3 shrink-0" aria-hidden />
-                  <span>{serverCount}</span>
-                </span>
-              )}
-            </button>
-          )}
-        </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <label htmlFor={formatOnSaveId} className="flex cursor-pointer items-center gap-1.5 text-xs whitespace-nowrap text-muted-foreground select-none">
-            <Switch id={formatOnSaveId} checked={formatOnSave} onCheckedChange={onToggleFormatOnSave} aria-label={t('raw_edit.format_on_save')} />
-            <span>{t('raw_edit.format_on_save')}</span>
-          </label>
-          <Button
-            variant="outline"
-            className="h-10 md:h-8"
-            aria-label={t('raw_edit.format')}
-            title={t('raw_edit.format_tooltip')}
-            disabled={loading || saved === null || formatting || saving}
-            onClick={() => void onFormat()}
-          >
-            {formatting ? <Spinner /> : <AlignLeft />}
-            <span className="hidden sm:inline">{t('raw_edit.format')}</span>
-            <Kbd className="hidden xl:inline-flex">{isMac ? '⇧⌥F' : 'Shift Alt F'}</Kbd>
-          </Button>
-          <Button
-            variant="ghost"
-            className="h-10 md:h-8"
-            aria-label={t('raw_edit.discard')}
-            disabled={!dirty || saving}
-            onClick={() => saved !== null && dispatch({ type: 'edited', content: saved })}
-          >
-            <RotateCcw />
-            <span className="hidden xl:inline">{t('raw_edit.discard')}</span>
-          </Button>
-          <Button className="h-10 md:h-8" disabled={!dirty || saving} onClick={() => void onUpdate()}>
-            {saving ? <Spinner /> : <Save />}
-            {t('SAVE')}
-            <Kbd className="hidden bg-primary-foreground/15 text-primary-foreground lg:inline-flex">{isMac ? '⌘S' : 'Ctrl S'}</Kbd>
-          </Button>
+      <div className="@container shrink-0 border-t bg-muted/40">
+        <div className="flex flex-col gap-2 px-3 py-2 @[36rem]:flex-row @[36rem]:items-center @[36rem]:justify-between">
+          <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground" aria-live="polite">
+            {dirty ? (
+              <>
+                <span className="size-2 shrink-0 rounded-full bg-warning" aria-hidden />
+                <span className="truncate font-medium text-foreground">{t('raw_edit.unsaved')}</span>
+              </>
+            ) : (
+              <>
+                <Check className="size-3.5 shrink-0" />
+                <span className="truncate">{t('raw_edit.all_saved')}</span>
+              </>
+            )}
+            <span className="hidden tabular-nums @[50rem]:inline">· {t('raw_edit.line_count', { count: lineCount })}</span>
+            {hasDiagnostics && (
+              <button
+                type="button"
+                onClick={jumpToNextDiagnostic}
+                className={cn(
+                  'inline-flex shrink-0 items-center gap-1.5 rounded-sm border border-border bg-card',
+                  'px-1.5 py-0.5 text-xs tabular-nums transition-colors hover:bg-muted',
+                )}
+                title={diagnosticsAriaLabel}
+                aria-label={diagnosticsAriaLabel}
+              >
+                {syntaxCount > 0 && (
+                  <span className="inline-flex items-center gap-1 text-destructive">
+                    <CircleAlert className="size-3 shrink-0" aria-hidden />
+                    <span>{syntaxCount}</span>
+                  </span>
+                )}
+                {serverCount > 0 && (
+                  <span className="inline-flex items-center gap-1 text-warning">
+                    <TriangleAlert className="size-3 shrink-0" aria-hidden />
+                    <span>{serverCount}</span>
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 @[36rem]:flex-none @[36rem]:flex-nowrap @[36rem]:justify-end">
+            <label htmlFor={formatOnSaveId} className="flex cursor-pointer items-center gap-1.5 text-xs whitespace-nowrap text-muted-foreground select-none">
+              <Switch id={formatOnSaveId} checked={formatOnSave} onCheckedChange={onToggleFormatOnSave} aria-label={t('raw_edit.format_on_save')} />
+              <span>{t('raw_edit.format_on_save')}</span>
+            </label>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                variant="outline"
+                className="h-10 md:h-8"
+                aria-label={t('raw_edit.format')}
+                title={t('raw_edit.format_tooltip')}
+                disabled={loading || saved === null || formatting || saving}
+                onClick={() => void onFormat()}
+              >
+                {formatting ? <Spinner /> : <AlignLeft />}
+                <span className="hidden @[26rem]:inline">{t('raw_edit.format')}</span>
+                <Kbd className="hidden @[50rem]:inline-flex">{isMac ? '⇧⌥F' : 'Shift Alt F'}</Kbd>
+              </Button>
+              <Button
+                variant="ghost"
+                className="h-10 md:h-8"
+                aria-label={t('raw_edit.discard')}
+                disabled={!dirty || saving || formatting}
+                onClick={() => saved !== null && dispatch({ type: 'edited', content: saved })}
+              >
+                <RotateCcw />
+                <span className="hidden @[50rem]:inline">{t('raw_edit.discard')}</span>
+              </Button>
+              <Button className="h-10 md:h-8" disabled={!dirty || saving || formatting} onClick={() => void onUpdate()}>
+                {saving ? <Spinner /> : <Save />}
+                {t('SAVE')}
+                <Kbd className="hidden bg-primary-foreground/15 text-primary-foreground @[38rem]:inline-flex">{isMac ? '⌘S' : 'Ctrl S'}</Kbd>
+              </Button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

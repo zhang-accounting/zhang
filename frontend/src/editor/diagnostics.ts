@@ -1,11 +1,65 @@
 import type { Diagnostic } from '@codemirror/lint';
 import type { LedgerError } from '../utils/ledger-errors.ts';
+import { type TextChange, computeLineDiffChanges } from './line-diff.ts';
 import type { WasmDiagnostic } from './protocol.ts';
 
 export interface DiagnosticDoc {
   readonly length: number;
   readonly lines: number;
   line(number: number): { from: number; to: number; length: number };
+}
+
+/** Builds a lightweight `DiagnosticDoc` index over plain UTF-16 text (used for saved-file line lookups). */
+export function docFromText(text: string): DiagnosticDoc {
+  const rawLines = text.split('\n');
+  const lines: Array<{ from: number; to: number; length: number }> = [];
+  let offset = 0;
+  for (const line of rawLines) {
+    lines.push({ from: offset, to: offset + line.length, length: line.length });
+    offset += line.length + 1;
+  }
+  return {
+    length: text.length,
+    lines: lines.length,
+    line(number: number) {
+      return lines[number - 1];
+    },
+  };
+}
+
+/**
+ * Maps a UTF-16 offset through ascending non-overlapping `TextChange`s.
+ *
+ * `assoc > 0` pushes a position at an insertion point to the right of inserted text (start of a
+ * span); `assoc < 0` keeps it on the left (end of a span).
+ */
+export function mapOffsetThroughChanges(pos: number, changes: readonly TextChange[], assoc: -1 | 1): number {
+  let delta = 0;
+  for (const change of changes) {
+    if (change.to < pos) {
+      delta += change.insert.length - (change.to - change.from);
+      continue;
+    }
+    if (change.from > pos) {
+      break;
+    }
+    // Pure insertion right at `pos`: respect `assoc`.
+    if (change.from === change.to) {
+      if (assoc > 0) {
+        delta += change.insert.length;
+      }
+      break;
+    }
+    // Deletion or replacement covering or touching `pos`.
+    if (pos === change.from) {
+      return change.from + delta;
+    }
+    if (pos === change.to) {
+      return change.from + delta + change.insert.length;
+    }
+    return assoc < 0 ? change.from + delta : change.from + delta + change.insert.length;
+  }
+  return pos + delta;
 }
 
 /** Normalizes a ledger-relative path so `GET /api/files` entries and `journals.errors` filenames match reliably. */
@@ -72,6 +126,44 @@ export function mapServerErrorsToDiagnostics(
       source: sourceLabel,
       message: formatTitle(error),
       markClass: 'cm-zhang-diag-ledger',
+    };
+  });
+}
+
+/**
+ * Maps server ledger errors (which refer to the last `savedText` on disk) onto `currentText`
+ * by projecting each saved range through the line diff from `savedText` to `currentText`.
+ *
+ * This keeps server diagnostics pinned to the original directive even after lines are inserted
+ * or removed above it prior to saving.
+ */
+export function mapServerErrorsAcrossEdits(
+  errors: readonly LedgerError[],
+  savedText: string | null,
+  currentText: string,
+  formatTitle: (error: LedgerError) => string,
+  sourceLabel: string,
+): Diagnostic[] {
+  if (errors.length === 0) return [];
+  const baseText = savedText ?? currentText;
+  const baseDiagnostics = mapServerErrorsToDiagnostics(errors, docFromText(baseText), formatTitle, sourceLabel);
+  if (baseText === currentText) {
+    return baseDiagnostics;
+  }
+
+  const changes = computeLineDiffChanges(baseText, currentText);
+  if (changes.length === 0) {
+    return baseDiagnostics;
+  }
+
+  const maxLen = currentText.length;
+  return baseDiagnostics.map((diag) => {
+    const mappedFrom = Math.max(0, Math.min(mapOffsetThroughChanges(diag.from, changes, 1), maxLen));
+    const mappedTo = Math.max(mappedFrom, Math.min(mapOffsetThroughChanges(diag.to, changes, -1), maxLen));
+    return {
+      ...diag,
+      from: mappedFrom,
+      to: mappedTo,
     };
   });
 }

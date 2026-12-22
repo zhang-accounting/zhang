@@ -45,7 +45,8 @@ export function buildHighlightDecorations(tokens: Uint32Array, docLength: number
 
 export interface ZhangLanguageOptions {
   client: EditorWorkerClient;
-  dialect: LedgerDialect;
+  /** Active dialect, or `null` while waiting for the first `/api/info` response (defers analysis). */
+  dialect: LedgerDialect | null;
   /** Called whenever fresh non-stale syntax diagnostics arrive for the current document version. */
   onSyntaxDiagnostics?: (diagnostics: WasmDiagnostic[], version: number) => void;
   /** Called when the user triggers `Shift-Alt-F` inside the editor. */
@@ -135,7 +136,8 @@ export function zhangEditorExtension({ client, dialect, onSyntaxDiagnostics, onF
 
       private scheduleAnalyze(delay: number) {
         this.clearTimer();
-        if (this.destroyed) return;
+        if (this.destroyed || dialect === null) return;
+        const activeDialect = dialect;
         const targetVersion = client.nextVersion();
         this.version = targetVersion;
         const run = () => {
@@ -147,7 +149,7 @@ export function zhangEditorExtension({ client, dialect, onSyntaxDiagnostics, onF
           }
           const source = this.view.state.doc.toString();
           void client
-            .analyze(source, dialect, targetVersion)
+            .analyze(source, activeDialect, targetVersion)
             .then((result) => {
               if (!result || this.destroyed || result.version !== this.version) return;
               if (this.composing || this.view.composing) {

@@ -88,11 +88,14 @@ Windows（x86-64）和 FreeBSD（x86-64）的二进制文件与其他平台的�
 
 ## 从源码构建
 
-你需要稳定版 Rust 工具链、用于构建网页界面的 Node.js 和 [pnpm](https://pnpm.io/) 9，以及 C 编译器、`make` 和 `perl`（OpenSSL 需要从源码编译）。
+你需要稳定版 Rust 工具链（含 `wasm32-unknown-unknown` target）、[wasm-pack](https://rustwasm.github.io/wasm-pack/)（用于构建网页编辑器的 WebAssembly 模块）、用于构建网页界面的 Node.js 和 [pnpm](https://pnpm.io/) 9，以及 C 编译器、`make` 和 `perl`（OpenSSL 需要从源码编译）。
 
 ```shell
 git clone https://github.com/zhang-accounting/zhang.git
-cd zhang/frontend
+cd zhang
+rustup target add wasm32-unknown-unknown
+./scripts/build-editor-wasm.sh
+cd frontend
 pnpm install
 pnpm build
 cd ..

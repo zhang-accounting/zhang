@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { type EditorWorkerRequest, type EditorWorkerResponse, normalizeDialect } from './protocol.ts';
+import { type EditorWorkerRequest, type EditorWorkerResponse, normalizeDialect, resolveStickyDialect } from './protocol.ts';
 import { EditorWorkerClient, type WorkerLike } from './worker-client.ts';
 
 class MockWorker implements WorkerLike {
@@ -154,4 +154,39 @@ test('worker crash rejects pending calls and respawns cleanly on next call', asy
   assert.equal(workers.length, 2);
   workers[1].emit({ type: 'format', id: workers[1].sent[0].id, version: workers[1].sent[0].version, text: 'b\n' });
   assert.equal(await recovered, 'b\n');
+});
+
+test('resolveStickyDialect preserves last known beancount dialect across reloads and failures', () => {
+  // Before the first /api/info response resolves, defer analysis instead of defaulting to zhang.
+  assert.equal(resolveStickyDialect({ state: 'loading' }, null), null);
+
+  // Once /api/info resolves to beancount, keep beancount while reloading or on transient errors.
+  const loaded = resolveStickyDialect({ state: 'hasData', data: { format: 'beancount' } }, null);
+  assert.equal(loaded, 'beancount');
+  assert.equal(resolveStickyDialect({ state: 'loading' }, loaded), 'beancount');
+  assert.equal(resolveStickyDialect({ state: 'hasError', error: new Error('network') }, loaded), 'beancount');
+
+  // Only fall back to zhang if the very first fetch failed before any format was known.
+  assert.equal(resolveStickyDialect({ state: 'hasError', error: new Error('offline') }, null), 'zhang');
+});
+
+test('format times out when worker hangs, resets the worker, and recovers on next request', async () => {
+  const workers: MockWorker[] = [];
+  const client = new EditorWorkerClient(() => {
+    const w = new MockWorker();
+    workers.push(w);
+    return w;
+  });
+
+  // Never reply from workers[0] to simulate a hung .wasm fetch or stalled worker.
+  const hung = client.format('2026-04-01 * "Coffee"\n', 'zhang', client.nextVersion(), undefined, 30);
+  await assert.rejects(hung, /timed out/i);
+  assert.equal(workers[0].terminated, true);
+  assert.equal(client.isStarted, false);
+
+  // Subsequent request respawns a clean worker and resolves normally.
+  const next = client.format('2026-04-01 * "Tea"\n', 'zhang', client.nextVersion(), undefined, 500);
+  assert.equal(workers.length, 2);
+  workers[1].emit({ type: 'format', id: workers[1].sent[0].id, version: workers[1].sent[0].version, text: '2026-04-01 * "Tea"\n' });
+  assert.equal(await next, '2026-04-01 * "Tea"\n');
 });

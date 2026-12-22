@@ -93,7 +93,7 @@ export default defineConfig({
   server: {
     port: 3000,
     fs: {
-      allow: [path.resolve(import.meta.dirname, '..')],
+      allow: [import.meta.dirname, path.resolve(import.meta.dirname, '../bindings/editor-wasm/pkg')],
     },
     // Dev only: every /api call (fetch, uploads, the /api/sse EventSource) is same-origin so the HttpOnly session cookie of the
     // login page is sent; forward them to the local zhang server.

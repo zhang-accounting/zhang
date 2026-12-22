@@ -337,9 +337,11 @@
     "format_tooltip": "格式化文件或选区（Shift+Alt+F）",
     "format_failed": "格式化文件失败",
     "format_on_save": "保存时格式化",
+    "format_on_save_skipped": "自动格式化超时或失败，已按原文保存",
     "diagnostic_source_syntax": "语法",
     "diagnostic_source_ledger": "账本",
-    "diagnostics_jump": "跳转到下一处诊断"
+    "diagnostics_jump": "跳转到下一处诊断",
+    "diagnostics_jump_summary": "跳转到下一处诊断（{{details}}）"
   },
   "tools": {
     "description": "维护账本的实用工具。",

@@ -71,12 +71,17 @@ export const ZHANG_EDITOR_THEME = EditorView.theme({
 
   // Lint gutter & hover tooltip styling harmonized with app theme tokens
   '.cm-gutter-lint': { width: '1.1em' },
-  '.cm-tooltip.cm-tooltip-lint': {
+  '.cm-tooltip.cm-tooltip-hover:has(.cm-tooltip-lint), .cm-tooltip.cm-tooltip-lint': {
     backgroundColor: 'var(--popover)',
     color: 'var(--popover-foreground)',
     border: '1px solid var(--border)',
     borderRadius: 'var(--radius-md)',
     boxShadow: '0 4px 16px rgba(0, 0, 0, 0.14)',
+    overflow: 'hidden',
+  },
+  '.cm-tooltip-lint': {
+    backgroundColor: 'var(--popover)',
+    color: 'var(--popover-foreground)',
     fontFamily: 'var(--font-sans)',
     fontSize: '12px',
     maxWidth: '28rem',

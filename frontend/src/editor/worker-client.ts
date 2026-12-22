@@ -11,6 +11,7 @@ export interface WorkerLike {
 interface PendingRequest {
   kind: EditorWorkerRequest['type'];
   version: number;
+  timer: ReturnType<typeof setTimeout> | null;
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
 }
@@ -18,8 +19,8 @@ interface PendingRequest {
 /**
  * Lazy Web Worker client for `zhang-editor-wasm`.
  *
- * Spawns the underlying module worker on first request and discards stale `analyze` responses
- * whose `version` has already been superseded by a newer request.
+ * Spawns the underlying module worker on first request, discards stale `analyze` responses whose
+ * `version` has already been superseded, and resets the worker when a timed request hangs.
  */
 export class EditorWorkerClient {
   private readonly createWorker: () => WorkerLike;
@@ -65,18 +66,30 @@ export class EditorWorkerClient {
     }
   }
 
+  private clearPending(id: number): PendingRequest | undefined {
+    const entry = this.pending.get(id);
+    if (!entry) return undefined;
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+    }
+    this.pending.delete(id);
+    return entry;
+  }
+
   private rejectAll(error: Error): void {
     const entries = [...this.pending.values()];
     this.pending.clear();
     for (const entry of entries) {
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+      }
       entry.reject(error);
     }
   }
 
   private handleMessage(message: EditorWorkerResponse): void {
-    const pending = this.pending.get(message.id);
+    const pending = this.clearPending(message.id);
     if (!pending) return;
-    this.pending.delete(message.id);
 
     if (message.type === 'error') {
       pending.reject(new Error(message.message));
@@ -116,7 +129,7 @@ export class EditorWorkerClient {
     // Resolve any older in-flight analyze requests immediately as superseded.
     for (const [id, entry] of this.pending) {
       if (entry.kind === 'analyze' && entry.version < version) {
-        this.pending.delete(id);
+        this.clearPending(id);
         entry.resolve(null);
       }
     }
@@ -130,57 +143,65 @@ export class EditorWorkerClient {
     });
   }
 
-  /** Resets the tracked analyze version when switching to a newly opened document. */
-  resetDocumentVersion(): void {
-    this.latestAnalyzeVersion = 0;
-    for (const [id, entry] of this.pending) {
-      if (entry.kind === 'analyze') {
-        this.pending.delete(id);
-        entry.resolve(null);
-      }
-    }
+  format(source: string, dialect: LedgerDialect, version: number, amountColumn?: number, timeoutMs?: number): Promise<string> {
+    return this.send<string>(
+      {
+        type: 'format',
+        id: this.nextId++,
+        version,
+        source,
+        dialect,
+        amountColumn,
+      },
+      timeoutMs,
+    );
   }
 
-  format(source: string, dialect: LedgerDialect, version: number, amountColumn?: number): Promise<string> {
-    return this.send<string>({
-      type: 'format',
-      id: this.nextId++,
-      version,
-      source,
-      dialect,
-      amountColumn,
-    });
+  formatRange(
+    source: string,
+    dialect: LedgerDialect,
+    version: number,
+    startLine: number,
+    endLine: number,
+    amountColumn?: number,
+    timeoutMs?: number,
+  ): Promise<string> {
+    return this.send<string>(
+      {
+        type: 'format_range',
+        id: this.nextId++,
+        version,
+        source,
+        dialect,
+        startLine,
+        endLine,
+        amountColumn,
+      },
+      timeoutMs,
+    );
   }
 
-  formatRange(source: string, dialect: LedgerDialect, version: number, startLine: number, endLine: number, amountColumn?: number): Promise<string> {
-    return this.send<string>({
-      type: 'format_range',
-      id: this.nextId++,
-      version,
-      source,
-      dialect,
-      startLine,
-      endLine,
-      amountColumn,
-    });
-  }
-
-  private send<T>(request: EditorWorkerRequest): Promise<T> {
+  private send<T>(request: EditorWorkerRequest, timeoutMs?: number): Promise<T> {
     const worker = this.ensureWorker();
     return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      if (timeoutMs !== undefined && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const error = new Error(`Editor worker ${request.type} timed out after ${timeoutMs}ms`);
+          this.rejectAll(error);
+          this.resetWorker();
+        }, timeoutMs);
+      }
+
       this.pending.set(request.id, {
         kind: request.type,
         version: request.version,
+        timer,
         resolve: resolve as (value: unknown) => void,
         reject,
       });
       worker.postMessage(request);
     });
-  }
-
-  dispose(): void {
-    this.rejectAll(new Error('Editor worker disposed'));
-    this.resetWorker();
   }
 }
 
