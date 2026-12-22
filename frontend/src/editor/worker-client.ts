@@ -24,7 +24,10 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout> | null;
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
+  cancelValue?: (reason: 'superseded' | 'timeout') => unknown;
 }
+
+export type CompleteQueryOutcome = { status: 'ok'; result: WasmCompletionList | null } | { status: 'superseded' } | { status: 'timeout' };
 
 type VersionedKind = 'analyze' | 'complete' | 'hover' | 'folding_ranges' | 'document_symbols';
 
@@ -52,6 +55,13 @@ export class EditorWorkerClient {
   };
   private pending = new Map<number, PendingRequest>();
   private resetListeners = new Set<() => void>();
+  private inFlightComplete: {
+    source: string;
+    dialect: LedgerDialect;
+    offset: number;
+    contextJson: string | null;
+    promise: Promise<CompleteQueryOutcome>;
+  } | null = null;
 
   constructor(createWorker?: () => WorkerLike) {
     this.createWorker = createWorker ?? (() => new Worker(new URL('./editor-worker.ts', import.meta.url), { type: 'module' }) as unknown as WorkerLike);
@@ -82,6 +92,7 @@ export class EditorWorkerClient {
    */
   setContext(contextJson: string): Promise<void> {
     this.latestContextJson = contextJson;
+    this.inFlightComplete = null;
     if (!this.worker) {
       return Promise.resolve();
     }
@@ -119,6 +130,7 @@ export class EditorWorkerClient {
   private resetWorker(notifyListeners: boolean): void {
     const hadWorker = this.worker !== null;
     this.workerReady = false;
+    this.inFlightComplete = null;
     if (this.worker) {
       this.worker.onmessage = null;
       this.worker.onerror = null;
@@ -161,7 +173,7 @@ export class EditorWorkerClient {
     for (const [id, entry] of this.pending) {
       if (entry.kind === kind && entry.version < version) {
         this.clearPending(id);
-        entry.resolve(null);
+        entry.resolve(entry.cancelValue ? entry.cancelValue('superseded') : null);
       }
     }
     return true;
@@ -200,7 +212,7 @@ export class EditorWorkerClient {
         pending.resolve(message.text);
         return;
       case 'complete':
-        pending.resolve(message.version < this.latestVersion.complete ? null : message.result);
+        pending.resolve(message.version < this.latestVersion.complete ? { status: 'superseded' } : { status: 'ok', result: message.result });
         return;
       case 'hover':
         pending.resolve(message.version < this.latestVersion.hover ? null : message.result);
@@ -274,11 +286,29 @@ export class EditorWorkerClient {
     );
   }
 
-  complete(source: string, dialect: LedgerDialect, offset: number, version: number, timeoutMs?: number): Promise<WasmCompletionList | null> {
-    if (!this.supersedeOlder('complete', version)) {
-      return Promise.resolve(null);
+  /**
+   * Queries completions while preserving the distinction between a genuine worker response (which
+   * may have `result: null` on non-completable positions such as comments or numbers), a superseded
+   * request, and a timeout. Deduplicates identical in-flight queries for the same source, dialect,
+   * cursor offset, and context snapshot so concurrent callers do not cancel one another.
+   */
+  completeWithStatus(source: string, dialect: LedgerDialect, offset: number, version: number, timeoutMs?: number): Promise<CompleteQueryOutcome> {
+    if (
+      this.inFlightComplete &&
+      version >= this.latestVersion.complete &&
+      this.inFlightComplete.source === source &&
+      this.inFlightComplete.dialect === dialect &&
+      this.inFlightComplete.offset === offset &&
+      this.inFlightComplete.contextJson === this.latestContextJson
+    ) {
+      return this.inFlightComplete.promise;
     }
-    return this.send<WasmCompletionList | null>(
+    this.inFlightComplete = null;
+    if (!this.supersedeOlder('complete', version)) {
+      return Promise.resolve({ status: 'superseded' });
+    }
+    const contextJson = this.latestContextJson;
+    const promise = this.send<CompleteQueryOutcome>(
       {
         type: 'complete',
         id: this.nextId++,
@@ -289,7 +319,22 @@ export class EditorWorkerClient {
       },
       timeoutMs,
       false,
+      (reason) => ({ status: reason }),
     );
+    const tracked = { source, dialect, offset, contextJson, promise };
+    this.inFlightComplete = tracked;
+    void promise
+      .finally(() => {
+        if (this.inFlightComplete === tracked) {
+          this.inFlightComplete = null;
+        }
+      })
+      .catch(() => {});
+    return promise;
+  }
+
+  complete(source: string, dialect: LedgerDialect, offset: number, version: number, timeoutMs?: number): Promise<WasmCompletionList | null> {
+    return this.completeWithStatus(source, dialect, offset, version, timeoutMs).then((outcome) => (outcome.status === 'ok' ? outcome.result : null));
   }
 
   hover(source: string, dialect: LedgerDialect, offset: number, version: number, timeoutMs?: number): Promise<WasmHover | null> {
@@ -351,7 +396,12 @@ export class EditorWorkerClient {
     });
   }
 
-  private send<T>(request: EditorWorkerRequest, timeoutMs?: number, resetOnTimeout = true): Promise<T> {
+  private send<T>(
+    request: EditorWorkerRequest,
+    timeoutMs?: number,
+    resetOnTimeout = true,
+    cancelValue?: (reason: 'superseded' | 'timeout') => unknown,
+  ): Promise<T> {
     const worker = this.ensureWorker();
     if (this.worker !== worker) {
       return Promise.reject(new Error('Editor Web Worker error'));
@@ -360,14 +410,14 @@ export class EditorWorkerClient {
       let timer: ReturnType<typeof setTimeout> | null = null;
       // Never arm a timeout while the worker is still bootstrapping / downloading .wasm on a slow
       // connection (unless the caller is a blocking write-path operation like format-on-save).
-      // Non-blocking LSP reads (`resetOnTimeout = false`) resolve to `null` on timeout without
-      // terminating or respawning the worker.
+      // Non-blocking LSP reads (`resetOnTimeout = false`) resolve to `null` (or `cancelValue`) on
+      // timeout without terminating or respawning the worker.
       const shouldArmTimer = timeoutMs !== undefined && timeoutMs > 0 && (resetOnTimeout || this.workerReady);
       if (shouldArmTimer) {
         timer = setTimeout(() => {
           if (!resetOnTimeout) {
             const entry = this.clearPending(request.id);
-            entry?.resolve(null);
+            entry?.resolve(entry.cancelValue ? entry.cancelValue('timeout') : null);
             return;
           }
           const error = new Error(`Editor worker ${request.type} timed out after ${timeoutMs}ms`);
@@ -382,6 +432,7 @@ export class EditorWorkerClient {
         timer,
         resolve: resolve as (value: unknown) => void,
         reject,
+        cancelValue,
       });
       worker.postMessage(request);
     });

@@ -23,8 +23,8 @@ import {
   zhangCompletionExtension,
   zhangDefinitionExtension,
 } from './lsp.ts';
-import type { WasmCompletionList, WasmDefinition, WasmDocumentSymbol, WasmFoldingRange } from './protocol.ts';
-import type { EditorWorkerClient } from './worker-client.ts';
+import type { EditorWorkerRequest, EditorWorkerResponse, WasmCompletionList, WasmDefinition, WasmDocumentSymbol, WasmFoldingRange } from './protocol.ts';
+import { type CompleteQueryOutcome, EditorWorkerClient, type WorkerLike } from './worker-client.ts';
 
 test('shouldTriggerCompletion guards IME composition and blank/indented whitespace while allowing explicit trigger', () => {
   const state = EditorState.create({
@@ -339,6 +339,165 @@ test('zhangCompletionExtension Tab accepts during pending re-query and falls bac
     });
     view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
     assert.equal(indentFallbackCalls, 3);
+
+    view.destroy();
+    host.remove();
+  } finally {
+    await GlobalRegistrator.unregister();
+  }
+});
+
+test('pending Tab with slow worker (50ms) and concurrent 100ms auto-complete at 60ms/80ms accepts completion with zero indents', async () => {
+  const { GlobalRegistrator } = await import('@happy-dom/global-registrator');
+  GlobalRegistrator.register();
+
+  try {
+    class DelayedMockWorker implements WorkerLike {
+      onmessage: ((event: { data: EditorWorkerResponse }) => void) | null = null;
+      onerror: ((event: { message?: string }) => void) | null = null;
+      readonly sent: EditorWorkerRequest[] = [];
+
+      postMessage(message: EditorWorkerRequest): void {
+        this.sent.push(message);
+        setTimeout(() => {
+          if (message.type !== 'complete') return;
+          if (message.source.includes('Assets:Che')) {
+            this.onmessage?.({
+              data: {
+                type: 'complete',
+                id: message.id,
+                version: message.version,
+                result: {
+                  from: 2,
+                  to: message.source.length,
+                  is_incomplete: false,
+                  items: [{ label: 'Assets:Checking', kind: 'account', detail: 'CNY', insert_text: 'Assets:Checking' }],
+                },
+              },
+            });
+            return;
+          }
+          // Non-completable comment returns genuine worker null.
+          this.onmessage?.({
+            data: { type: 'complete', id: message.id, version: message.version, result: null },
+          });
+        }, 50);
+      }
+
+      terminate(): void {}
+    }
+
+    for (const tabDelayMs of [60, 80]) {
+      const worker = new DelayedMockWorker();
+      const client = new EditorWorkerClient(() => worker);
+      let indentFallbackCalls = 0;
+
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const view = new EditorView({
+        parent: host,
+        state: EditorState.create({
+          doc: '  Assets:Ch',
+          selection: { anchor: 11 },
+          extensions: [
+            zhangCompletionExtension({ client, dialect: 'zhang' }),
+            keymap.of([
+              {
+                key: 'Tab',
+                run: (v) => {
+                  indentFallbackCalls += 1;
+                  const line = v.state.doc.lineAt(v.state.selection.main.head);
+                  v.dispatch({
+                    changes: { from: line.from, to: line.from, insert: '  ' },
+                    selection: { anchor: v.state.selection.main.head + 2 },
+                  });
+                  return true;
+                },
+              },
+            ]),
+          ],
+        }),
+      });
+      view.focus();
+
+      // Type 'e' at t=0ms -> CM6 starts its 100ms activateOnTypingDelay timer.
+      view.dispatch({
+        changes: { from: 11, to: 11, insert: 'e' },
+        selection: { anchor: 12 },
+        userEvent: 'input.type',
+      });
+
+      // Press Tab at t=60ms or t=80ms while worker takes 50ms -> overlaps CM6's t=100ms auto-complete.
+      await new Promise((resolve) => setTimeout(resolve, tabDelayMs));
+      view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+
+      // Wait for both worker reply (~50ms) and CM6's 100ms timer to settle.
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      assert.equal(indentFallbackCalls, 0, `delay ${tabDelayMs}ms must not fall through to default indent`);
+      assert.equal(view.state.doc.toString(), '  Assets:Checking', `delay ${tabDelayMs}ms must complete instead of indenting`);
+
+      // Genuine worker null on a comment line still falls back to indentation cleanly.
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: '; comment' },
+        selection: { anchor: 9 },
+      });
+      view.dispatch({
+        changes: { from: 9, to: 9, insert: '!' },
+        selection: { anchor: 10 },
+        userEvent: 'input.type',
+      });
+      view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      assert.equal(view.state.doc.toString(), '  ; comment!', `delay ${tabDelayMs}ms comment must indent cleanly on genuine worker null`);
+
+      view.destroy();
+      host.remove();
+    }
+
+    // Even when a pending Tab query is explicitly superseded (e.g. context refresh mid-flight),
+    // it retries instead of misinterpreting superseded as empty and indenting the line.
+    let callCount = 0;
+    let ver = 1;
+    const retryClient = {
+      nextVersion: () => ver++,
+      complete: async () => null,
+      completeWithStatus: async (): Promise<CompleteQueryOutcome> => {
+        callCount += 1;
+        if (callCount === 1) {
+          return { status: 'superseded' };
+        }
+        return {
+          status: 'ok',
+          result: {
+            from: 2,
+            to: 12,
+            is_incomplete: false,
+            items: [{ label: 'Assets:Checking', kind: 'account', detail: 'CNY', insert_text: 'Assets:Checking' }],
+          },
+        };
+      },
+    } as unknown as EditorWorkerClient;
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const view = new EditorView({
+      parent: host,
+      state: EditorState.create({
+        doc: '  Assets:Ch',
+        selection: { anchor: 11 },
+        extensions: [zhangCompletionExtension({ client: retryClient, dialect: 'zhang' })],
+      }),
+    });
+    view.focus();
+    view.dispatch({
+      changes: { from: 11, to: 11, insert: 'e' },
+      selection: { anchor: 12 },
+      userEvent: 'input.type',
+    });
+    view.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(callCount, 2, 'superseded pending Tab query must retry once instead of indenting');
+    assert.equal(view.state.doc.toString(), '  Assets:Checking');
 
     view.destroy();
     host.remove();

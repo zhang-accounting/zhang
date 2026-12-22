@@ -17,9 +17,10 @@ import { type ChangeDesc, type Extension, Prec, StateEffect, StateField } from '
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, hoverTooltip, keymap } from '@codemirror/view';
 import { normalizeLedgerFilePath } from './diagnostics.ts';
 import type { LedgerDialect, WasmCompletionList, WasmDefinition, WasmDocumentSymbol, WasmFoldingRange, WasmHoverContent } from './protocol.ts';
-import type { EditorWorkerClient } from './worker-client.ts';
+import type { CompleteQueryOutcome, EditorWorkerClient } from './worker-client.ts';
 
 const COMPLETION_TIMEOUT_MS = 2000;
+const MAX_PENDING_TAB_RETRIES = 2;
 const HOVER_TIMEOUT_MS = 2000;
 const DEFINITION_TIMEOUT_MS = 2000;
 const DEFINITION_HOVER_THROTTLE_MS = 40;
@@ -548,51 +549,80 @@ export function zhangCompletionExtension({ client, dialect }: CompletionExtensio
 
     // Completion is still re-querying (`pending`) or temporarily disabled after a fast keystroke:
     // consume `Tab` immediately so it never indents prematurely, apply the top fresh candidate if
-    // one exists, and fall back to line indentation when no candidate applies and state is unchanged.
+    // one exists, retry if the request was superseded by a concurrent query, and fall back to line
+    // indentation only after a confirmed worker response with no applicable candidate.
     const docText = view.state.doc.toString();
     const pos = selection.head;
     const seq = ++pendingTabSeq;
-    const version = client.nextVersion();
 
-    const fallbackIndentIfUnchanged = () => {
-      if (seq !== pendingTabSeq || !view.dom.isConnected || view.composing) return;
-      closeCompletion(view);
-      if (!view.hasFocus || view.state.doc.toString() !== docText) return;
+    const isUnchangedAndFocused = () => {
+      if (seq !== pendingTabSeq || !view.dom.isConnected || view.composing || !view.hasFocus) return false;
+      if (view.state.doc.toString() !== docText) return false;
       const curSel = view.state.selection.main;
-      if (!curSel.empty || curSel.head !== pos) return;
-      indentSelectionLine(view);
+      return curSel.empty && curSel.head === pos;
     };
 
-    void client
-      .complete(docText, dialect, pos, version, COMPLETION_TIMEOUT_MS)
-      .then((list) => {
-        if (seq !== pendingTabSeq || !view.dom.isConnected || view.composing) return;
-        const curSel = view.state.selection.main;
-        if (view.state.doc.toString() !== docText || !curSel.empty || curSel.head !== pos) return;
-        if (list && list.items.length > 0 && !isExactCompletionMatch(list, docText)) {
-          const item = list.items[0];
-          const from = Math.max(0, Math.min(list.from, docText.length));
-          const to = Math.max(from, Math.min(list.to, docText.length));
-          if (docText.slice(from, to) !== item.insert_text) {
-            const completion: Completion = {
-              label: item.label,
-              detail: item.detail ?? undefined,
-              type: item.kind,
-              apply: item.insert_text,
-            };
-            view.dispatch({
-              ...insertCompletionText(view.state, item.insert_text, from, to),
-              annotations: pickedCompletion.of(completion),
-            });
+    const queryComplete = (version: number): Promise<CompleteQueryOutcome> => {
+      if (typeof client.completeWithStatus === 'function') {
+        return client.completeWithStatus(docText, dialect, pos, version, COMPLETION_TIMEOUT_MS);
+      }
+      return client.complete(docText, dialect, pos, version, COMPLETION_TIMEOUT_MS).then((result) => ({ status: 'ok', result }));
+    };
+
+    const runPendingTabComplete = (attempt: number) => {
+      const version = client.nextVersion();
+      void queryComplete(version)
+        .then((outcome) => {
+          if (seq !== pendingTabSeq || !view.dom.isConnected || view.composing) return;
+          const curSel = view.state.selection.main;
+          if (view.state.doc.toString() !== docText || !curSel.empty || curSel.head !== pos) return;
+
+          if (outcome.status === 'superseded') {
+            if (attempt < MAX_PENDING_TAB_RETRIES && isUnchangedAndFocused()) {
+              runPendingTabComplete(attempt + 1);
+            }
+            return;
+          }
+
+          if (outcome.status === 'timeout') {
             closeCompletion(view);
             return;
           }
-        }
-        fallbackIndentIfUnchanged();
-      })
-      .catch(() => {
-        fallbackIndentIfUnchanged();
-      });
+
+          const list = outcome.result;
+          if (list && list.items.length > 0 && !isExactCompletionMatch(list, docText)) {
+            const item = list.items[0];
+            const from = Math.max(0, Math.min(list.from, docText.length));
+            const to = Math.max(from, Math.min(list.to, docText.length));
+            if (docText.slice(from, to) !== item.insert_text) {
+              const completion: Completion = {
+                label: item.label,
+                detail: item.detail ?? undefined,
+                type: item.kind,
+                apply: item.insert_text,
+              };
+              view.dispatch({
+                ...insertCompletionText(view.state, item.insert_text, from, to),
+                annotations: pickedCompletion.of(completion),
+              });
+              closeCompletion(view);
+              return;
+            }
+          }
+
+          closeCompletion(view);
+          if (isUnchangedAndFocused()) {
+            indentSelectionLine(view);
+          }
+        })
+        .catch(() => {
+          if (seq === pendingTabSeq && view.dom.isConnected) {
+            closeCompletion(view);
+          }
+        });
+    };
+
+    runPendingTabComplete(0);
     return true;
   };
 

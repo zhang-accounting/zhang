@@ -453,3 +453,40 @@ test('non-blocking LSP reads never kill a slow-loading worker before first respo
   });
   assert.ok(await keepAliveAnalyze);
 });
+
+test('completeWithStatus deduplicates identical in-flight requests and distinguishes superseded, timeout, and empty worker null', async () => {
+  const mock = new MockWorker();
+  const client = new EditorWorkerClient(() => mock);
+
+  // Two concurrent identical complete queries reuse one worker message and both receive the result.
+  const v1 = client.nextVersion();
+  const v2 = client.nextVersion();
+  const p1 = client.completeWithStatus('  Assets:Che', 'zhang', 12, v1);
+  const p2 = client.complete('  Assets:Che', 'zhang', 12, v2);
+  assert.equal(mock.sent.length, 1, 'identical in-flight complete requests must share one worker message');
+
+  const expectedList = {
+    from: 2,
+    to: 12,
+    is_incomplete: false,
+    items: [{ label: 'Assets:Checking', kind: 'account' as const, detail: 'CNY', insert_text: 'Assets:Checking' }],
+  };
+  mock.emit({ type: 'complete', id: mock.sent[0].id, version: v1, result: expectedList });
+  assert.deepEqual(await p1, { status: 'ok', result: expectedList });
+  assert.deepEqual(await p2, expectedList);
+
+  // A different source/offset supersedes the older in-flight query with status: 'superseded'.
+  const v3 = client.nextVersion();
+  const v4 = client.nextVersion();
+  const p3 = client.completeWithStatus('  Assets:Che', 'zhang', 12, v3);
+  const p4 = client.completeWithStatus('  Assets:Check', 'zhang', 14, v4);
+  assert.deepEqual(await p3, { status: 'superseded' });
+  mock.emit({ type: 'complete', id: mock.sent[2].id, version: v4, result: null });
+  // Genuine worker `null` (e.g. comment/number/narration) resolves with status: 'ok', result: null.
+  assert.deepEqual(await p4, { status: 'ok', result: null });
+
+  // Timeout on a ready worker resolves with status: 'timeout' rather than status: 'ok'.
+  const v5 = client.nextVersion();
+  const p5 = client.completeWithStatus('  Assets:Slow', 'zhang', 13, v5, 20);
+  assert.deepEqual(await p5, { status: 'timeout' });
+});
