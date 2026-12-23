@@ -12,3 +12,6 @@ zhang-frontend/.DS_Store
 lconv.info
 .cache
 /bindings/editor-wasm/pkg
+editors/vscode/dist/
+editors/vscode/node_modules/
+editors/vscode/*.vsix

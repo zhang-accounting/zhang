@@ -407,11 +407,54 @@ jobs:
       - name: typos-action
         uses: crate-ci/typos@v1.23.6
 
+  vscode-extension:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v3
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+          cache: 'pnpm'
+          cache-dependency-path: editors/vscode/pnpm-lock.yaml
+      - name: Install extension dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: ./editors/vscode
+      - name: Typecheck extension
+        run: pnpm run typecheck
+        working-directory: ./editors/vscode
+      - name: Build extension bundle
+        run: pnpm run build
+        working-directory: ./editors/vscode
+      - name: Run extension tests
+        run: pnpm test
+        working-directory: ./editors/vscode
+      - name: Package and verify offline VSIX
+        shell: bash
+        working-directory: ./editors/vscode
+        run: |
+          set -euo pipefail
+          pnpm exec vsce package --no-dependencies --out /tmp/zhang-vscode.vsix
+          ls -lh /tmp/zhang-vscode.vsix
+          entries="$(unzip -Z1 /tmp/zhang-vscode.vsix)"
+          echo "$entries"
+          echo "$entries" | grep -Fxq 'extension/dist/extension.js'
+          echo "$entries" | grep -Fxq 'extension/package.json'
+          echo "$entries" | grep -Fxq 'extension/language-configuration.json'
+          echo "$entries" | grep -Fxq 'extension/syntaxes/zhang.tmLanguage.json'
+          echo "$entries" | grep -Fxq 'extension/readme.md'
+          if echo "$entries" | grep -E '(^|/)node_modules/|(^|/)src/|(^|/)test/|\.ts$'; then
+            echo "Forbidden files found in VSIX archive" >&2
+            exit 1
+          fi
+
   # the single check that branch protection requires: it passes only when every job it needs passed,
   # so adding a job or changing a matrix only needs a change here, not in the repository settings
   checks-passed:
     if: always()
-    needs: [frontend-style-check, frontend-build, frontend-embed-check, test, wasm-test, editor-wasm, docs, formatter, clippy-check, typo-checker, lua-runtime]
+    needs: [frontend-style-check, frontend-build, frontend-embed-check, test, wasm-test, editor-wasm, docs, formatter, clippy-check, typo-checker, lua-runtime, vscode-extension]
     runs-on: ubuntu-22.04
     steps:
       - name: Fail unless every required job passed

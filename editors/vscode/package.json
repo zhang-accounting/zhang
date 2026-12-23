@@ -1,0 +1,354 @@
+{
+  "name": "zhang-vscode",
+  "displayName": "Zhang Accounting",
+  "description": "Language support for Zhang and Beancount accounting ledgers powered by zhang lsp.",
+  "version": "0.1.0",
+  "publisher": "zhang-accounting",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhang-accounting/zhang.git"
+  },
+  "homepage": "https://zhang-accounting.kilerd.me",
+  "bugs": {
+    "url": "https://github.com/zhang-accounting/zhang/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters",
+    "Linters"
+  ],
+  "keywords": [
+    "zhang",
+    "beancount",
+    "accounting",
+    "ledger",
+    "plain-text-accounting",
+    "lsp"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node ./scripts/build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "package": "pnpm run build && vsce package --no-dependencies"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "zhang",
+        "aliases": [
+          "Zhang",
+          "zhang"
+        ],
+        "extensions": [
+          ".zhang"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "beancount",
+        "aliases": [
+          "Beancount",
+          "beancount"
+        ],
+        "extensions": [
+          ".bean",
+          ".beancount",
+          ".bc"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "zhang",
+        "scopeName": "source.zhang",
+        "path": "./syntaxes/zhang.tmLanguage.json"
+      },
+      {
+        "language": "beancount",
+        "scopeName": "source.zhang",
+        "path": "./syntaxes/zhang.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "zhang.lsp.restart",
+        "title": "Restart Language Server",
+        "category": "Zhang"
+      }
+    ],
+    "configurationDefaults": {
+      "[zhang]": {
+        "editor.semanticHighlighting.enabled": true
+      },
+      "[beancount]": {
+        "editor.semanticHighlighting.enabled": true
+      }
+    },
+    "configuration": {
+      "title": "Zhang Accounting",
+      "properties": {
+        "zhang.lsp.path": {
+          "type": "string",
+          "default": "zhang",
+          "scope": "machine-overridable",
+          "description": "Path to the zhang CLI binary (defaults to \"zhang\" on PATH). Supports leading \"~\" expansion and paths relative to the first workspace folder."
+        },
+        "zhang.lsp.entryFile": {
+          "type": "string",
+          "default": "",
+          "scope": "window",
+          "description": "Main ledger entry file relative to the workspace root (in multi-root workspaces, resolved against the first workspace folder; for example, \"main.zhang\" or \"main.bean\"). Leave empty for automatic discovery."
+        },
+        "zhang.lsp.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "machine-overridable",
+          "description": "Additional command-line arguments appended to `zhang lsp` (for example, [\"--root\", \"/path/to/ledger\"]). Do not repeat `--amount-column`, `--plugins`, or `--entry` when managed by dedicated settings."
+        },
+        "zhang.format.amountColumn": {
+          "type": "integer",
+          "default": 52,
+          "minimum": 0,
+          "maximum": 200,
+          "scope": "window",
+          "description": "Minimum display column for aligning posting amounts and commodities (0-200; default 52)."
+        },
+        "zhang.lsp.plugins": {
+          "type": "string",
+          "enum": [
+            "off",
+            "read",
+            "all"
+          ],
+          "enumDescriptions": [
+            "Disable all plugins (including built-in extensions).",
+            "Run local and pre-cached plugins read-only with remote downloads and compiled-code disk writes disabled (default).",
+            "Enable write plugin level and pinned remote plugin downloads while keeping runtime plugin network hosts disabled."
+          ],
+          "default": "read",
+          "scope": "machine-overridable",
+          "description": "Plugin execution policy passed to `zhang lsp --plugins`."
+        }
+      }
+    },
+    "semanticTokenTypes": [
+      {
+        "id": "date",
+        "superType": "number",
+        "description": "Ledger date or timestamp."
+      },
+      {
+        "id": "directive",
+        "superType": "keyword",
+        "description": "Ledger directive keyword."
+      },
+      {
+        "id": "flag",
+        "superType": "keyword",
+        "description": "Transaction or posting flag."
+      },
+      {
+        "id": "payee",
+        "superType": "string",
+        "description": "Transaction payee string."
+      },
+      {
+        "id": "narration",
+        "superType": "string",
+        "description": "Transaction narration string."
+      },
+      {
+        "id": "accountRoot",
+        "superType": "type",
+        "description": "Top-level account root (Assets, Liabilities, Equity, Income, Expenses)."
+      },
+      {
+        "id": "accountSegment",
+        "superType": "property",
+        "description": "Sub-component of an account name."
+      },
+      {
+        "id": "commodity",
+        "superType": "type",
+        "description": "Commodity or currency identifier."
+      },
+      {
+        "id": "tag",
+        "superType": "enumMember",
+        "description": "Transaction or directive #tag."
+      },
+      {
+        "id": "link",
+        "superType": "variable",
+        "description": "Transaction or directive ^link."
+      },
+      {
+        "id": "metaKey",
+        "superType": "property",
+        "description": "Metadata key before a colon."
+      },
+      {
+        "id": "punctuation",
+        "superType": "operator",
+        "description": "Structural punctuation."
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "zhang",
+        "scopes": {
+          "comment": [
+            "comment.line.zhang"
+          ],
+          "date": [
+            "constant.numeric.date.zhang",
+            "constant.other.date"
+          ],
+          "directive": [
+            "keyword.control.directive.zhang",
+            "keyword.control"
+          ],
+          "flag": [
+            "constant.language.flag.zhang",
+            "keyword.operator.flag.zhang"
+          ],
+          "payee": [
+            "entity.name.function.payee.zhang",
+            "string.quoted.double"
+          ],
+          "narration": [
+            "string.quoted.double.narration.zhang",
+            "string.quoted.double"
+          ],
+          "string": [
+            "string.quoted.double.zhang",
+            "string.quoted.double"
+          ],
+          "accountRoot": [
+            "entity.name.type.account-root.zhang",
+            "entity.name.type"
+          ],
+          "accountSegment": [
+            "variable.other.property.account-segment.zhang",
+            "variable.other.member"
+          ],
+          "number": [
+            "constant.numeric.zhang",
+            "constant.numeric"
+          ],
+          "operator": [
+            "keyword.operator.zhang",
+            "keyword.operator"
+          ],
+          "commodity": [
+            "support.type.commodity.zhang",
+            "support.type"
+          ],
+          "tag": [
+            "entity.name.tag.zhang",
+            "constant.other.symbol"
+          ],
+          "link": [
+            "markup.underline.link.zhang",
+            "constant.other.reference.link"
+          ],
+          "metaKey": [
+            "support.type.property-name.zhang",
+            "variable.other.property"
+          ],
+          "punctuation": [
+            "punctuation.separator.zhang",
+            "punctuation"
+          ]
+        }
+      },
+      {
+        "language": "beancount",
+        "scopes": {
+          "comment": [
+            "comment.line.zhang"
+          ],
+          "date": [
+            "constant.numeric.date.zhang",
+            "constant.other.date"
+          ],
+          "directive": [
+            "keyword.control.directive.zhang",
+            "keyword.control"
+          ],
+          "flag": [
+            "constant.language.flag.zhang",
+            "keyword.operator.flag.zhang"
+          ],
+          "payee": [
+            "entity.name.function.payee.zhang",
+            "string.quoted.double"
+          ],
+          "narration": [
+            "string.quoted.double.narration.zhang",
+            "string.quoted.double"
+          ],
+          "string": [
+            "string.quoted.double.zhang",
+            "string.quoted.double"
+          ],
+          "accountRoot": [
+            "entity.name.type.account-root.zhang",
+            "entity.name.type"
+          ],
+          "accountSegment": [
+            "variable.other.property.account-segment.zhang",
+            "variable.other.member"
+          ],
+          "number": [
+            "constant.numeric.zhang",
+            "constant.numeric"
+          ],
+          "operator": [
+            "keyword.operator.zhang",
+            "keyword.operator"
+          ],
+          "commodity": [
+            "support.type.commodity.zhang",
+            "support.type"
+          ],
+          "tag": [
+            "entity.name.tag.zhang",
+            "constant.other.symbol"
+          ],
+          "link": [
+            "markup.underline.link.zhang",
+            "constant.other.reference.link"
+          ],
+          "metaKey": [
+            "support.type.property-name.zhang",
+            "variable.other.property"
+          ],
+          "punctuation": [
+            "punctuation.separator.zhang",
+            "punctuation"
+          ]
+        }
+      }
+    ]
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "@types/vscode": "1.85.0",
+    "@vscode/vsce": "^3.4.2",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,7 @@
+**
+!dist/extension.js
+!package.json
+!README.md
+!LICENSE
+!language-configuration.json
+!syntaxes/*.tmLanguage.json
