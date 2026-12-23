@@ -35,10 +35,10 @@ use zhang_lsp::{AccountStatus, AccountSymbol, CommoditySymbol, LedgerContext};
 use zhang_syntax::format::MAX_AMOUNT_COLUMN;
 use zhang_syntax::{Dialect, FormatOptions};
 
-use crate::lsp::convert::{completion, format_document, format_document_range, hover, semantic_tokens_full, NegotiatedCapabilities};
-use crate::lsp::diagnostics::{SEMANTIC_SOURCE, SYNTAX_SOURCE};
+use crate::lsp::convert::{completion, format_document, format_document_range, semantic_tokens_full, NegotiatedCapabilities};
+use crate::lsp::diagnostics::{syntax_diagnostics, SEMANTIC_SOURCE, SYNTAX_SOURCE};
 use crate::lsp::document::{LspLineMap, OpenDocument};
-use crate::lsp::overlay::{OverlayDataSource, ReloadWorker};
+use crate::lsp::overlay::{OverlayDataSource, OverlayEntry, ReloadWorker};
 use crate::lsp::server::LspServer;
 use crate::lsp::workspace::{path_to_uri, LedgerTarget, Workspace};
 use crate::lsp::{ExitOutcome, LspError, LspOpts, LspPluginMode};
@@ -209,12 +209,90 @@ impl MemoryClient {
     }
 }
 
+struct BenchSpec {
+    edit_line: u32,
+    query_line: u32,
+    iters: usize,
+}
+
+impl MemoryClient {
+    fn measure_incremental_ops(&mut self, uri: &Url, spec: BenchSpec) -> [(f64, f64, f64); 4] {
+        let (mut edit_ms, mut comp_ms, mut hover_ms, mut fmt_ms) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for iter in 0..spec.iters {
+            let version = (iter as i32) + 2;
+            let t0 = Instant::now();
+            self.change_range(
+                uri,
+                version,
+                Range::new(Position::new(spec.edit_line, 0), Position::new(spec.edit_line, 0)),
+                &format!("; edit {iter}\n"),
+            );
+            let _ = self.wait_diagnostics(Duration::from_secs(5), |p| p.uri == *uri && p.version == Some(version));
+            edit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let t1 = Instant::now();
+            let comp = self.request::<Completion>(CompletionParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: Position::new(spec.query_line, 10),
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: Default::default(),
+                context: None,
+            });
+            assert!(comp.is_some());
+            comp_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+            let t2 = Instant::now();
+            let hov = self.request::<HoverRequest>(HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: Position::new(spec.query_line, 5),
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            });
+            assert!(hov.is_some());
+            hover_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+
+            let t3 = Instant::now();
+            let edits = self.request::<RangeFormatting>(DocumentRangeFormattingParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                range: Range::new(Position::new(spec.query_line.saturating_sub(1), 0), Position::new(spec.query_line + 2, 0)),
+                options: FormattingOptions::default(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            });
+            assert!(edits.is_some());
+            fmt_ms.push(t3.elapsed().as_secs_f64() * 1000.0);
+        }
+        [percentiles(edit_ms), percentiles(comp_ms), percentiles(hover_ms), percentiles(fmt_ms)]
+    }
+
+    fn drain_publish_diagnostics(&self, wait: Duration) -> Vec<PublishDiagnosticsParams> {
+        let deadline = Instant::now() + wait;
+        let mut collected = Vec::new();
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.conn.receiver.recv_timeout(remaining) {
+                Ok(Message::Notification(notif)) if notif.method == PublishDiagnostics::METHOD => {
+                    if let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(notif.params) {
+                        collected.push(params);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        collected
+    }
+}
+
 fn full_client_caps() -> Value {
     json!({
         "textDocument": {
             "definition": { "linkSupport": true },
             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
-            "hover": { "contentFormat": ["markdown", "plaintext"] }
+            "hover": { "contentFormat": ["markdown", "plaintext"] },
+            "publishDiagnostics": { "relatedInformation": true }
         }
     })
 }
@@ -747,16 +825,24 @@ fn bounded_pending_slot_under_slow_loader_drops_superseded_jobs() {
     let worker =
         ReloadWorker::spawn_with_delay(Arc::new(PluginPolicy::default()), Duration::from_millis(10), Duration::from_millis(40)).expect("spawn slow worker");
     let target = LedgerTarget::new(dir.path().to_path_buf(), "main.zhang".to_owned(), CoreDialect::Zhang);
+    let main_uri = path_to_uri(&main_path).expect("main uri");
     let shared_text: Arc<str> = Arc::from(base);
 
     for generation in 1..=60u64 {
         let mut overlays = HashMap::new();
-        overlays.insert("main.zhang".to_owned(), Arc::clone(&shared_text));
+        overlays.insert(
+            "main.zhang".to_owned(),
+            OverlayEntry {
+                owner_uri: main_uri.clone(),
+                version: generation as i32,
+                text: Arc::clone(&shared_text),
+            },
+        );
         worker.schedule(crate::lsp::overlay::ReloadJob {
             generation,
             target: target.clone(),
             overlays,
-            immediate: false,
+            is_immediate: false,
         });
         assert!(worker.pending_count() <= 1, "pending queue must stay bounded at <= 1");
     }
@@ -870,10 +956,10 @@ fn hover_escapes_markdown_special_chars_newlines_and_backticks() {
     let doc = OpenDocument::new("2024-01-01 * \"x\"\n  Assets:Bank 1 USD\n".to_owned(), 1, Dialect::Zhang);
 
     let md_caps = NegotiatedCapabilities {
-        hover_markdown: true,
+        is_hover_markdown: true,
         ..NegotiatedCapabilities::default()
     };
-    let md_hover = hover(&doc, Position::new(1, 5), &ctx, md_caps).expect("md hover");
+    let md_hover = md_caps.hover(&doc, Position::new(1, 5), &ctx).expect("md hover");
     let HoverContents::Markup(md) = md_hover.contents else {
         panic!("expected markup");
     };
@@ -886,7 +972,7 @@ fn hover_escapes_markdown_special_chars_newlines_and_backticks() {
     );
     assert!(!md.value.contains("\nnext_line"), "alias newline must be normalized: {}", md.value);
 
-    let plain_hover = hover(&doc, Position::new(1, 5), &ctx, NegotiatedCapabilities::default()).expect("plain hover");
+    let plain_hover = NegotiatedCapabilities::default().hover(&doc, Position::new(1, 5), &ctx).expect("plain hover");
     let HoverContents::Markup(plain) = plain_hover.contents else {
         panic!("expected markup");
     };
@@ -918,9 +1004,24 @@ fn line_map_handles_lf_crlf_and_bare_cr_without_mid_crlf_positions() {
     assert_eq!(crlf_map.byte_to_position(crlf, 1), Position::new(0, 1));
     assert_eq!(crlf_map.byte_to_position(crlf, 2), Position::new(0, 1));
     assert_eq!(crlf_map.byte_to_position(crlf, 3), Position::new(1, 0));
-    assert_eq!(crlf_map.utf16_to_position(1), Position::new(0, 1));
-    assert_eq!(crlf_map.utf16_to_position(2), Position::new(0, 1));
-    assert_eq!(crlf_map.utf16_to_position(3), Position::new(1, 0));
+    assert_eq!(crlf_map.utf16_to_position(crlf, 1), Position::new(0, 1));
+    assert_eq!(crlf_map.utf16_to_position(crlf, 2), Position::new(0, 1));
+    assert_eq!(crlf_map.utf16_to_position(crlf, 3), Position::new(1, 0));
+
+    // Non-BMP surrogate-pair interior UTF-16 offsets floor to character start and roundtrip cleanly.
+    let emoji = "a😀b";
+    let emoji_map = LspLineMap::new(emoji);
+    let inner_pos = emoji_map.utf16_to_position(emoji, 2);
+    assert_eq!(inner_pos, Position::new(0, 1));
+    let inner_byte = emoji_map.position_to_byte(emoji, inner_pos);
+    assert_eq!(inner_byte, 1);
+    assert_eq!(emoji_map.byte_to_position(emoji, inner_byte), inner_pos);
+    assert_eq!(emoji_map.utf16_to_position(emoji, 3), Position::new(0, 3));
+
+    let single_emoji = "😀";
+    let single_map = LspLineMap::new(single_emoji);
+    assert_eq!(single_map.utf16_to_position(single_emoji, 1), Position::new(0, 0));
+    assert_eq!(single_map.position_to_byte(single_emoji, Position::new(0, 1)), 0);
 }
 
 #[test]
@@ -1205,57 +1306,6 @@ fn generate_ten_thousand_line_ledger() -> String {
     source
 }
 
-fn measure_incremental_ops(client: &mut MemoryClient, uri: &Url, edit_line: u32, query_line: u32, iters: usize) -> [(f64, f64, f64); 4] {
-    let (mut edit_ms, mut comp_ms, mut hover_ms, mut fmt_ms) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for iter in 0..iters {
-        let version = (iter as i32) + 2;
-        let t0 = Instant::now();
-        client.change_range(
-            uri,
-            version,
-            Range::new(Position::new(edit_line, 0), Position::new(edit_line, 0)),
-            &format!("; edit {iter}\n"),
-        );
-        let _ = client.wait_diagnostics(Duration::from_secs(5), |p| p.uri == *uri && p.version == Some(version));
-        edit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-
-        let t1 = Instant::now();
-        let comp = client.request::<Completion>(CompletionParams {
-            text_document_position: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: uri.clone() },
-                position: Position::new(query_line, 10),
-            },
-            work_done_progress_params: WorkDoneProgressParams::default(),
-            partial_result_params: Default::default(),
-            context: None,
-        });
-        assert!(comp.is_some());
-        comp_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
-
-        let t2 = Instant::now();
-        let hov = client.request::<HoverRequest>(HoverParams {
-            text_document_position_params: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: uri.clone() },
-                position: Position::new(query_line, 5),
-            },
-            work_done_progress_params: WorkDoneProgressParams::default(),
-        });
-        assert!(hov.is_some());
-        hover_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
-
-        let t3 = Instant::now();
-        let edits = client.request::<RangeFormatting>(DocumentRangeFormattingParams {
-            text_document: TextDocumentIdentifier { uri: uri.clone() },
-            range: Range::new(Position::new(query_line.saturating_sub(1), 0), Position::new(query_line + 2, 0)),
-            options: FormattingOptions::default(),
-            work_done_progress_params: WorkDoneProgressParams::default(),
-        });
-        assert!(edits.is_some());
-        fmt_ms.push(t3.elapsed().as_secs_f64() * 1000.0);
-    }
-    [percentiles(edit_ms), percentiles(comp_ms), percentiles(hover_ms), percentiles(fmt_ms)]
-}
-
 /// 10,000-line synthetic ledger incremental edit + completion/hover/rangeFormatting latency benchmark.
 #[test]
 fn ten_thousand_line_incremental_latency_benchmark() {
@@ -1273,8 +1323,14 @@ fn ten_thousand_line_incremental_latency_benchmark() {
     client.open_doc(&main_uri, "zhang", 1, &source);
     let _ = client.wait_hover(&main_uri, Position::new(7, 5));
 
-    let [(ed_p50, ed_p95, ed_max), (co_p50, co_p95, co_max), (ho_p50, ho_p95, ho_max), (rf_p50, rf_p95, rf_max)] =
-        measure_incremental_ops(&mut client, &main_uri, 5_000, 7, 30);
+    let [(ed_p50, ed_p95, ed_max), (co_p50, co_p95, co_max), (ho_p50, ho_p95, ho_max), (rf_p50, rf_p95, rf_max)] = client.measure_incremental_ops(
+        &main_uri,
+        BenchSpec {
+            edit_line: 5_000,
+            query_line: 7,
+            iters: 30,
+        },
+    );
 
     eprintln!("10k-line benchmark ({line_count} lines, 30 iters):");
     eprintln!("  didChange+diag : p50={ed_p50:.2}ms p95={ed_p95:.2}ms max={ed_max:.2}ms");
@@ -1323,8 +1379,14 @@ fn multi_file_incremental_latency_benchmark() {
     let target_uri = open_files[0].0.clone();
     let _ = client.wait_hover(&target_uri, Position::new(1, 5));
 
-    let [(ed_p50, ed_p95, ed_max), (co_p50, co_p95, co_max), (ho_p50, ho_p95, ho_max), (rf_p50, rf_p95, rf_max)] =
-        measure_incremental_ops(&mut client, &target_uri, 100, 1, 25);
+    let [(ed_p50, ed_p95, ed_max), (co_p50, co_p95, co_max), (ho_p50, ho_p95, ho_max), (rf_p50, rf_p95, rf_max)] = client.measure_incremental_ops(
+        &target_uri,
+        BenchSpec {
+            edit_line: 100,
+            query_line: 1,
+            iters: 25,
+        },
+    );
 
     eprintln!("multi-file benchmark (20 open files, 25 iters):");
     eprintln!("  didChange+diag : p50={ed_p50:.2}ms p95={ed_p95:.2}ms max={ed_max:.2}ms");
@@ -1337,5 +1399,364 @@ fn multi_file_incremental_latency_benchmark() {
     assert!(co_p95 < limit_ms, "multi-file completion p95 {:.2}ms exceeded {}ms", co_p95, limit_ms);
     assert!(ho_p95 < limit_ms, "multi-file hover p95 {:.2}ms exceeded {}ms", ho_p95, limit_ms);
     assert!(rf_p95 < limit_ms, "multi-file rangeFormatting p95 {:.2}ms exceeded {}ms", rf_p95, limit_ms);
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[test]
+fn wildcard_and_direct_symlink_include_deduplicates_transactions_balance_and_errors() {
+    let dir = TempDir::new().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let real_path = data_dir.join("real.zhang");
+    let alias_path = dir.path().join("alias.zhang");
+    std::fs::write(&real_path, "").expect("write empty real");
+    std::os::unix::fs::symlink(&real_path, &alias_path).expect("symlink alias");
+    let main_text = concat!(
+        "option \"operating_currency\" \"CNY\"\n",
+        "1970-01-01 open Assets:Cash CNY\n",
+        "1970-01-01 open Expenses:Food\n",
+        "include \"data/real.zhang\"\n",
+        "include \"*.zhang\"\n",
+    );
+    std::fs::write(dir.path().join("main.zhang"), main_text).expect("write main");
+
+    let overlay_text = concat!(
+        "2024-01-01 * \"Cafe\"\n  Expenses:Food 10 CNY\n  Assets:Cash -10 CNY\n",
+        "2024-01-02 * \"Broken\"\n  Expenses:Food 10 CNY\n  Assets:Cash -5 CNY\n",
+    );
+    let target = LedgerTarget::new(dir.path().to_path_buf(), "main.zhang".to_owned(), CoreDialect::Zhang);
+    let mut overlays = HashMap::new();
+    overlays.insert("data/real.zhang".to_owned(), Arc::from(overlay_text));
+    let source = Arc::new(OverlayDataSource::new(target.clone(), overlays));
+    let ledger = Ledger::load(target.root.clone(), "main.zhang".to_owned(), source).expect("load ledger");
+
+    let txn_count = ledger
+        .directives
+        .iter()
+        .filter(|d| matches!(d.data, zhang_ast::Directive::Transaction(_)))
+        .count();
+    assert_eq!(txn_count, 2, "duplicate include via alias must not double-load transactions");
+    assert_eq!(ledger.errors.len(), 1, "unbalanced transaction must be reported exactly once");
+
+    // Verify end-to-end LSP hover shows single -10 CNY balance (not -20 CNY) and single diagnostic.
+    let alias_uri = path_to_uri(&alias_path).expect("alias uri");
+    let mut client = MemoryClient::start(default_opts(Some(dir.path().to_path_buf()), None), Duration::from_millis(20));
+    client.initialize(Some(dir.path()), None);
+    let clean_tx = "2024-01-01 * \"Cafe\"\n  Expenses:Food 10 CNY\n  Assets:Cash -10 CNY\n";
+    client.open_doc(&alias_uri, "zhang", 1, clean_tx);
+    let HoverContents::Markup(md) = client.wait_hover(&alias_uri, Position::new(2, 5)).contents else {
+        panic!("expected markup hover");
+    };
+    assert!(
+        md.value.contains("-10 CNY") && !md.value.contains("-20 CNY"),
+        "hover balance doubled: {}",
+        md.value
+    );
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[test]
+fn dual_uri_alias_buffers_keep_deterministic_owner_and_isolated_diagnostics() {
+    let dir = TempDir::new().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let real_path = data_dir.join("real.zhang");
+    let alias_path = dir.path().join("alias.zhang");
+    std::fs::write(&real_path, "1970-01-01 open Assets:Cash CNY\n").expect("write real");
+    std::os::unix::fs::symlink(&real_path, &alias_path).expect("symlink alias");
+    let main_path = dir.path().join("main.zhang");
+    let main_text = "1970-01-01 open Expenses:Food\ninclude \"data/real.zhang\"\n2024-01-01 * \"Use\"\n  Expenses:Food 5 CNY\n  Assets:Cash -5 CNY\n";
+    std::fs::write(&main_path, main_text).expect("write main");
+
+    let real_uri = path_to_uri(&real_path).expect("real uri");
+    let alias_uri = path_to_uri(&alias_path).expect("alias uri");
+    let main_uri = path_to_uri(&main_path).expect("main uri");
+
+    let broken_long = concat!(
+        "1970-01-01 open Assets:Cash CNY\n",
+        "; pad1\n; pad2\n; pad3\n; pad4\n",
+        "2024-01-02 * \"Broken\"\n  Expenses:Food 10 CNY\n  Assets:Cash -4 CNY\n",
+    );
+    let clean_short = "1970-01-01 open Assets:Cash CNY\n";
+
+    let mut client = MemoryClient::start(default_opts(Some(dir.path().to_path_buf()), None), Duration::from_millis(20));
+    client.initialize(Some(dir.path()), None);
+    client.open_doc(&main_uri, "zhang", 1, main_text);
+    // Open A (broken long) first, then B (clean short) -> B becomes owner.
+    client.open_doc(&real_uri, "zhang", 1, broken_long);
+    client.open_doc(&alias_uri, "zhang", 1, clean_short);
+    let _ = client.wait_hover(&main_uri, Position::new(4, 5));
+
+    // Edit A -> A becomes deterministic owner; A receives line-5 semantic error, B does NOT receive A's out-of-range error.
+    client.change_range(&real_uri, 2, Range::new(Position::new(1, 0), Position::new(1, 0)), "; edited\n");
+    let a_diag = client.wait_diagnostics(Duration::from_secs(5), |p| {
+        p.uri == real_uri && p.version == Some(2) && p.diagnostics.iter().any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE))
+    });
+    assert!(a_diag.diagnostics.iter().any(|d| d.message == "Transaction is Unbalanced"));
+
+    let late = client.drain_publish_diagnostics(Duration::from_millis(120));
+    assert!(
+        !late
+            .iter()
+            .any(|p| p.uri == alias_uri && p.diagnostics.iter().any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE))),
+        "mismatched alias buffer B must never receive A's semantic errors: {:?}",
+        late
+    );
+
+    // Definition from main.zhang resolves to active owner A.
+    let def = client
+        .request::<GotoDefinition>(GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: main_uri.clone() },
+                position: Position::new(4, 5),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: Default::default(),
+        })
+        .expect("definition");
+    assert!(matches!(def, GotoDefinitionResponse::Link(ref l) if l[0].target_uri == real_uri));
+
+    // Close active owner A -> falls back deterministically to remaining alias B.
+    client.notify::<DidCloseTextDocument>(DidCloseTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri: real_uri.clone() },
+    });
+    let _ = client.wait_diagnostics(Duration::from_secs(5), |p| p.uri == alias_uri && p.diagnostics.is_empty());
+    let def_after = client
+        .request::<GotoDefinition>(GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: main_uri },
+                position: Position::new(4, 5),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: Default::default(),
+        })
+        .expect("definition after close");
+    assert!(matches!(def_after, GotoDefinitionResponse::Link(ref l) if l[0].target_uri == alias_uri));
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[test]
+fn symlink_repoint_and_atomic_replace_refresh_uri_index_and_diagnostics() {
+    let dir = TempDir::new().expect("tempdir");
+    let a_path = dir.path().join("a.zhang");
+    let b_path = dir.path().join("b.zhang");
+    let alias_path = dir.path().join("alias.zhang");
+    let main_path = dir.path().join("main.zhang");
+
+    std::fs::write(&a_path, "1970-01-01 open Assets:FromA CNY\n").expect("write a");
+    std::fs::write(&b_path, "1970-01-01 open Assets:FromB CNY\n").expect("write b");
+    std::os::unix::fs::symlink(&a_path, &alias_path).expect("symlink a");
+    let main_text = "include \"a.zhang\"\ninclude \"b.zhang\"\n1970-01-01 open Expenses:Food\n";
+    std::fs::write(&main_path, main_text).expect("write main");
+
+    let alias_uri = path_to_uri(&alias_path).expect("alias uri");
+    let mut client = MemoryClient::start(default_opts(Some(dir.path().to_path_buf()), None), Duration::from_millis(20));
+    client.initialize(Some(dir.path()), None);
+    let broken_buf = "1970-01-01 open Assets:FromOverlay CNY\n2024-01-01 * \"Bad\"\n  Expenses:Food 9 CNY\n  Assets:FromOverlay -2 CNY\n";
+    client.open_doc(&alias_uri, "zhang", 1, broken_buf);
+    let _ = client.wait_diagnostics(Duration::from_secs(5), |p| {
+        p.uri == alias_uri && p.diagnostics.iter().any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE))
+    });
+
+    // 1. Repoint alias.zhang -> b.zhang and notify watched files; subsequent edits must target b.zhang (not a.zhang).
+    std::fs::remove_file(&alias_path).expect("rm alias");
+    std::os::unix::fs::symlink(&b_path, &alias_path).expect("repoint alias to b");
+    client.notify::<DidChangeWatchedFiles>(DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: alias_uri.clone(),
+            typ: FileChangeType::CHANGED,
+        }],
+    });
+    client.change_range(
+        &alias_uri,
+        2,
+        Range::new(Position::new(0, 0), Position::new(4, 0)),
+        "1970-01-01 open Assets:NowInB CNY\n",
+    );
+    let _ = client.wait_diagnostics(Duration::from_secs(5), |p| {
+        p.uri == alias_uri && p.version == Some(2) && p.diagnostics.is_empty()
+    });
+    let hov_b = client.wait_hover(&alias_uri, Position::new(0, 20));
+    let HoverContents::Markup(m) = hov_b.contents else {
+        panic!("expected markup");
+    };
+    assert!(m.value.contains("Assets:NowInB"));
+
+    // 2. Atomically replace alias.zhang symlink with a regular file (not included by main.zhang) and send didSave.
+    let tmp_path = dir.path().join("alias.zhang.tmp");
+    let atomic_text = "1970-01-01 open Assets:RegularOnly CNY\n2024-01-02 * \"Unbal\"\n  Expenses:Food 8 CNY\n  Assets:RegularOnly -1 CNY\n";
+    std::fs::write(&tmp_path, atomic_text).expect("write tmp");
+    std::fs::rename(&tmp_path, &alias_path).expect("atomic rename");
+    client.notify::<DidSaveTextDocument>(DidSaveTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri: alias_uri.clone() },
+        text: Some(atomic_text.to_owned()),
+    });
+    // Because alias.zhang is now its own regular file not included by main.zhang, it must no longer overlay b.zhang.
+    let _ = client.wait_diagnostics(Duration::from_secs(5), |p| p.uri == alias_uri && p.diagnostics.is_empty());
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[test]
+fn symlink_entry_keeps_identical_dialect_and_include_base_across_all_discovery_modes() {
+    let dir = TempDir::new().expect("tempdir");
+    let ledger_dir = dir.path().join("ledger");
+    let data_dir = ledger_dir.join("data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    // Target has `.zhang` suffix in `data/`, but logical entry is `main.bean` at root.
+    let book_path = data_dir.join("book.zhang");
+    let entry_link = ledger_dir.join("main.bean");
+    let book_text = "option \"operating_currency\" \"USD\"\ninclude \"sub.bean\"\n1970-01-01 open Expenses:Food\n2024-01-01 txn \"Market\"\n  Expenses:Food 10 USD\n  Assets:RootSub -10 USD\n";
+    std::fs::write(&book_path, book_text).expect("write book");
+    std::os::unix::fs::symlink(&book_path, &entry_link).expect("symlink main.bean");
+    std::fs::write(ledger_dir.join("sub.bean"), "1970-01-01 open Assets:RootSub USD\n").expect("write root sub");
+    std::fs::write(data_dir.join("sub.bean"), "1970-01-01 open Assets:DataSub USD\n").expect("write data sub");
+
+    let configs = [
+        (Workspace::new(None, None), vec![ledger_dir.clone()], None),
+        (Workspace::new(Some(ledger_dir.clone()), None), Vec::new(), None),
+        (Workspace::new(Some(ledger_dir.clone()), Some("main.bean".to_owned())), Vec::new(), None),
+        (Workspace::new(None, Some(entry_link.to_string_lossy().into_owned())), Vec::new(), None),
+        (Workspace::new(None, None), vec![ledger_dir.clone()], Some("main.bean".to_owned())),
+    ];
+
+    for (mut ws, roots, init_entry) in configs {
+        ws.configure(roots, init_entry);
+        let target = ws.target().expect("configured target").clone();
+        assert_eq!(target.entry, "main.bean");
+        assert_eq!(target.dialect, CoreDialect::Beancount);
+        assert_eq!(target.canonical_entry_key(), "data/book.zhang");
+
+        let mut overlays = HashMap::new();
+        overlays.insert("data/book.zhang".to_owned(), Arc::from(book_text));
+        let source = Arc::new(OverlayDataSource::new(target.clone(), overlays));
+        let ledger = Ledger::load(target.root.clone(), target.entry.clone(), source).expect("load symlink entry");
+        assert!(ledger.errors.is_empty(), "expected zero errors: {:?}", ledger.errors);
+        let accounts: Vec<&str> = ledger
+            .directives
+            .iter()
+            .filter_map(|d| match &d.data {
+                zhang_ast::Directive::Open(open) => Some(open.account.name()),
+                _ => None,
+            })
+            .collect();
+        assert!(accounts.contains(&"Assets:RootSub") && !accounts.contains(&"Assets:DataSub"));
+    }
+}
+
+#[test]
+fn shutdown_response_suppresses_late_background_diagnostics_until_exit() {
+    let dir = TempDir::new().expect("tempdir");
+    let text = "1970-01-01 open Assets:Cash\n1970-01-01 open Expenses:Food\n2024-01-01 * \"Bad\"\n  Expenses:Food 10 CNY\n  Assets:Cash -2 CNY\n";
+    let main_path = dir.path().join("main.zhang");
+    std::fs::write(&main_path, text).expect("write main");
+    let main_uri = path_to_uri(&main_path).expect("main uri");
+
+    let slow_worker = ReloadWorker::spawn_with_delay(Arc::new(PluginPolicy::default()), Duration::ZERO, Duration::from_millis(200)).expect("spawn slow worker");
+    let mut client = MemoryClient::start_with_worker(default_opts(Some(dir.path().to_path_buf()), None), slow_worker);
+    client.initialize(Some(dir.path()), None);
+    client.open_doc(&main_uri, "zhang", 1, text);
+    // Drain immediate syntax diagnostics from didOpen.
+    let _ = client.wait_diagnostics(Duration::from_secs(2), |p| p.uri == main_uri);
+
+    // Request shutdown while slow background load is in flight.
+    let resp = client.request_raw(Shutdown::METHOD, Value::Null);
+    assert!(resp.error.is_none());
+
+    // Wait longer than the worker delay before sending exit: zero diagnostics may arrive after shutdown response.
+    let post_shutdown = client.drain_publish_diagnostics(Duration::from_millis(320));
+    assert!(
+        post_shutdown.is_empty(),
+        "no publishDiagnostics allowed after shutdown response: {:?}",
+        post_shutdown
+    );
+
+    client.notify::<Exit>(());
+    assert_eq!(client.finish_without_shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[test]
+fn bare_cr_document_aligns_incremental_edits_symbols_formatting_and_diagnostics() {
+    let source = "; note\r1970-01-01   open   Assets:Cash\r2024-01-01 * \"Shop\"\r  Assets:Cash -10 CNY\r  Expenses:Food 10 CNY\r";
+    let mut doc = OpenDocument::new(source.to_owned(), 1, Dialect::Zhang);
+    let uri = Url::parse("file:///bare-cr.zhang").expect("uri");
+
+    let caps = NegotiatedCapabilities {
+        has_hierarchical_document_symbol_support: true,
+        ..NegotiatedCapabilities::default()
+    };
+    let crate::lsp::convert::WireDocumentSymbols::Nested(syms) = caps.document_symbols(&doc, &uri) else {
+        panic!("expected nested symbols");
+    };
+    assert!(
+        syms.iter().any(|s| s.name == "Assets:Cash" && s.range.start.line == 1),
+        "line 1 open symbol must be recognized across bare CR: {:?}",
+        syms
+    );
+    assert!(syms.iter().any(|s| s.range.start.line == 2));
+
+    let range_edits = format_document_range(&doc, Range::new(Position::new(1, 0), Position::new(2, 0)), FormatOptions::default());
+    assert_eq!(range_edits.len(), 1);
+    assert_eq!((range_edits[0].range.start.line, range_edits[0].range.end.line), (1, 1));
+    let applied = apply_text_edits(source, &range_edits);
+    assert!(applied.starts_with("; note\r1970-01-01 open Assets:Cash\r2024-01-01"));
+
+    // Incremental edit introducing syntax error on line 1 reports diagnostics on line 1 (not line 0).
+    doc.apply_changes(
+        2,
+        vec![TextDocumentContentChangeEvent {
+            range: Some(Range::new(Position::new(1, 0), Position::new(1, 10))),
+            range_length: None,
+            text: "2024-99-99".to_owned(),
+        }],
+    );
+    let diags = syntax_diagnostics(&doc);
+    assert!(diags.iter().any(|d| d.range.start.line == 1), "bare CR diagnostic line mismatch: {:?}", diags);
+}
+
+#[test]
+fn capability_negotiation_respects_hover_format_order_and_related_info_fallback() {
+    let dir = TempDir::new().expect("tempdir");
+    let text = concat!(
+        "1970-01-01 open Assets:Known CNY\n",
+        "2024-01-01 * \"Shop\"\n",
+        "  Expenses:MissingOne 10 CNY\n",
+        "  Assets:MissingTwo -10 CNY\n",
+    );
+    let main_path = dir.path().join("main.zhang");
+    std::fs::write(&main_path, text).expect("write main");
+    let main_uri = path_to_uri(&main_path).expect("uri");
+
+    // Client prefers PlainText over Markdown and does NOT declare publishDiagnostics.relatedInformation.
+    let caps = json!({
+        "textDocument": {
+            "hover": { "contentFormat": ["plaintext", "markdown"] },
+            "publishDiagnostics": { "relatedInformation": false }
+        }
+    });
+    let mut client = MemoryClient::start(default_opts(Some(dir.path().to_path_buf()), None), Duration::from_millis(20));
+    client.initialize_with_caps(Some(dir.path()), None, caps);
+    client.open_doc(&main_uri, "zhang", 1, text);
+
+    let diags = client.wait_diagnostics(Duration::from_secs(5), |p| {
+        p.uri == main_uri && p.diagnostics.iter().any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE))
+    });
+    let missing: Vec<_> = diags.diagnostics.iter().filter(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE)).collect();
+    assert_eq!(
+        missing.len(),
+        2,
+        "both missing accounts must stay distinct without relatedInformation: {:?}",
+        missing
+    );
+    assert!(missing.iter().all(|d| d.related_information.is_none()));
+    assert!(missing.iter().any(|d| d.message.contains("Account: Expenses:MissingOne")));
+    assert!(missing.iter().any(|d| d.message.contains("Account: Assets:MissingTwo")));
+
+    let HoverContents::Markup(markup) = client.wait_hover(&main_uri, Position::new(0, 20)).contents else {
+        panic!("expected markup hover");
+    };
+    assert_eq!(markup.kind, MarkupKind::PlainText, "client listed plaintext first");
     assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
 }

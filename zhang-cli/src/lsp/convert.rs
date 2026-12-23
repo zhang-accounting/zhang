@@ -4,6 +4,8 @@
 //! enforces strict single-line completion edits and range-formatting boundaries, and escapes
 //! untrusted ledger strings in Markdown hover output.
 
+use std::borrow::Cow;
+
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionList, CompletionOptions, CompletionResponse, CompletionTextEdit, FoldingRange, FoldingRangeKind,
     FoldingRangeProviderCapability, GotoDefinitionResponse, Hover, HoverContents, HoverProviderCapability, Location, LocationLink, MarkupContent, MarkupKind,
@@ -26,9 +28,85 @@ pub(crate) const COMPLETION_TRIGGER_CHARACTERS: [&str; 4] = [":", "#", "^", "\""
 /// Negotiated subset of LSP client capabilities affecting response wire shapes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct NegotiatedCapabilities {
-    pub(crate) definition_link_support: bool,
-    pub(crate) hierarchical_document_symbol_support: bool,
-    pub(crate) hover_markdown: bool,
+    pub(crate) has_definition_link_support: bool,
+    pub(crate) has_hierarchical_document_symbol_support: bool,
+    pub(crate) is_hover_markdown: bool,
+    pub(crate) has_diagnostic_related_info: bool,
+}
+
+impl NegotiatedCapabilities {
+    /// Compute `textDocument/hover` formatted according to client `contentFormat` preference order.
+    pub(crate) fn hover(&self, doc: &OpenDocument, position: Position, context: &LedgerContext) -> Option<Hover> {
+        let offset = doc.line_map.position_to_utf16(&doc.text, position);
+        let analysis = doc.analysis_text();
+        let result = Document::new(&analysis, doc.dialect).hover(offset, context)?;
+        let (kind, value) = if self.is_hover_markdown {
+            let rendered = match &result.content {
+                HoverContent::Account(account) => render_account_hover_markdown(account),
+                HoverContent::Commodity(commodity) => render_commodity_hover_markdown(commodity),
+                HoverContent::Directive(directive) => render_builtin_hover_markdown("Directive", directive),
+                HoverContent::Option(option) => render_builtin_hover_markdown("Option", option),
+            };
+            (MarkupKind::Markdown, rendered)
+        } else {
+            let rendered = match &result.content {
+                HoverContent::Account(account) => render_account_hover_plain(account),
+                HoverContent::Commodity(commodity) => render_commodity_hover_plain(commodity),
+                HoverContent::Directive(directive) => render_builtin_hover_plain("Directive", directive),
+                HoverContent::Option(option) => render_builtin_hover_plain("Option", option),
+            };
+            (MarkupKind::PlainText, rendered)
+        };
+
+        Some(Hover {
+            contents: HoverContents::Markup(MarkupContent { kind, value }),
+            range: Some(doc.line_map.utf16_range_to_lsp(&doc.text, result.start, result.end)),
+        })
+    }
+
+    /// Compute `textDocument/documentSymbol` as nested `DocumentSymbol[]` or flat `SymbolInformation[]`
+    /// based on negotiated `hierarchicalDocumentSymbolSupport`.
+    pub(crate) fn document_symbols(&self, doc: &OpenDocument, uri: &Url) -> WireDocumentSymbols {
+        let analysis = doc.analysis_text();
+        let raw = Document::new(&analysis, doc.dialect).document_symbols();
+        if self.has_hierarchical_document_symbol_support {
+            let nested = raw
+                .into_iter()
+                .map(|sym| {
+                    let range = doc.line_map.utf16_range_to_lsp(&doc.text, sym.start, sym.end);
+                    let selection_range = doc.line_map.utf16_range_to_lsp(&doc.text, sym.start, sym.header_end.min(sym.end));
+                    let detail = match (sym.date, sym.detail) {
+                        (Some(date), Some(detail)) => Some(format!("{date} {detail}")),
+                        (Some(date), None) if date != sym.name => Some(date),
+                        (_, detail) => detail,
+                    };
+                    WireDocumentSymbol {
+                        name: sym.name,
+                        detail,
+                        kind: map_symbol_kind(sym.kind),
+                        range,
+                        selection_range,
+                        children: None,
+                    }
+                })
+                .collect();
+            WireDocumentSymbols::Nested(nested)
+        } else {
+            let flat = raw
+                .into_iter()
+                .map(|sym| {
+                    let range = doc.line_map.utf16_range_to_lsp(&doc.text, sym.start, sym.end);
+                    WireSymbolInformation {
+                        name: sym.name,
+                        kind: map_symbol_kind(sym.kind),
+                        location: Location::new(uri.clone(), range),
+                        container_name: sym.date,
+                    }
+                })
+                .collect();
+            WireDocumentSymbols::Flat(flat)
+        }
+    }
 }
 
 /// Build the LSP [`SemanticTokensLegend`] matching [`TokenKind::NAMES`] in index order.
@@ -117,15 +195,16 @@ impl SemanticTokenEncoder {
 /// Compute `textDocument/semanticTokens/full`, splitting any multi-line token so no LSP
 /// semantic token ever crosses a line terminator.
 pub(crate) fn semantic_tokens_full(doc: &OpenDocument) -> SemanticTokensResult {
-    let raw_tokens = zhang_syntax::tokenize(&doc.text, doc.dialect);
+    let analysis = doc.analysis_text();
+    let raw_tokens = zhang_syntax::tokenize(&analysis, doc.dialect);
     let mut encoder = SemanticTokenEncoder::with_capacity(raw_tokens.len());
 
     for token in raw_tokens {
         if token.start >= token.end {
             continue;
         }
-        let start_pos = doc.line_map.utf16_to_position(token.start);
-        let end_pos = doc.line_map.utf16_to_position(token.end);
+        let start_pos = doc.line_map.utf16_to_position(&doc.text, token.start);
+        let end_pos = doc.line_map.utf16_to_position(&doc.text, token.end);
         let token_type = token.kind as u32;
 
         if start_pos.line == end_pos.line {
@@ -150,7 +229,12 @@ pub(crate) fn semantic_tokens_full(doc: &OpenDocument) -> SemanticTokensResult {
 
 /// Compute minimal line-based [`TextEdit`]s for `textDocument/formatting`.
 pub(crate) fn format_document(doc: &OpenDocument, options: FormatOptions) -> Vec<TextEdit> {
-    let formatted = zhang_syntax::format(&doc.text, doc.dialect, options);
+    let analysis = doc.analysis_text();
+    let raw_formatted = zhang_syntax::format(&analysis, doc.dialect, options);
+    let formatted = match analysis {
+        Cow::Borrowed(_) => raw_formatted,
+        Cow::Owned(_) => restore_line_endings(doc, raw_formatted),
+    };
     minimal_line_edits(doc, &formatted)
 }
 
@@ -181,7 +265,12 @@ pub(crate) fn format_document_range(doc: &OpenDocument, range: Range, options: F
         return Vec::new();
     }
 
-    let formatted = zhang_syntax::format_range(&doc.text, doc.dialect, first_line + 1, last_line + 1, options);
+    let analysis = doc.analysis_text();
+    let raw_formatted = zhang_syntax::format_range(&analysis, doc.dialect, first_line + 1, last_line + 1, options);
+    let formatted = match analysis {
+        Cow::Borrowed(_) => raw_formatted,
+        Cow::Owned(_) => restore_line_endings(doc, raw_formatted),
+    };
     if formatted == doc.text.as_ref() {
         return Vec::new();
     }
@@ -246,13 +335,14 @@ impl<'a> RangeEditBuilder<'a> {
             self.flush(idx);
             let orig_content = &self.doc.text[orig_span.byte_start..orig_span.content_end];
             let fmt_content = &self.formatted[fmt_span.byte_start..fmt_span.content_end];
-            self.edits.extend(partial_line_whitespace_edits(
-                idx as u32,
-                orig_content,
-                fmt_content,
-                col_start,
-                col_end.min(orig_span.content_utf16_len),
-            ));
+            let diff = PartialLineDiff {
+                line: idx as u32,
+                orig: orig_content,
+                fmt: fmt_content,
+                allowed_start: col_start,
+                allowed_end: col_end.min(orig_span.content_utf16_len),
+            };
+            self.edits.extend(diff.compute());
         }
     }
 
@@ -332,15 +422,31 @@ impl PartialLineDiff<'_> {
     }
 }
 
-fn partial_line_whitespace_edits(line: u32, orig: &str, fmt: &str, allowed_start: u32, allowed_end: u32) -> Vec<TextEdit> {
-    PartialLineDiff {
-        line,
-        orig,
-        fmt,
-        allowed_start,
-        allowed_end,
+fn restore_line_endings(doc: &OpenDocument, formatted: String) -> String {
+    let orig_lines = doc.line_map.lines();
+    let fmt_map = LspLineMap::new(&formatted);
+    let fmt_lines = fmt_map.lines();
+    if orig_lines.len() == fmt_lines.len() {
+        let mut out = String::with_capacity(formatted.len());
+        for (orig_span, fmt_span) in orig_lines.iter().zip(fmt_lines) {
+            out.push_str(&formatted[fmt_span.byte_start..fmt_span.content_end]);
+            out.push_str(&doc.text[orig_span.content_end..orig_span.byte_end]);
+        }
+        return out;
     }
-    .compute()
+    let default_eol = orig_lines
+        .first()
+        .map(|span| &doc.text[span.content_end..span.byte_end])
+        .filter(|eol| !eol.is_empty())
+        .unwrap_or("\r");
+    let mut out = String::with_capacity(formatted.len());
+    for (idx, fmt_span) in fmt_lines.iter().enumerate() {
+        out.push_str(&formatted[fmt_span.byte_start..fmt_span.content_end]);
+        if idx + 1 < fmt_lines.len() {
+            out.push_str(default_eol);
+        }
+    }
+    out
 }
 
 fn non_ws_token_spans(line: &str) -> Vec<(usize, usize)> {
@@ -441,10 +547,11 @@ pub(crate) fn minimal_line_edits(doc: &OpenDocument, formatted: &str) -> Vec<Tex
 /// (every `TextEdit.range` stays on `position.line` and contains `position`).
 pub(crate) fn completion(doc: &OpenDocument, position: Position, context: &LedgerContext) -> Option<CompletionResponse> {
     let offset = doc.line_map.position_to_utf16(&doc.text, position);
-    let list = Document::new(&doc.text, doc.dialect).complete(offset, context)?;
+    let analysis = doc.analysis_text();
+    let list = Document::new(&analysis, doc.dialect).complete(offset, context)?;
 
-    let start_pos = doc.line_map.utf16_to_position(list.from);
-    let end_pos = doc.line_map.utf16_to_position(list.to.max(list.from));
+    let start_pos = doc.line_map.utf16_to_position(&doc.text, list.from);
+    let end_pos = doc.line_map.utf16_to_position(&doc.text, list.to.max(list.from));
 
     // Reject ranges that do not contain the cursor line (e.g. cursor at col 0 before a UTF-8 BOM).
     if start_pos.line > position.line || end_pos.line != position.line {
@@ -512,34 +619,6 @@ fn map_completion_kind(kind: CompletionKind) -> CompletionItemKind {
         CompletionKind::Option => CompletionItemKind::CONSTANT,
         CompletionKind::Budget => CompletionItemKind::MODULE,
     }
-}
-
-/// Compute `textDocument/hover` formatted according to client `contentFormat` capabilities.
-pub(crate) fn hover(doc: &OpenDocument, position: Position, context: &LedgerContext, caps: NegotiatedCapabilities) -> Option<Hover> {
-    let offset = doc.line_map.position_to_utf16(&doc.text, position);
-    let result = Document::new(&doc.text, doc.dialect).hover(offset, context)?;
-    let (kind, value) = if caps.hover_markdown {
-        let rendered = match &result.content {
-            HoverContent::Account(account) => render_account_hover_markdown(account),
-            HoverContent::Commodity(commodity) => render_commodity_hover_markdown(commodity),
-            HoverContent::Directive(directive) => render_builtin_hover_markdown("Directive", directive),
-            HoverContent::Option(option) => render_builtin_hover_markdown("Option", option),
-        };
-        (MarkupKind::Markdown, rendered)
-    } else {
-        let rendered = match &result.content {
-            HoverContent::Account(account) => render_account_hover_plain(account),
-            HoverContent::Commodity(commodity) => render_commodity_hover_plain(commodity),
-            HoverContent::Directive(directive) => render_builtin_hover_plain("Directive", directive),
-            HoverContent::Option(option) => render_builtin_hover_plain("Option", option),
-        };
-        (MarkupKind::PlainText, rendered)
-    };
-
-    Some(Hover {
-        contents: HoverContents::Markup(MarkupContent { kind, value }),
-        range: Some(doc.line_map.utf16_range_to_lsp(result.start, result.end)),
-    })
 }
 
 fn render_account_hover_markdown(account: &AccountSymbol) -> String {
@@ -729,7 +808,8 @@ impl DefinitionRequest<'_> {
     /// Resolve `textDocument/definition` returning `LocationLink` or `Location` based on `linkSupport`.
     pub(crate) fn resolve(self, lookup_open_target: impl Fn(&str, u32) -> OpenTarget) -> Option<GotoDefinitionResponse> {
         let offset = self.doc.line_map.position_to_utf16(&self.doc.text, self.position);
-        let def = Document::new(&self.doc.text, self.doc.dialect).definition(offset, self.context)?;
+        let analysis = self.doc.analysis_text();
+        let def = Document::new(&analysis, self.doc.dialect).definition(offset, self.context)?;
         let target_line = def.line.saturating_sub(1);
 
         let (target_uri, target_range) = match lookup_open_target(&def.file, target_line) {
@@ -741,8 +821,8 @@ impl DefinitionRequest<'_> {
             }
         };
 
-        if self.caps.definition_link_support {
-            let origin_selection_range = Some(self.doc.line_map.utf16_range_to_lsp(def.start, def.end));
+        if self.caps.has_definition_link_support {
+            let origin_selection_range = Some(self.doc.line_map.utf16_range_to_lsp(&self.doc.text, def.start, def.end));
             Some(GotoDefinitionResponse::Link(vec![LocationLink {
                 origin_selection_range,
                 target_uri,
@@ -757,7 +837,8 @@ impl DefinitionRequest<'_> {
 
 /// Compute `textDocument/foldingRange` with 0-based line numbers.
 pub(crate) fn folding_ranges(doc: &OpenDocument) -> Vec<FoldingRange> {
-    Document::new(&doc.text, doc.dialect)
+    let analysis = doc.analysis_text();
+    Document::new(&analysis, doc.dialect)
         .folding_ranges()
         .into_iter()
         .map(|range| FoldingRange {
@@ -805,49 +886,6 @@ pub(crate) struct WireSymbolInformation {
 pub(crate) enum WireDocumentSymbols {
     Nested(Vec<WireDocumentSymbol>),
     Flat(Vec<WireSymbolInformation>),
-}
-
-/// Compute `textDocument/documentSymbol` as nested `DocumentSymbol[]` or flat `SymbolInformation[]`
-/// based on client capabilities.
-pub(crate) fn document_symbols(doc: &OpenDocument, uri: &Url, caps: NegotiatedCapabilities) -> WireDocumentSymbols {
-    let raw = Document::new(&doc.text, doc.dialect).document_symbols();
-    if caps.hierarchical_document_symbol_support {
-        let nested = raw
-            .into_iter()
-            .map(|sym| {
-                let range = doc.line_map.utf16_range_to_lsp(sym.start, sym.end);
-                let selection_range = doc.line_map.utf16_range_to_lsp(sym.start, sym.header_end.min(sym.end));
-                let detail = match (sym.date, sym.detail) {
-                    (Some(date), Some(detail)) => Some(format!("{date} {detail}")),
-                    (Some(date), None) if date != sym.name => Some(date),
-                    (_, detail) => detail,
-                };
-                WireDocumentSymbol {
-                    name: sym.name,
-                    detail,
-                    kind: map_symbol_kind(sym.kind),
-                    range,
-                    selection_range,
-                    children: None,
-                }
-            })
-            .collect();
-        WireDocumentSymbols::Nested(nested)
-    } else {
-        let flat = raw
-            .into_iter()
-            .map(|sym| {
-                let range = doc.line_map.utf16_range_to_lsp(sym.start, sym.end);
-                WireSymbolInformation {
-                    name: sym.name,
-                    kind: map_symbol_kind(sym.kind),
-                    location: Location::new(uri.clone(), range),
-                    container_name: sym.date,
-                }
-            })
-            .collect();
-        WireDocumentSymbols::Flat(flat)
-    }
 }
 
 fn map_symbol_kind(kind: SymbolKind) -> LspSymbolKind {

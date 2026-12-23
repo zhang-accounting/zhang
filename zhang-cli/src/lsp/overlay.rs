@@ -5,7 +5,7 @@
 //! root are never read or enumerated, while root-internal symlink aliases and case-insensitive
 //! spellings hit the same in-memory overlay buffer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::TryFrom;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,6 +17,7 @@ use crossbeam_channel::{Receiver, Sender};
 use log::{debug, warn};
 use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
 use thiserror::Error;
+use url::Url;
 use zhang_ast::{Directive, SpanInfo, Spanned};
 use zhang_core::clock::Clock;
 use zhang_core::data_source::{DataSource, LedgerFiles, LoadResult, SourceEntry};
@@ -183,8 +184,15 @@ impl DataSource for OverlayDataSource {
     fn load(&self, _entry: String, endpoint: String) -> ZhangResult<LoadResult> {
         let root = self.target.root.clone();
         let mut files = LedgerFiles::new(root, &endpoint);
+        let mut seen_canonical: HashSet<String> = HashSet::new();
         while let Some(file) = files.next(|dir| self.list_dir(dir))? {
-            let content = self.get(file.path());
+            let logical_path = file.path();
+            if let Some((canon_key, _)) = self.target.resolve_within_root(&logical_path) {
+                if !seen_canonical.insert(canon_key) {
+                    continue;
+                }
+            }
+            let content = self.get(logical_path);
             files.read(file, content, &*self.data_type)?;
         }
         Ok(files.finish())
@@ -195,12 +203,20 @@ impl DataSource for OverlayDataSource {
     }
 }
 
+/// Active open buffer snapshot chosen deterministically as the owner of one canonical ledger key.
+#[derive(Debug, Clone)]
+pub(crate) struct OverlayEntry {
+    pub(crate) owner_uri: Url,
+    pub(crate) version: i32,
+    pub(crate) text: Arc<str>,
+}
+
 /// Request queued from the LSP foreground loop to the background loader thread.
 pub(crate) struct ReloadJob {
     pub(crate) generation: u64,
     pub(crate) target: LedgerTarget,
-    pub(crate) overlays: HashMap<String, Arc<str>>,
-    pub(crate) immediate: bool,
+    pub(crate) overlays: HashMap<String, OverlayEntry>,
+    pub(crate) is_immediate: bool,
 }
 
 /// Loaded ledger snapshot returned by the background worker.
@@ -212,6 +228,7 @@ pub(crate) struct LedgerSnapshot {
 /// Result posted back from the background loader thread.
 pub(crate) struct ReloadResult {
     pub(crate) generation: u64,
+    pub(crate) analyzed_overlays: HashMap<String, OverlayEntry>,
     pub(crate) outcome: Result<LedgerSnapshot, ReloadFailure>,
 }
 
@@ -223,13 +240,13 @@ struct PendingSlot {
 
 struct PendingState {
     job: Option<ReloadJob>,
-    closed: bool,
+    is_closed: bool,
 }
 
 impl PendingSlot {
     fn new() -> Self {
         Self {
-            state: Mutex::new(PendingState { job: None, closed: false }),
+            state: Mutex::new(PendingState { job: None, is_closed: false }),
             notify: Condvar::new(),
         }
     }
@@ -237,7 +254,7 @@ impl PendingSlot {
     /// Overwrite any superseded pending job with `job` in O(1) memory.
     fn put(&self, job: ReloadJob) {
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.closed {
+        if !guard.is_closed {
             guard.job = Some(job);
             self.notify.notify_one();
         }
@@ -246,7 +263,7 @@ impl PendingSlot {
     /// Mark closed, discard any unstarted pending job, and wake the worker immediately.
     fn close(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.closed = true;
+        guard.is_closed = true;
         guard.job = None;
         self.notify.notify_all();
     }
@@ -255,7 +272,7 @@ impl PendingSlot {
     fn take_debounced(&self, debounce: Duration) -> Option<ReloadJob> {
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            if guard.closed {
+            if guard.is_closed {
                 return None;
             }
             if guard.job.is_some() {
@@ -265,17 +282,17 @@ impl PendingSlot {
         }
 
         let mut latest = guard.job.take()?;
-        if latest.immediate || debounce.is_zero() {
+        if latest.is_immediate || debounce.is_zero() {
             return Some(latest);
         }
 
         let mut deadline = Instant::now() + debounce;
         loop {
-            if guard.closed {
+            if guard.is_closed {
                 return None;
             }
             if let Some(newer) = guard.job.take() {
-                let immediate = newer.immediate;
+                let immediate = newer.is_immediate;
                 latest = newer;
                 if immediate {
                     return Some(latest);
@@ -289,7 +306,7 @@ impl PendingSlot {
             let (next_guard, timeout) = self.notify.wait_timeout(guard, remaining).unwrap_or_else(|poisoned| poisoned.into_inner());
             guard = next_guard;
             if timeout.timed_out() && guard.job.is_none() {
-                return (!guard.closed).then_some(latest);
+                return (!guard.is_closed).then_some(latest);
             }
         }
     }
@@ -333,8 +350,13 @@ impl LoaderRunner {
                 std::thread::sleep(self.extra_delay);
             }
             let generation = job.generation;
+            let analyzed_overlays = job.overlays.clone();
             let outcome = self.execute(job);
-            self.result_slot.store(ReloadResult { generation, outcome });
+            self.result_slot.store(ReloadResult {
+                generation,
+                analyzed_overlays,
+                outcome,
+            });
             // Bounded(1) wakeup: if a notification is already queued, the slot already holds the latest result.
             match self.wakeup_tx.try_send(()) {
                 Ok(()) | Err(crossbeam_channel::TrySendError::Full(())) => {}
@@ -351,7 +373,8 @@ impl LoaderRunner {
             job.target.entry
         );
         let target = job.target;
-        let source = Arc::new(OverlayDataSource::new(target.clone(), job.overlays));
+        let overlay_texts = job.overlays.into_iter().map(|(key, entry)| (key, entry.text)).collect();
+        let source = Arc::new(OverlayDataSource::new(target.clone(), overlay_texts));
         let options = load_options(Arc::clone(&self.plugin_policy));
 
         let ledger = match Ledger::load_with_options(target.root.clone(), target.entry.clone(), source.clone(), Clock::System, options) {
@@ -434,7 +457,7 @@ fn resolve_error_path(raw: &str, target: &LedgerTarget) -> String {
         .resolve_within_root(raw)
         .map(|(canon, _)| canon)
         .or_else(|| target.canonical_relative_key(Path::new(raw)))
-        .unwrap_or_else(|| target.entry.clone())
+        .unwrap_or_else(|| target.canonical_entry_key())
 }
 
 /// Single-threaded bounded debounced background loader for `Ledger::load_with_options`.
@@ -511,6 +534,11 @@ impl ReloadWorker {
     /// Take the latest completed reload result, if any.
     pub(crate) fn take_result(&self) -> Option<ReloadResult> {
         self.result_slot.take()
+    }
+
+    /// Stop accepting new jobs and drop any unstarted pending job without blocking on thread join.
+    pub(crate) fn stop_accepting(&self) {
+        self.pending.close();
     }
 
     /// Join the worker thread if it has already exited or after closing the slot, propagating any panic.

@@ -214,7 +214,11 @@ impl Drop for StdioLspHarness {
 }
 
 fn read_stdout_frames(stdout: std::process::ChildStdout, tx: mpsc::Sender<FrameEvent>) {
-    let mut reader = BufReader::new(stdout);
+    read_frames_from(stdout, tx);
+}
+
+fn read_frames_from<R: Read>(stream: R, tx: mpsc::Sender<FrameEvent>) {
+    let mut reader = BufReader::new(stream);
     loop {
         let mut content_length: Option<usize> = None;
         let mut first_line = true;
@@ -222,10 +226,18 @@ fn read_stdout_frames(stdout: std::process::ChildStdout, tx: mpsc::Sender<FrameE
             let mut line = String::new();
             match reader.read_line(&mut line) {
                 Ok(0) => {
-                    let _ = tx.send(FrameEvent::Eof(Vec::new()));
+                    if first_line {
+                        let _ = tx.send(FrameEvent::Eof(Vec::new()));
+                    } else {
+                        let _ = tx.send(FrameEvent::ProtocolError("truncated LSP header before EOF".to_owned()));
+                    }
                     return;
                 }
                 Ok(_) => {
+                    if !line.ends_with("\r\n") {
+                        let _ = tx.send(FrameEvent::ProtocolError(format!("header line missing CRLF terminator: {:?}", line)));
+                        return;
+                    }
                     if line == "\r\n" {
                         if first_line {
                             let _ = tx.send(FrameEvent::ProtocolError("unexpected empty line before header".to_owned()));
@@ -286,7 +298,8 @@ fn full_capabilities() -> Value {
         "textDocument": {
             "definition": { "linkSupport": true },
             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
-            "hover": { "contentFormat": ["markdown", "plaintext"] }
+            "hover": { "contentFormat": ["markdown", "plaintext"] },
+            "publishDiagnostics": { "relatedInformation": true }
         }
     })
 }
@@ -608,4 +621,32 @@ fn stdio_e2e_wasi_plugin_stdout_isolation_and_env_guard() {
     assert!(output.stdout.is_empty(), "refusal must write 0 bytes to stdout");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("EXTISM_ENABLE_WASI_OUTPUT"), "stderr should explain refusal: {}", stderr);
+}
+
+#[test]
+fn stdio_framer_rejects_truncated_headers_and_allows_clean_eof() {
+    // 1. Empty stream -> clean EOF.
+    let (tx, rx) = mpsc::channel();
+    read_frames_from(std::io::Cursor::new(b""), tx);
+    assert!(matches!(rx.recv(), Ok(FrameEvent::Eof(b)) if b.is_empty()));
+
+    // 2. Truncated header ending with EOF before blank line -> ProtocolError.
+    let (tx, rx) = mpsc::channel();
+    read_frames_from(std::io::Cursor::new(b"Content-Length: 7\r\n"), tx);
+    assert!(matches!(rx.recv(), Ok(FrameEvent::ProtocolError(_))));
+
+    // 3. Partial header line missing CRLF before EOF -> ProtocolError.
+    let (tx, rx) = mpsc::channel();
+    read_frames_from(std::io::Cursor::new(b"Content-Length: 7"), tx);
+    assert!(matches!(rx.recv(), Ok(FrameEvent::ProtocolError(_))));
+
+    // 4. Valid frame followed by truncated trailing header -> Message then ProtocolError.
+    let payload = br#"{"jsonrpc":"2.0","id":1,"result":null}"#;
+    let mut stream = format!("Content-Length: {}\r\n\r\n", payload.len()).into_bytes();
+    stream.extend_from_slice(payload);
+    stream.extend_from_slice(b"Content-Length: 5\r\n");
+    let (tx, rx) = mpsc::channel();
+    read_frames_from(std::io::Cursor::new(stream), tx);
+    assert!(matches!(rx.recv(), Ok(FrameEvent::Message(_))));
+    assert!(matches!(rx.recv(), Ok(FrameEvent::ProtocolError(_))));
 }

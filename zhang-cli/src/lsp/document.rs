@@ -3,6 +3,7 @@
 //! Recognizes all three LSP line break sequences (`\r\n`, `\n`, and `\r`) and guarantees
 //! that reverse coordinate conversions never land inside a `\r\n` pair or a UTF-16 surrogate pair.
 
+use std::borrow::Cow;
 use std::convert::TryFrom;
 use std::sync::Arc;
 
@@ -166,18 +167,20 @@ impl LspLineMap {
     }
 
     /// Convert a UTF-16 document code unit offset into a 0-based LSP [`Position`],
-    /// clamped to line content so it never falls inside a `\r\n` terminator.
-    pub(crate) fn utf16_to_position(&self, utf16_offset: u32) -> Position {
+    /// clamped to line content so it never falls inside a `\r\n` terminator and aligned
+    /// to character boundaries so it never lands inside a UTF-16 surrogate pair.
+    pub(crate) fn utf16_to_position(&self, source: &str, utf16_offset: u32) -> Position {
         let clamped = utf16_offset.min(self.total_utf16);
         let line_idx = self.lines.partition_point(|span| span.utf16_start <= clamped).saturating_sub(1);
         let span = self.lines[line_idx];
-        let col = clamped.saturating_sub(span.utf16_start).min(span.content_utf16_len);
+        let raw_col = clamped.saturating_sub(span.utf16_start).min(span.content_utf16_len);
+        let col = align_utf16_column(source, span, raw_col);
         Position::new(u32::try_from(line_idx).unwrap_or(u32::MAX), col)
     }
 
     /// Convert a UTF-16 document offset range `[start, end)` to an LSP [`Range`].
-    pub(crate) fn utf16_range_to_lsp(&self, start: u32, end: u32) -> Range {
-        Range::new(self.utf16_to_position(start), self.utf16_to_position(end.max(start)))
+    pub(crate) fn utf16_range_to_lsp(&self, source: &str, start: u32, end: u32) -> Range {
+        Range::new(self.utf16_to_position(source, start), self.utf16_to_position(source, end.max(start)))
     }
 
     /// Convert a UTF-8 byte range `[start, end)` to an LSP [`Range`].
@@ -246,6 +249,33 @@ impl OpenDocument {
         let span = self.line_map.line(line as usize)?;
         Some(Range::new(Position::new(line, 0), Position::new(line, span.content_utf16_len)))
     }
+
+    /// Text view for `zhang-syntax` and `zhang-lsp` analysis where bare `\r` is mapped
+    /// 1:1 to `\n` without shifting any byte, UTF-16, or line offset.
+    pub(crate) fn analysis_text(&self) -> Cow<'_, str> {
+        normalize_bare_cr(&self.text)
+    }
+}
+
+/// Map bare `\r` (not followed by `\n`) to `\n` with identical byte, UTF-16, and line offsets
+/// so `zhang-syntax` and `zhang-lsp` agree with [`LspLineMap`] on classic CR line breaks.
+///
+/// Zero-copy (`Cow::Borrowed`) when `source` contains no bare `\r`.
+pub(crate) fn normalize_bare_cr(source: &str) -> Cow<'_, str> {
+    let bytes = source.as_bytes();
+    let has_bare_cr = bytes.iter().enumerate().any(|(i, &b)| b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
+    if !has_bare_cr {
+        return Cow::Borrowed(source);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+            out.push(b'\n');
+        } else {
+            out.push(b);
+        }
+    }
+    Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| source.to_owned()))
 }
 
 /// Length in UTF-8 bytes of a leading UTF-8 BOM (`\u{feff}`), or `0` when absent.
@@ -264,6 +294,24 @@ pub(crate) fn utf16_len(slice: &str) -> u32 {
     } else {
         slice.chars().map(|ch| ch.len_utf16() as u32).sum()
     }
+}
+
+fn align_utf16_column(source: &str, span: LineSpan, raw_col: u32) -> u32 {
+    if raw_col == 0 || span.content_utf16_len as usize == span.content_end - span.byte_start {
+        return raw_col;
+    }
+    let mut utf16 = 0u32;
+    for ch in source[span.byte_start..span.content_end].chars() {
+        if utf16 >= raw_col {
+            return utf16;
+        }
+        let width = ch.len_utf16() as u32;
+        if utf16.saturating_add(width) > raw_col {
+            return utf16;
+        }
+        utf16 = utf16.saturating_add(width);
+    }
+    span.content_utf16_len
 }
 
 fn floor_char_boundary(source: &str, byte_offset: usize) -> usize {

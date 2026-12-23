@@ -24,7 +24,7 @@ use zhang_core::plugin_policy::{PluginLevel, PluginPolicy, RemoteHostsPolicy};
 use zhang_syntax::FormatOptions;
 
 /// Environment variable that makes Extism inherit host stdout/stderr for WASI plugins.
-pub(crate) const EXTISM_WASI_OUTPUT_ENV: &str = "EXTISM_ENABLE_WASI_OUTPUT";
+const EXTISM_WASI_OUTPUT_ENV: &str = "EXTISM_ENABLE_WASI_OUTPUT";
 
 /// Command-line options for `zhang lsp`.
 #[derive(Args, Debug, Clone)]
@@ -160,7 +160,7 @@ pub enum LspError {
 }
 
 /// Reject unsafe stdio environment combinations before spawning any threads.
-pub(crate) fn check_stdio_safety(opts: &LspOpts) -> Result<(), LspError> {
+fn check_stdio_safety(opts: &LspOpts) -> Result<(), LspError> {
     if opts.plugins != LspPluginMode::Off && std::env::var_os(EXTISM_WASI_OUTPUT_ENV).is_some() {
         return Err(LspError::UnsafeWasiOutput);
     }

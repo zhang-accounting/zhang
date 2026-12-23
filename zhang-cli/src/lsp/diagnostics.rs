@@ -16,7 +16,7 @@ use zhang_core::ledger::Ledger;
 use zhang_query::table::render_message;
 use zhang_syntax::{Dialect, Severity};
 
-use crate::lsp::document::{bom_byte_len, LspLineMap, OpenDocument};
+use crate::lsp::document::{bom_byte_len, normalize_bare_cr, LspLineMap, OpenDocument};
 use crate::lsp::workspace::LedgerTarget;
 
 /// Diagnostic source label for fast syntax checks (`zhang-syntax`).
@@ -35,10 +35,11 @@ pub(crate) fn syntax_diagnostics(doc: &OpenDocument) -> Vec<Diagnostic> {
 
 /// Compute syntax diagnostics for arbitrary raw text with a precomputed [`LspLineMap`].
 pub(crate) fn syntax_diagnostics_for_text(text: &str, dialect: Dialect, line_map: &LspLineMap) -> Vec<Diagnostic> {
-    zhang_syntax::diagnostics(text, dialect)
+    let analysis = normalize_bare_cr(text);
+    zhang_syntax::diagnostics(&analysis, dialect)
         .into_iter()
         .map(|diag| Diagnostic {
-            range: line_map.utf16_range_to_lsp(diag.start, diag.end),
+            range: line_map.utf16_range_to_lsp(text, diag.start, diag.end),
             severity: Some(match diag.severity {
                 Severity::Error => DiagnosticSeverity::ERROR,
                 Severity::Warning => DiagnosticSeverity::WARNING,
@@ -107,7 +108,7 @@ impl<'a> SemanticCollector<'a> {
             // Reject paths outside the ledger root rather than attributing them to an unrelated file.
             return None;
         }
-        Some(self.target.entry.clone())
+        Some(self.target.canonical_entry_key())
     }
 
     fn error_range(&mut self, error: &ErrorDomain, rel_path: &str) -> Range {
@@ -144,6 +145,24 @@ impl<'a> SemanticCollector<'a> {
             location: Location::new(uri, range),
             message: format!("Account: {account}"),
         }])
+    }
+}
+
+/// Adapt semantic diagnostics for clients that do not declare `publishDiagnostics.relatedInformation`
+/// by folding related context (such as distinct account names) into the visible diagnostic message.
+pub(crate) fn adapt_for_client(diagnostics: &mut [Diagnostic], has_related_info: bool) {
+    if has_related_info {
+        return;
+    }
+    for diag in diagnostics {
+        let Some(related) = diag.related_information.take() else {
+            continue;
+        };
+        for info in related {
+            if !info.message.is_empty() && !diag.message.contains(info.message.as_str()) {
+                diag.message.push_str(&format!(" ({})", info.message));
+            }
+        }
     }
 }
 

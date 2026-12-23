@@ -14,7 +14,11 @@ const MAIN_CANDIDATES: [&str; 4] = ["main.zhang", "main.bean", "main.beancount",
 /// Maximum parent directories traversed upward when searching for a main entry file.
 const MAX_UPWARD_DEPTH: usize = 16;
 
-/// Resolved ledger target: canonical directory root, canonical relative entry path, and dialect.
+/// Resolved ledger target: canonical directory root, logical relative entry path, and dialect.
+///
+/// `entry` preserves the logical ledger-relative path so dialect selection and relative `include`
+/// base directories stay identical across auto-discovery, `--entry`, and `entryFile` even when
+/// `entry` is a symlink inside `root`. Canonical file identity is resolved via [`Self::resolve_within_root`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LedgerTarget {
     pub(crate) root: PathBuf,
@@ -31,6 +35,13 @@ impl LedgerTarget {
             entry,
             dialect,
         }
+    }
+
+    /// Canonical ledger-relative `slashed` key of the main entry file.
+    pub(crate) fn canonical_entry_key(&self) -> String {
+        self.resolve_within_root(&self.entry)
+            .map(|(canon, _)| canon)
+            .unwrap_or_else(|| self.entry.clone())
     }
 
     /// Syntax dialect matching the main ledger file.
@@ -162,39 +173,52 @@ impl Workspace {
         let Some(path) = uri_to_path(uri) else {
             return false;
         };
+        let logical_abs = canonicalize_parent_keep_leaf(&path);
         let canonical = canonicalize_best_effort(&path);
 
         if let Some(root) = explicit_root {
-            let Some(rel) = path_in_ledger(&root, &canonical).filter(|p| !p.as_os_str().is_empty()) else {
+            let Some(logical_rel) = path_in_ledger(&root, &logical_abs).filter(|p| !p.as_os_str().is_empty()) else {
                 return false;
             };
-            let Ok(dialect) = CoreDialect::of(&rel) else {
-                warn!("ignoring opened file with unrecognized ledger extension: {}", rel.display());
+            if path_in_ledger(&root, &canonical).filter(|p| !p.as_os_str().is_empty()).is_none() {
+                return false;
+            }
+            let entry = slashed(&logical_rel);
+            let Ok(dialect) = CoreDialect::of(&entry) else {
+                warn!("ignoring opened file with unrecognized ledger extension: {entry}");
                 return false;
             };
-            self.state = WorkspaceState::Configured(LedgerTarget::new(root, slashed(&rel), dialect));
+            self.state = WorkspaceState::Configured(LedgerTarget::new(root, entry, dialect));
             return true;
         }
 
-        let Some(parent) = canonical.parent() else {
+        let Some(logical_parent) = logical_abs.parent() else {
             return false;
         };
 
         // 1. Walk upward from the opened file's directory looking for a `main.*` file.
-        if let Some((dir, main_name, dialect)) = find_main_upward(parent, &self.workspace_roots) {
+        if let Some((dir, main_name, dialect)) = find_main_upward(logical_parent, &self.workspace_roots) {
             self.state = WorkspaceState::Configured(LedgerTarget::new(dir, main_name, dialect));
             return true;
         }
 
         // 2. Fall back to treating the single opened file as an independent ledger root.
-        let Some(file_name) = canonical.file_name().and_then(|n| n.to_str()) else {
+        let (root_dir, entry_name) = if path_in_ledger(logical_parent, &canonical).is_some() {
+            let Some(file_name) = logical_abs.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            (logical_parent.to_path_buf(), file_name.to_owned())
+        } else {
+            let (Some(parent), Some(file_name)) = (canonical.parent(), canonical.file_name().and_then(|n| n.to_str())) else {
+                return false;
+            };
+            (parent.to_path_buf(), file_name.to_owned())
+        };
+        let Ok(dialect) = CoreDialect::of(&entry_name) else {
+            warn!("standalone file has unrecognized ledger extension: {entry_name}");
             return false;
         };
-        let Ok(dialect) = CoreDialect::of(file_name) else {
-            warn!("standalone file has unrecognized ledger extension: {file_name}");
-            return false;
-        };
-        self.state = WorkspaceState::Configured(LedgerTarget::new(parent.to_path_buf(), file_name.to_owned(), dialect));
+        self.state = WorkspaceState::Configured(LedgerTarget::new(root_dir, entry_name, dialect));
         true
     }
 
@@ -250,27 +274,7 @@ impl Workspace {
 
     fn resolve_explicit_state(&self, explicit_root: Option<&Path>, explicit_entry: Option<&str>) -> WorkspaceState {
         match (explicit_root, explicit_entry) {
-            (Some(root), Some(entry)) => {
-                let canonical_root = canonicalize_best_effort(root);
-                let entry_path = Path::new(entry);
-                let resolved_path = if entry_path.is_absolute() {
-                    canonicalize_best_effort(entry_path)
-                } else {
-                    let Some(norm) = normalize_relative(entry_path) else {
-                        return WorkspaceState::ExplicitFailed(format!("entry path escapes root: {entry}"));
-                    };
-                    canonicalize_best_effort(&canonical_root.join(norm))
-                };
-                let Some(rel) = path_in_ledger(&canonical_root, &resolved_path).filter(|p| !p.as_os_str().is_empty()) else {
-                    return WorkspaceState::ExplicitFailed(format!("entry `{entry}` is outside root `{}`", canonical_root.display()));
-                };
-                let rel_entry = slashed(&rel);
-                let dialect = match CoreDialect::of(&rel_entry) {
-                    Ok(dialect) => dialect,
-                    Err(err) => return WorkspaceState::ExplicitFailed(err.to_string()),
-                };
-                WorkspaceState::Configured(LedgerTarget::new(canonical_root, rel_entry, dialect))
-            }
+            (Some(root), Some(entry)) => resolve_explicit_pair(root, entry),
             (Some(root), None) => {
                 let canonical_root = canonicalize_best_effort(root);
                 if let Some((entry, dialect)) = probe_main_in_dir(&canonical_root) {
@@ -281,29 +285,64 @@ impl Workspace {
             }
             (None, Some(entry)) => {
                 let entry_path = Path::new(entry);
-                let abs_entry = if entry_path.is_absolute() {
-                    entry_path.to_path_buf()
-                } else if let Some(ws_root) = self.workspace_roots.first() {
-                    ws_root.join(entry_path)
-                } else {
-                    make_absolute(entry_path)
-                };
-                let canonical_entry = canonicalize_best_effort(&abs_entry);
-                let Some(parent) = canonical_entry.parent() else {
+                if !entry_path.is_absolute() {
+                    if let Some(ws_root) = self.workspace_roots.first() {
+                        return resolve_explicit_pair(ws_root, entry);
+                    }
+                }
+                let abs_entry = make_absolute(entry_path);
+                let logical_abs = canonicalize_parent_keep_leaf(&abs_entry);
+                let Some(logical_root) = logical_abs.parent() else {
                     return WorkspaceState::ExplicitFailed(format!("entry `{entry}` has no parent directory"));
                 };
-                let Some(file_name) = canonical_entry.file_name().and_then(|n| n.to_str()) else {
+                let Some(file_name) = logical_abs.file_name().and_then(|n| n.to_str()) else {
                     return WorkspaceState::ExplicitFailed(format!("entry `{entry}` has no valid file name"));
                 };
+                let canonical_target = canonicalize_best_effort(&logical_abs);
+                if path_in_ledger(logical_root, &canonical_target).filter(|p| !p.as_os_str().is_empty()).is_none() {
+                    return WorkspaceState::ExplicitFailed(format!("entry `{entry}` escapes root `{}`", logical_root.display()));
+                }
                 let dialect = match CoreDialect::of(file_name) {
                     Ok(dialect) => dialect,
                     Err(err) => return WorkspaceState::ExplicitFailed(err.to_string()),
                 };
-                WorkspaceState::Configured(LedgerTarget::new(parent.to_path_buf(), file_name.to_owned(), dialect))
+                WorkspaceState::Configured(LedgerTarget::new(logical_root.to_path_buf(), file_name.to_owned(), dialect))
             }
             (None, None) => WorkspaceState::Unconfigured,
         }
     }
+}
+
+fn resolve_explicit_pair(root: &Path, entry: &str) -> WorkspaceState {
+    let canonical_root = canonicalize_best_effort(root);
+    let entry_path = Path::new(entry);
+    let (logical_rel, logical_abs) = if entry_path.is_absolute() {
+        let logical_abs = canonicalize_parent_keep_leaf(entry_path);
+        let Some(rel) = path_in_ledger(&canonical_root, &logical_abs).filter(|p| !p.as_os_str().is_empty()) else {
+            return WorkspaceState::ExplicitFailed(format!("entry `{entry}` is outside root `{}`", canonical_root.display()));
+        };
+        (rel, logical_abs)
+    } else {
+        let Some(norm) = normalize_relative(entry_path).filter(|p| !p.as_os_str().is_empty()) else {
+            return WorkspaceState::ExplicitFailed(format!("entry path escapes root: {entry}"));
+        };
+        let joined = canonical_root.join(&norm);
+        (norm, joined)
+    };
+
+    let canonical_target = canonicalize_best_effort(&logical_abs);
+    if path_in_ledger(&canonical_root, &canonical_target)
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_none()
+    {
+        return WorkspaceState::ExplicitFailed(format!("entry `{entry}` is outside root `{}`", canonical_root.display()));
+    }
+    let logical_entry = slashed(&logical_rel);
+    let dialect = match CoreDialect::of(&logical_entry) {
+        Ok(dialect) => dialect,
+        Err(err) => return WorkspaceState::ExplicitFailed(err.to_string()),
+    };
+    WorkspaceState::Configured(LedgerTarget::new(canonical_root, logical_entry, dialect))
 }
 
 /// Convert a `zhang_core` dialect into a `zhang_syntax` dialect.
@@ -325,6 +364,16 @@ pub(crate) fn uri_to_path(uri: &Url) -> Option<PathBuf> {
 /// Safely encode an absolute local filesystem path into a `file://` URI.
 pub(crate) fn path_to_uri(path: &Path) -> Option<Url> {
     Url::from_file_path(path).ok()
+}
+
+/// Canonicalize the parent directory of `path` while preserving the leaf file name
+/// without dereferencing a symlink at the leaf itself.
+fn canonicalize_parent_keep_leaf(path: &Path) -> PathBuf {
+    let abs = make_absolute(path);
+    match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(leaf)) => canonicalize_best_effort(parent).join(leaf),
+        _ => canonicalize_best_effort(&abs),
+    }
 }
 
 /// Canonicalize `path` when it exists, or canonicalize its deepest existing ancestor
