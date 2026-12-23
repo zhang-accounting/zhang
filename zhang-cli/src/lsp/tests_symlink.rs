@@ -9,20 +9,19 @@ use lsp_types::{
     DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidSaveTextDocumentParams, FileChangeType, FileEvent, GotoDefinitionResponse, HoverContents,
     Position, Range, TextDocumentIdentifier,
 };
-use tempfile::TempDir;
 use zhang_core::data_source::DataSource;
 use zhang_core::data_type::Dialect as CoreDialect;
 use zhang_core::ledger::Ledger;
 
 use crate::lsp::diagnostics::SEMANTIC_SOURCE;
 use crate::lsp::overlay::OverlayDataSource;
-use crate::lsp::tests::{default_opts, MemoryClient};
+use crate::lsp::tests::{default_opts, CanonicalTempDir, MemoryClient};
 use crate::lsp::workspace::{path_to_uri, LedgerTarget, Workspace};
 use crate::lsp::ExitOutcome;
 
 #[test]
 fn root_internal_symlink_alias_shares_overlay_and_escaping_symlink_is_blocked() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let ledger_dir = dir.path().join("ledger");
     let data_dir = ledger_dir.join("data");
     let outside_dir = dir.path().join("outside");
@@ -71,7 +70,7 @@ fn root_internal_symlink_alias_shares_overlay_and_escaping_symlink_is_blocked() 
 
 #[test]
 fn wildcard_and_direct_symlink_include_deduplicates_transactions_balance_and_errors() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("mkdir data");
 
@@ -124,7 +123,7 @@ fn wildcard_and_direct_symlink_include_deduplicates_transactions_balance_and_err
 
 #[test]
 fn dual_uri_alias_buffers_keep_deterministic_owner_and_isolated_diagnostics() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("mkdir data");
 
@@ -185,7 +184,7 @@ fn dual_uri_alias_buffers_keep_deterministic_owner_and_isolated_diagnostics() {
 
 #[test]
 fn symlink_repoint_and_atomic_replace_refresh_uri_index_and_diagnostics() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let (a_path, b_path, alias_path, main_path) = (
         dir.path().join("a.zhang"),
         dir.path().join("b.zhang"),
@@ -263,7 +262,7 @@ fn symlink_repoint_and_atomic_replace_refresh_uri_index_and_diagnostics() {
 
 #[test]
 fn symlink_entry_keeps_identical_dialect_and_include_base_across_all_discovery_modes() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let ledger_dir = dir.path().join("ledger");
     let data_dir = ledger_dir.join("data");
     std::fs::create_dir_all(&data_dir).expect("mkdir data");
@@ -310,7 +309,7 @@ fn symlink_entry_keeps_identical_dialect_and_include_base_across_all_discovery_m
 
 #[test]
 fn multi_hop_symlink_chain_atomic_replace_refreshes_indirect_alias() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let (a_path, via_path, alias_path, main_path) = (
         dir.path().join("a.zhang"),
         dir.path().join("via.zhang"),
@@ -358,7 +357,7 @@ fn multi_hop_symlink_chain_atomic_replace_refreshes_indirect_alias() {
 
 #[test]
 fn definition_stays_consistent_with_last_successful_snapshot_on_failed_owner() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("mkdir data");
     let (real_path, alias_path, main_path) = (data_dir.join("real.zhang"), dir.path().join("alias.zhang"), dir.path().join("main.zhang"));
@@ -414,7 +413,7 @@ fn definition_stays_consistent_with_last_successful_snapshot_on_failed_owner() {
 
 #[test]
 fn repointing_via_symlink_to_broken_file_never_jumps_to_broken_lines() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let (a_path, b_path, via_path, main_path) = (
         dir.path().join("a.zhang"),
         dir.path().join("b.zhang"),
@@ -476,7 +475,7 @@ fn repointing_via_symlink_to_broken_file_never_jumps_to_broken_lines() {
 
 #[test]
 fn replacing_snapshot_target_file_with_symlink_returns_none_for_open_and_closed_target() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let (a_path, b_path, via_path, main_path) = (
         dir.path().join("a.zhang"),
         dir.path().join("b.zhang"),
@@ -541,7 +540,7 @@ fn replacing_snapshot_target_file_with_symlink_returns_none_for_open_and_closed_
 
 #[test]
 fn symlinked_parent_directory_entry_resolves_identical_relative_includes() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let root = dir.path().join("ledger");
     let nested = root.join("data/2024");
     std::fs::create_dir_all(&nested).expect("mkdir nested");

@@ -13,6 +13,8 @@ mod workspace;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_config;
 #[cfg(all(test, unix))]
 mod tests_symlink;
 

@@ -458,8 +458,9 @@ impl LoaderRunner {
     }
 }
 
-/// Derive file diagnostics when `Ledger::load_with_options` fails with a parse or UTF-8 error,
-/// ensuring unopened included files still surface actionable diagnostics to the client.
+/// Derive file diagnostics when `Ledger::load_with_options` fails: parse and UTF-8 errors map to
+/// their reported file (including unopened included files), while all other load failures fall back
+/// to a `LoadError` diagnostic anchored at line 0 of the entry file.
 fn failure_diagnostics(err: &ZhangError, target: &LedgerTarget, captured: &HashMap<String, Arc<str>>) -> SemanticFileDiagnostics {
     let mut out = SemanticFileDiagnostics::new();
     match err {

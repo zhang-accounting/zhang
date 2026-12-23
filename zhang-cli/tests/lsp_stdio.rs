@@ -4,7 +4,7 @@
 //! and strictly frames every byte of `stdout` as LSP `Content-Length` headers + JSON-RPC payloads.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -304,8 +304,25 @@ fn full_capabilities() -> Value {
     })
 }
 
-fn setup_zhang_fixture() -> (TempDir, Url, Url, String) {
-    let dir = TempDir::new().expect("tempdir");
+struct CanonicalTempDir {
+    _guard: TempDir,
+    root: PathBuf,
+}
+
+impl CanonicalTempDir {
+    fn new() -> Self {
+        let guard = TempDir::new().expect("tempdir");
+        let root = std::fs::canonicalize(guard.path()).unwrap_or_else(|_| guard.path().to_path_buf());
+        Self { _guard: guard, root }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn setup_zhang_fixture() -> (CanonicalTempDir, Url, Url, String) {
+    let dir = CanonicalTempDir::new();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("mkdir");
 
@@ -392,7 +409,7 @@ fn stdio_e2e_multi_file_zhang_ledger_with_full_capabilities() {
 
 #[test]
 fn stdio_e2e_multi_file_beancount_ledger_with_empty_capabilities() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let accounts_path = dir.path().join("accounts.bean");
     let main_path = dir.path().join("main.bean");
     let accounts_text = "1970-01-01 open Assets:Checking USD\n1970-01-01 open Expenses:Groceries\n";
@@ -438,7 +455,7 @@ fn stdio_e2e_multi_file_beancount_ledger_with_empty_capabilities() {
 
 #[test]
 fn stdio_e2e_standalone_file_without_main_entry() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let solo_path = dir.path().join("notes.zhang");
     let solo_text = concat!(
         "1970-01-01 open Assets:Wallet CNY\n",
@@ -503,7 +520,7 @@ fn stdio_e2e_exit_codes_do_not_hang_with_open_stdin() {
 
 #[test]
 fn stdio_e2e_default_read_mode_writes_zero_disk_cache_files() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let home_dir = dir.path().join("home");
     let xdg_dir = dir.path().join("xdg");
     let ledger_dir = dir.path().join("ledger");
@@ -553,7 +570,7 @@ fn stdio_e2e_default_read_mode_writes_zero_disk_cache_files() {
 
 #[test]
 fn stdio_e2e_wasi_plugin_stdout_isolation_and_env_guard() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let plugin_path = dir.path().join("noisy.wasm");
     let main_path = dir.path().join("main.zhang");
     // Real WASI processor plugin that writes directly to fd 1 (WASI stdout) via fd_write.
@@ -653,7 +670,7 @@ fn stdio_framer_rejects_truncated_headers_and_allows_clean_eof() {
 
 #[test]
 fn stdio_e2e_runaway_lua_plugin_exits_promptly_on_shutdown() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     std::fs::write(dir.path().join("spin.lua"), "while true do end\n").expect("write spin.lua");
     let main_path = dir.path().join("main.zhang");
     let main_text = concat!(

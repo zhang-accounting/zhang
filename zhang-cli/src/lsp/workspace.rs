@@ -149,7 +149,7 @@ impl Workspace {
     pub(crate) fn configure(&mut self, workspace_roots: Vec<PathBuf>, init_entry_file: Option<String>) {
         self.workspace_roots = workspace_roots.into_iter().map(|p| canonicalize_best_effort(&p)).collect();
         self.init_entry_file = init_entry_file;
-        self.state = self.discover_initial_state(self.init_entry_file.clone());
+        self.state = self.discover_initial_state();
         if let WorkspaceState::ExplicitFailed(reason) = &self.state {
             warn!("explicit ledger configuration rejected: {reason}");
         }
@@ -161,7 +161,7 @@ impl Workspace {
         let WorkspaceState::ExplicitFailed(prev_reason) = &self.state else {
             return ExplicitRetryOutcome::Unchanged;
         };
-        let next = self.discover_initial_state(self.init_entry_file.clone());
+        let next = self.discover_initial_state();
         match &next {
             WorkspaceState::ExplicitFailed(next_reason) if next_reason == prev_reason => ExplicitRetryOutcome::Unchanged,
             WorkspaceState::ExplicitFailed(next_reason) => {
@@ -294,14 +294,14 @@ impl Workspace {
         path_to_uri(&canonical_path)
     }
 
-    fn discover_initial_state(&self, init_entry_file: Option<String>) -> WorkspaceState {
+    fn discover_initial_state(&self) -> WorkspaceState {
         // Priority 1: CLI --root / --entry
         if self.cli_root.is_some() || self.cli_entry.is_some() {
             return self.resolve_explicit_state(self.cli_root.as_deref(), self.cli_entry.as_deref());
         }
 
         // Priority 2: initializationOptions.entryFile
-        if let Some(entry_file) = init_entry_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(entry_file) = self.init_entry_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let base = self.workspace_roots.first().map(PathBuf::as_path);
             return self.resolve_explicit_state(base, Some(entry_file));
         }

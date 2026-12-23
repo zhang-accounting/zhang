@@ -17,13 +17,13 @@ use lsp_types::request::{
     SemanticTokensFullRequest, Shutdown,
 };
 use lsp_types::{
-    CompletionParams, CompletionResponse, CompletionTextEdit, DiagnosticSeverity, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFormattingParams, DocumentRangeFormattingParams,
-    DocumentSymbolParams, DocumentSymbolResponse, FileChangeType, FileEvent, FoldingRangeKind, FoldingRangeParams, FormattingOptions, GotoDefinitionParams,
-    GotoDefinitionResponse, Hover, HoverContents, HoverParams, InitializeResult, InitializedParams, MarkupKind, MessageType, NumberOrString, Position,
-    PositionEncodingKind, PublishDiagnosticsParams, Range, SemanticTokensParams, SemanticTokensResult, ShowMessageParams, TextDocumentContentChangeEvent,
-    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit,
-    VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceFolder,
+    CompletionParams, CompletionResponse, CompletionTextEdit, DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFormattingParams, DocumentRangeFormattingParams, DocumentSymbolParams,
+    DocumentSymbolResponse, FileChangeType, FileEvent, FoldingRangeKind, FoldingRangeParams, FormattingOptions, GotoDefinitionParams, GotoDefinitionResponse,
+    Hover, HoverContents, HoverParams, InitializeResult, InitializedParams, MarkupKind, Position, PositionEncodingKind, PublishDiagnosticsParams, Range,
+    SemanticTokensParams, SemanticTokensResult, ShowMessageParams, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, VersionedTextDocumentIdentifier, WorkDoneProgressParams,
+    WorkspaceFolder,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -43,6 +43,25 @@ use crate::lsp::overlay::{OverlayDataSource, OverlayEntry, ReloadWorker};
 use crate::lsp::server::LspServer;
 use crate::lsp::workspace::{path_to_uri, LedgerTarget, Workspace};
 use crate::lsp::{ExitOutcome, LspError, LspOpts, LspPluginMode};
+
+/// `TempDir` wrapper whose `.path()` is canonicalized up front so macOS `/var` -> `/private/var`
+/// symlinks match the canonical URIs emitted by the LSP server for unopened files.
+pub(super) struct CanonicalTempDir {
+    _guard: TempDir,
+    root: PathBuf,
+}
+
+impl CanonicalTempDir {
+    pub(super) fn new() -> Self {
+        let guard = TempDir::new().expect("create tempdir");
+        let root = std::fs::canonicalize(guard.path()).unwrap_or_else(|_| guard.path().to_path_buf());
+        Self { _guard: guard, root }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.root
+    }
+}
 
 pub(super) struct MemoryClient {
     conn: Connection,
@@ -240,7 +259,7 @@ impl MemoryClient {
         panic!("timed out waiting for matching diagnostics; received: {:?}", seen);
     }
 
-    fn wait_show_message(&mut self, timeout: Duration) -> ShowMessageParams {
+    pub(super) fn wait_show_message(&mut self, timeout: Duration) -> ShowMessageParams {
         if let Some(params) = self.pending_show_messages.pop_front() {
             return params;
         }
@@ -414,7 +433,7 @@ fn percentiles(mut samples: Vec<f64>) -> (f64, f64, f64) {
 }
 
 struct CjkLedgerFixture {
-    dir: TempDir,
+    dir: CanonicalTempDir,
     main_uri: Url,
     accounts_uri: Url,
     main_text: String,
@@ -422,7 +441,7 @@ struct CjkLedgerFixture {
 }
 
 fn create_cjk_ledger_fixture() -> CjkLedgerFixture {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let sub_dir = dir.path().join("账本 目录");
     std::fs::create_dir_all(&sub_dir).expect("mkdir");
 
@@ -460,7 +479,7 @@ fn create_cjk_ledger_fixture() -> CjkLedgerFixture {
 
 #[test]
 fn initialize_capabilities_and_shutdown_lifecycle() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let mut client = MemoryClient::start(default_opts(None, None), Duration::from_millis(20));
     let init = client.initialize(Some(dir.path()), None);
 
@@ -737,7 +756,7 @@ fn range_formatting_enforces_strict_selection_boundaries() {
 
 #[test]
 fn diagnostics_invalidate_on_edit_and_clear_on_interleaved_two_file_failure() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let a_path = dir.path().join("a.zhang");
     let b_path = dir.path().join("b.zhang");
     let main_path = dir.path().join("main.zhang");
@@ -790,7 +809,7 @@ fn diagnostics_invalidate_on_edit_and_clear_on_interleaved_two_file_failure() {
 
 #[test]
 fn unopened_child_parse_failure_publishes_and_clears_diagnostics() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let child_path = dir.path().join("child.zhang");
     let main_path = dir.path().join("main.zhang");
     std::fs::write(&child_path, "INVALID CHILD LINE {{{{\n").expect("write broken child");
@@ -819,7 +838,7 @@ fn unopened_child_parse_failure_publishes_and_clears_diagnostics() {
 
 #[test]
 fn duplicate_unopened_accounts_preserve_distinct_related_info() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let text = "2024-01-01 * \"Shop\"\n  Expenses:MissingOne 10 CNY\n  Assets:MissingTwo -10 CNY\n";
     let main_path = dir.path().join("main.zhang");
     std::fs::write(&main_path, text).expect("write main");
@@ -845,7 +864,7 @@ fn duplicate_unopened_accounts_preserve_distinct_related_info() {
 
 #[test]
 fn bounded_pending_slot_under_slow_loader_drops_superseded_jobs() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let main_path = dir.path().join("main.zhang");
     let base = "1970-01-01 open Assets:Cash\n";
     std::fs::write(&main_path, base).expect("write main");
@@ -890,7 +909,7 @@ fn bounded_pending_slot_under_slow_loader_drops_superseded_jobs() {
 
 #[test]
 fn loader_disconnect_degrades_to_syntax_only_without_busy_spin() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let main_path = dir.path().join("main.zhang");
     let text = "1970-01-01 open Assets:Cash\n";
     std::fs::write(&main_path, text).expect("write main");
@@ -1054,8 +1073,8 @@ fn line_map_handles_lf_crlf_and_bare_cr_without_mid_crlf_positions() {
 
 #[test]
 fn explicit_config_failure_does_not_silently_switch_and_rejects_unknown_ext() {
-    let dir = TempDir::new().expect("tempdir");
-    let other_dir = TempDir::new().expect("other dir");
+    let dir = CanonicalTempDir::new();
+    let other_dir = CanonicalTempDir::new();
     std::fs::write(other_dir.path().join("main.zhang"), "1970-01-01 open Assets:Other\n").expect("write other");
     let other_uri = path_to_uri(&other_dir.path().join("main.zhang")).expect("other uri");
 
@@ -1084,7 +1103,7 @@ fn explicit_config_failure_does_not_silently_switch_and_rejects_unknown_ext() {
 
 #[test]
 fn bom_crlf_semantic_diagnostics_and_clearing_on_fix() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let broken =
         "\u{feff}1970-01-01 open Assets:Cash\r\n1970-01-01 open Expenses:Food\r\n2024-01-01 * \"Shop\"\r\n  Expenses:Food 10 CNY\r\n  Assets:Cash -5 CNY\r\n";
     let main_path = dir.path().join("main.zhang");
@@ -1145,7 +1164,7 @@ fn multiline_semantic_tokens_are_split_per_line_with_utf16_emoji() {
 
 #[test]
 fn malformed_uri_out_of_bounds_positions_and_errors_never_panic() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     std::fs::write(dir.path().join("main.zhang"), "1970-01-01 open Assets:Cash\n").expect("write main");
 
     let mut client = MemoryClient::start(default_opts(Some(dir.path().to_path_buf()), None), Duration::from_millis(20));
@@ -1187,7 +1206,7 @@ fn malformed_uri_out_of_bounds_positions_and_errors_never_panic() {
 
 #[test]
 fn entry_discovery_priority_and_standalone_fallback() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let sub = dir.path().join("books/2026");
     std::fs::create_dir_all(&sub).expect("mkdir");
     std::fs::write(dir.path().join("main.zhang"), "1970-01-01 open Assets:Cash\n").expect("write main");
@@ -1212,7 +1231,7 @@ fn entry_discovery_priority_and_standalone_fallback() {
     assert!(ws_upward.ensure_target_for_uri(&path_to_uri(&sub_file).expect("sub uri")));
     assert_eq!(ws_upward.target().expect("upward").entry, "main.zhang");
 
-    let solo_dir = TempDir::new().expect("solo dir");
+    let solo_dir = CanonicalTempDir::new();
     let solo_path = solo_dir.path().join("scratch.bean");
     std::fs::write(&solo_path, "1970-01-01 open Assets:Solo\n").expect("write solo");
     let mut ws_solo = Workspace::new(None, None);
@@ -1223,7 +1242,7 @@ fn entry_discovery_priority_and_standalone_fallback() {
 
 #[test]
 fn overlay_data_source_supports_wildcard_include_and_is_read_only() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("mkdir");
     std::fs::write(dir.path().join("main.zhang"), "include \"data/*.zhang\"\n").expect("write main");
@@ -1272,7 +1291,7 @@ fn cli_opts_amount_column_clamping_and_plugin_modes() {
 
 #[test]
 fn hover_covers_commodity_directive_and_option_markdown() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let text = concat!(
         "option \"operating_currency\" \"CNY\"\n",
         "1970-01-01 commodity USD\n",
@@ -1341,7 +1360,7 @@ fn ten_thousand_line_incremental_latency_benchmark() {
     let line_count = source.lines().count();
     assert!(line_count >= 10_000, "expected >= 10,000 lines, got {}", line_count);
 
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let main_path = dir.path().join("main.zhang");
     std::fs::write(&main_path, &source).expect("write 10k ledger");
     let main_uri = path_to_uri(&main_path).expect("uri");
@@ -1377,7 +1396,7 @@ fn ten_thousand_line_incremental_latency_benchmark() {
 /// Multi-file incremental latency benchmark verifying cached URI index avoids per-keystroke disk overhead.
 #[test]
 fn multi_file_incremental_latency_benchmark() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let data_dir = dir.path().join("months");
     std::fs::create_dir_all(&data_dir).expect("mkdir months");
 
@@ -1432,7 +1451,7 @@ fn multi_file_incremental_latency_benchmark() {
 
 #[test]
 fn shutdown_response_suppresses_late_background_diagnostics_until_exit() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let text = "1970-01-01 open Assets:Cash\n1970-01-01 open Expenses:Food\n2024-01-01 * \"Bad\"\n  Expenses:Food 10 CNY\n  Assets:Cash -2 CNY\n";
     let main_path = dir.path().join("main.zhang");
     std::fs::write(&main_path, text).expect("write main");
@@ -1502,7 +1521,7 @@ fn bare_cr_document_aligns_incremental_edits_symbols_formatting_and_diagnostics(
 
 #[test]
 fn capability_negotiation_respects_hover_format_order_and_related_info_fallback() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let text = concat!(
         "1970-01-01 open Assets:Known CNY\n",
         "2024-01-01 * \"Shop\"\n",
@@ -1547,7 +1566,7 @@ fn capability_negotiation_respects_hover_format_order_and_related_info_fallback(
 
 #[test]
 fn overlay_get_returns_exact_raw_wasm_bytes_containing_bare_cr() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     // Valid 42-byte Wasm module whose bytes are also valid UTF-8 and contain a bare 0x0D (section length) at index 20.
     let wasm_bytes: &[u8] = &[
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x0d, 0x01, 0x09, 0x70, 0x72,
@@ -1566,7 +1585,7 @@ fn overlay_get_returns_exact_raw_wasm_bytes_containing_bare_cr() {
 
 #[test]
 fn duplicate_missing_includes_report_both_locations_and_clear_on_creation() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let (a_path, b_path, missing_path, main_path) = (
         dir.path().join("a.zhang"),
         dir.path().join("b.zhang"),
@@ -1597,7 +1616,7 @@ fn duplicate_missing_includes_report_both_locations_and_clear_on_creation() {
 
 #[test]
 fn bare_cr_backend_load_updates_hover_definition_and_semantic_diagnostics() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = CanonicalTempDir::new();
     let accounts_path = dir.path().join("accounts.zhang");
     let main_path = dir.path().join("main.zhang");
     // Unopened disk file and opened main file both use classic bare-CR line endings.
@@ -1646,362 +1665,4 @@ fn long_cjk_line_with_many_tags_semantic_tokens_stay_linear() {
         elapsed_ms,
         limit_ms
     );
-}
-
-struct LoadFailureCase {
-    label: &'static str,
-    extra_file: Option<(&'static str, &'static [u8])>,
-    extra_dir: Option<&'static str>,
-    bad_directive: &'static str,
-    expected_msg_part: &'static str,
-}
-
-fn assert_load_failure_case(case: LoadFailureCase) {
-    let base_body = concat!(
-        "1970-01-01 open Assets:Cash CNY\n",
-        "1970-01-01 open Expenses:Food\n",
-        "2024-01-01 * \"Shop\"\n  Expenses:Food 10 CNY\n  Assets:Cash -5 CNY\n",
-    );
-    let dir = TempDir::new().expect("tempdir");
-    if let Some((name, bytes)) = case.extra_file {
-        std::fs::write(dir.path().join(name), bytes).expect("write fixture file");
-    }
-    if let Some(sub) = case.extra_dir {
-        std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir subdir");
-    }
-    let main_path = dir.path().join("main.zhang");
-    let broken_text = format!("option \"features.plugin\" \"true\"\n{}{base_body}", case.bad_directive);
-    std::fs::write(&main_path, &broken_text).expect("write main");
-    let main_uri = path_to_uri(&main_path).expect("main uri");
-
-    let mut opts = default_opts(Some(dir.path().to_path_buf()), None);
-    opts.plugins = LspPluginMode::Read;
-    let mut client = MemoryClient::start(opts, Duration::from_millis(20));
-    client.initialize(Some(dir.path()), None);
-
-    // Cold start (before didOpen) must surface the load failure at line 0 of the entry file instead of silent empty diagnostics.
-    let cold = client.wait_diagnostics(Duration::from_secs(5), |p| {
-        p.uri == main_uri
-            && p.diagnostics
-                .iter()
-                .any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE) && d.severity == Some(DiagnosticSeverity::ERROR))
-    });
-    let cold_err = cold
-        .diagnostics
-        .iter()
-        .find(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE))
-        .expect("cold load error");
-    assert_eq!(
-        cold_err.code,
-        Some(NumberOrString::String("LoadError".to_owned())),
-        "{}: {:?}",
-        case.label,
-        cold_err
-    );
-    assert_eq!(
-        cold_err.range,
-        Range::new(Position::new(0, 0), Position::new(0, 0)),
-        "{}: {:?}",
-        case.label,
-        cold_err
-    );
-    assert!(
-        cold_err.message.contains(case.expected_msg_part),
-        "{} message must name `{}`: {:?}",
-        case.label,
-        case.expected_msg_part,
-        cold_err
-    );
-
-    // Opening the file and deleting the broken directive must clear LoadError and restore real accounting errors.
-    client.open_doc(&main_uri, "zhang", 1, &broken_text);
-    let open_err = client.wait_diagnostics(Duration::from_secs(5), |p| {
-        p.uri == main_uri && p.version == Some(1) && p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
-    });
-    assert!(!open_err.diagnostics.is_empty(), "{} open error must not be empty", case.label);
-
-    client.change_range(&main_uri, 2, Range::new(Position::new(1, 0), Position::new(2, 0)), "");
-    let recovered = client.wait_diagnostics(Duration::from_secs(5), |p| {
-        p.uri == main_uri && p.version == Some(2) && p.diagnostics.iter().any(|d| d.message == "Transaction is Unbalanced")
-    });
-    assert!(
-        !recovered
-            .diagnostics
-            .iter()
-            .any(|d| d.code == Some(NumberOrString::String("LoadError".to_owned()))),
-        "{} LoadError must clear after fix: {:?}",
-        case.label,
-        recovered
-    );
-    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
-}
-
-#[test]
-fn load_failures_publish_entry_diagnostics_and_recover_on_fix() {
-    let cases = [
-        LoadFailureCase {
-            label: "missing_plugin",
-            extra_file: None,
-            extra_dir: None,
-            bad_directive: "plugin \"missing.lua\"\n",
-            expected_msg_part: "missing.lua",
-        },
-        LoadFailureCase {
-            label: "lua_syntax_error",
-            extra_file: Some(("broken.lua", b"function (\n")),
-            extra_dir: None,
-            bad_directive: "plugin \"broken.lua\"\n",
-            expected_msg_part: "broken.lua",
-        },
-        LoadFailureCase {
-            label: "corrupt_wasm",
-            extra_file: Some(("corrupt.wasm", b"not-valid-wasm-bytes")),
-            extra_dir: None,
-            bad_directive: "plugin \"corrupt.wasm\"\n",
-            expected_msg_part: "corrupt.wasm",
-        },
-        LoadFailureCase {
-            label: "uncached_remote_plugin",
-            extra_file: None,
-            extra_dir: None,
-            bad_directive: "plugin \"https://example.invalid/uncached.wasm\"\n",
-            expected_msg_part: "https://example.invalid/uncached.wasm",
-        },
-        LoadFailureCase {
-            label: "include_directory",
-            extra_file: None,
-            extra_dir: Some("subdir"),
-            bad_directive: "include \"subdir\"\n",
-            expected_msg_part: "subdir",
-        },
-    ];
-    for case in cases {
-        assert_load_failure_case(case);
-    }
-}
-
-#[test]
-fn explicit_nonexistent_config_emits_show_message_and_visible_feedback() {
-    let existing = TempDir::new().expect("tempdir");
-    let missing_root = existing.path().join("no_such_root");
-    let sample_file = existing.path().join("sample.zhang");
-    let sample_text = "1970-01-01 open Assets:Cash CNY\n";
-    std::fs::write(&sample_file, sample_text).expect("write sample");
-    let sample_uri = path_to_uri(&sample_file).expect("sample uri");
-
-    // 1. Explicit non-existent --root emits window/showMessage WARNING and surfaces a ConfigError diagnostic on open.
-    let mut client = MemoryClient::start(default_opts(Some(missing_root.clone()), None), Duration::from_millis(20));
-    client.initialize(None, None);
-    let notice = client.wait_show_message(Duration::from_secs(3));
-    assert_eq!(notice.typ, MessageType::WARNING);
-    assert!(notice.message.contains("does not exist"), "unexpected message: {:?}", notice);
-    client.open_doc(&sample_uri, "zhang", 1, sample_text);
-    let diag = client.wait_diagnostics(Duration::from_secs(3), |p| {
-        p.uri == sample_uri && p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("ConfigError".to_owned())))
-    });
-    assert!(!diag.diagnostics.is_empty());
-    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
-
-    // 2. Explicit non-existent --entry under existing --root emits window/showMessage WARNING.
-    let mut client = MemoryClient::start(
-        default_opts(Some(existing.path().to_path_buf()), Some("missing.zhang".to_owned())),
-        Duration::from_millis(20),
-    );
-    client.initialize(None, None);
-    let notice = client.wait_show_message(Duration::from_secs(3));
-    assert_eq!(notice.typ, MessageType::WARNING);
-    assert!(notice.message.contains("missing.zhang"), "unexpected message: {:?}", notice);
-    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
-
-    // 3. Explicit non-existent initializationOptions.entryFile emits window/showMessage WARNING.
-    let mut client = MemoryClient::start(default_opts(None, None), Duration::from_millis(20));
-    client.initialize(Some(existing.path()), Some(json!({ "entryFile": "absent.zhang" })));
-    let notice = client.wait_show_message(Duration::from_secs(3));
-    assert_eq!(notice.typ, MessageType::WARNING);
-    assert!(notice.message.contains("absent.zhang"), "unexpected message: {:?}", notice);
-    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
-}
-
-#[test]
-fn explicit_failed_recovers_automatically_when_entry_is_created() {
-    let valid_entry =
-        "1970-01-01 open Assets:Recovered CNY\n1970-01-01 open Expenses:Food\n2024-01-01 * \"Tea\"\n  Expenses:Food 5 CNY\n  Assets:Recovered -5 CNY\n";
-    for trigger in ["didSave", "didChangeWatchedFiles", "didOpen"] {
-        let dir = TempDir::new().expect("tempdir");
-        let entry_path = dir.path().join("late.zhang");
-        let entry_uri = path_to_uri(&entry_path).expect("entry uri");
-        let other_path = dir.path().join("other.zhang");
-        std::fs::write(&other_path, "1970-01-01 open Assets:Other CNY\n").expect("write other");
-        let other_uri = path_to_uri(&other_path).expect("other uri");
-
-        let mut client = MemoryClient::start(default_opts(None, None), Duration::from_millis(20));
-        client.initialize(Some(dir.path()), Some(json!({ "entryFile": "late.zhang" })));
-        let notice = client.wait_show_message(Duration::from_secs(3));
-        assert_eq!(notice.typ, MessageType::WARNING, "trigger {} expected warning", trigger);
-
-        // Open a buffer before entry exists -> receives ConfigError warning diagnostic.
-        let tracked_uri = if trigger == "didSave" { &entry_uri } else { &other_uri };
-        let tracked_text = if trigger == "didSave" {
-            valid_entry
-        } else {
-            "1970-01-01 open Assets:Other CNY\n"
-        };
-        client.open_doc(tracked_uri, "zhang", 1, tracked_text);
-        let cfg_diag = client.wait_diagnostics(Duration::from_secs(3), |p| {
-            p.uri == *tracked_uri && p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("ConfigError".to_owned())))
-        });
-        assert!(!cfg_diag.diagnostics.is_empty());
-
-        // Create the configured entry file on disk and trigger recovery.
-        std::fs::write(&entry_path, valid_entry).expect("create late.zhang");
-        match trigger {
-            "didSave" => client.notify::<DidSaveTextDocument>(DidSaveTextDocumentParams {
-                text_document: TextDocumentIdentifier { uri: entry_uri.clone() },
-                text: None,
-            }),
-            "didChangeWatchedFiles" => client.notify::<DidChangeWatchedFiles>(DidChangeWatchedFilesParams {
-                changes: vec![FileEvent {
-                    uri: entry_uri.clone(),
-                    typ: FileChangeType::CREATED,
-                }],
-            }),
-            _ => client.open_doc(&entry_uri, "zhang", 1, valid_entry),
-        }
-
-        let cleared = client.wait_diagnostics(Duration::from_secs(5), |p| {
-            p.uri == *tracked_uri && !p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("ConfigError".to_owned())))
-        });
-        assert!(cleared.diagnostics.is_empty(), "trigger {} must clear ConfigError: {:?}", trigger, cleared);
-
-        if trigger == "didChangeWatchedFiles" {
-            client.open_doc(&entry_uri, "zhang", 1, valid_entry);
-        }
-        let _ = client.wait_hover_matching(&entry_uri, Position::new(4, 5), |s| s.contains("Assets:Recovered"));
-        assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
-    }
-}
-
-#[test]
-fn explicit_failed_refreshes_changed_error_message_before_full_recovery() {
-    let valid_entry =
-        "1970-01-01 open Assets:Recovered CNY\n1970-01-01 open Expenses:Food\n2024-01-01 * \"Tea\"\n  Expenses:Food 5 CNY\n  Assets:Recovered -5 CNY\n";
-    let base = TempDir::new().expect("tempdir");
-    let late_root = base.path().join("late_root");
-    let late_entry = late_root.join("book.zhang");
-    let note_path = base.path().join("note.zhang");
-    let note_text = "1970-01-01 open Assets:Note CNY\n";
-    std::fs::write(&note_path, note_text).expect("write note");
-    let (note_uri, root_uri, entry_uri) = (
-        path_to_uri(&note_path).expect("note uri"),
-        path_to_uri(&late_root).expect("root uri"),
-        path_to_uri(&late_entry).expect("entry uri"),
-    );
-
-    let mut client = MemoryClient::start(default_opts(Some(late_root.clone()), Some("book.zhang".to_owned())), Duration::from_millis(20));
-    client.initialize(None, None);
-    let _ = client.wait_show_message(Duration::from_secs(3));
-    client.open_doc(&note_uri, "zhang", 1, note_text);
-    let root_err = client.wait_diagnostics(Duration::from_secs(3), |p| {
-        p.uri == note_uri && p.diagnostics.iter().any(|d| d.message.contains("explicit root"))
-    });
-    assert!(root_err.diagnostics.iter().any(|d| d.message.contains("explicit root")));
-
-    // Create --root while --entry is still missing -> ConfigError immediately updates from root error to entry error.
-    std::fs::create_dir_all(&late_root).expect("create late_root");
-    client.notify::<DidChangeWatchedFiles>(DidChangeWatchedFilesParams {
-        changes: vec![FileEvent {
-            uri: root_uri,
-            typ: FileChangeType::CREATED,
-        }],
-    });
-    let entry_err = client.wait_diagnostics(Duration::from_secs(3), |p| {
-        p.uri == note_uri && p.diagnostics.iter().any(|d| d.message.contains("explicit entry `book.zhang`"))
-    });
-    assert!(entry_err.diagnostics.iter().any(|d| d.message.contains("book.zhang")));
-
-    // Now create --entry -> ConfigError clears and the ledger loads cleanly.
-    std::fs::write(&late_entry, valid_entry).expect("create book.zhang");
-    client.notify::<DidChangeWatchedFiles>(DidChangeWatchedFilesParams {
-        changes: vec![FileEvent {
-            uri: entry_uri.clone(),
-            typ: FileChangeType::CREATED,
-        }],
-    });
-    let cleared = client.wait_diagnostics(Duration::from_secs(5), |p| p.uri == note_uri && p.diagnostics.is_empty());
-    assert!(cleared.diagnostics.is_empty());
-    client.open_doc(&entry_uri, "zhang", 1, valid_entry);
-    let _ = client.wait_hover_matching(&entry_uri, Position::new(4, 5), |s| s.contains("Assets:Recovered"));
-    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
-}
-
-#[test]
-fn load_errors_anchor_consistently_at_entry_line_zero_without_blaming_healthy_plugins() {
-    let healthy_lua = "return { name = \"healthy\", version = \"0.1.0\", types = { \"Router\" } }\n";
-
-    // 1. Same file has healthy `plugin "x.lua"` (line 1) plus missing plugins with slashes, spaces, or `" is "`:
-    //    all unstructured LoadErrors anchor consistently at entry line 0 with readable messages and never blame line 1.
-    for missing_plugin in ["sub/x.lua", "my x.lua", "a is b.lua"] {
-        let dir1 = TempDir::new().expect("tempdir");
-        std::fs::write(dir1.path().join("x.lua"), healthy_lua).expect("write x.lua");
-        let main1 = dir1.path().join("main.zhang");
-        let text1 = format!("option \"features.plugin\" \"true\"\nplugin \"x.lua\"\nplugin \"{missing_plugin}\"\n1970-01-01 open Assets:Cash CNY\n");
-        std::fs::write(&main1, &text1).expect("write main1");
-        let main1_uri = path_to_uri(&main1).expect("main1 uri");
-
-        let mut opts1 = default_opts(Some(dir1.path().to_path_buf()), None);
-        opts1.plugins = LspPluginMode::Read;
-        let mut client1 = MemoryClient::start(opts1, Duration::from_millis(20));
-        client1.initialize(Some(dir1.path()), None);
-        let diag1 = client1.wait_diagnostics(Duration::from_secs(5), |p| {
-            p.uri == main1_uri && p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
-        });
-        let err1 = diag1
-            .diagnostics
-            .iter()
-            .find(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
-            .expect("LoadError for missing plugin");
-        assert_eq!(
-            err1.range,
-            Range::new(Position::new(0, 0), Position::new(0, 0)),
-            "missing `{}` must anchor cleanly at entry line 0, got: {:?}",
-            missing_plugin,
-            err1
-        );
-        assert!(err1.message.contains(missing_plugin), "message must name `{}`: {:?}", missing_plugin, err1);
-        assert_eq!(client1.shutdown(), ExitOutcome::CleanAfterExit);
-    }
-
-    // 2. Entry has healthy `plugin "x.lua"` (line 1) and `include "child.zhang"` (line 2),
-    //    while child.zhang references missing plugins: anchors cleanly at entry line 0 without blaming line 1.
-    for child_missing in ["missing.lua", "my x.lua"] {
-        let dir2 = TempDir::new().expect("tempdir");
-        std::fs::write(dir2.path().join("x.lua"), healthy_lua).expect("write x.lua");
-        std::fs::write(dir2.path().join("child.zhang"), format!("plugin \"{child_missing}\"\n")).expect("write child");
-        let main2 = dir2.path().join("main.zhang");
-        let text2 = "option \"features.plugin\" \"true\"\nplugin \"x.lua\"\ninclude \"child.zhang\"\n1970-01-01 open Assets:Cash CNY\n";
-        std::fs::write(&main2, text2).expect("write main2");
-        let main2_uri = path_to_uri(&main2).expect("main2 uri");
-
-        let mut opts2 = default_opts(Some(dir2.path().to_path_buf()), None);
-        opts2.plugins = LspPluginMode::Read;
-        let mut client2 = MemoryClient::start(opts2, Duration::from_millis(20));
-        client2.initialize(Some(dir2.path()), None);
-        let diag2 = client2.wait_diagnostics(Duration::from_secs(5), |p| {
-            p.uri == main2_uri && p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
-        });
-        let err2 = diag2
-            .diagnostics
-            .iter()
-            .find(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
-            .expect("LoadError for child missing plugin");
-        assert_eq!(
-            err2.range,
-            Range::new(Position::new(0, 0), Position::new(0, 0)),
-            "child `{}` must anchor cleanly at entry line 0: {:?}",
-            child_missing,
-            err2
-        );
-        assert!(err2.message.contains(child_missing), "message must name `{}`: {:?}", child_missing, err2);
-        assert_eq!(client2.shutdown(), ExitOutcome::CleanAfterExit);
-    }
 }

@@ -172,6 +172,11 @@ impl UriIndex {
         self.key_to_uris.get(key).map_or(&[], Vec::as_slice)
     }
 
+    /// Monotonic open/edit sequence number for deterministic ordering across open documents.
+    fn seq_for(&self, uri: &Url) -> u64 {
+        self.uri_seq.get(uri).copied().unwrap_or(u64::MAX)
+    }
+
     /// Deterministically select the most recently opened or edited URI mapped to `key`.
     fn owner_for_key(&self, key: &str) -> Option<&Url> {
         self.key_to_uris.get(key)?.iter().max_by_key(|uri| self.uri_seq.get(*uri).copied().unwrap_or(0))
@@ -556,7 +561,12 @@ impl LspServer {
                 Ok(false)
             }
             ExplicitRetryOutcome::Recovered => {
-                let open_uris: Vec<Url> = self.documents.keys().cloned().collect();
+                let mut open_uris: Vec<Url> = self.documents.keys().cloned().collect();
+                open_uris.sort_by(|a, b| {
+                    let key_a = entry_recovery_priority(a, self.uri_index.seq_for(a));
+                    let key_b = entry_recovery_priority(b, self.uri_index.seq_for(b));
+                    key_a.cmp(&key_b)
+                });
                 if self.workspace.target().is_none() {
                     for uri in &open_uris {
                         if self.workspace.ensure_target_for_uri(uri) {
@@ -944,6 +954,21 @@ fn wait_for_initialize(connection: &Connection) -> Result<Option<(Option<Request
 
 fn texts_equal(a: &Arc<str>, b: &Arc<str>) -> bool {
     Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
+}
+
+/// Deterministic ordering when choosing an entry among already-open buffers after `--root` recovery:
+/// prefer `main.{zhang,bean,beancount,bc}` (shallower paths first), then earliest open sequence.
+fn entry_recovery_priority(uri: &Url, seq: u64) -> (u8, usize, u64, &str) {
+    let path = uri_to_path(uri);
+    let main_rank = match path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        Some("main.zhang") => 0,
+        Some("main.bean") => 1,
+        Some("main.beancount") => 2,
+        Some("main.bc") => 3,
+        _ => 4,
+    };
+    let depth = path.as_ref().map_or(usize::MAX, |p| p.components().count());
+    (main_rank, depth, seq, uri.as_str())
 }
 
 fn buffer_matches_analyzed(open_uri: &Url, doc: &OpenDocument, analyzed: &OverlayEntry) -> bool {
