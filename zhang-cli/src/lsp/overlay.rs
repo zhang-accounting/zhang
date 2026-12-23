@@ -542,37 +542,48 @@ fn locate_load_error_range(entry_text: Option<&Arc<str>>, message: &str) -> Rang
         return Range::new(Position::new(0, 0), Position::new(0, 0));
     };
     let normalized = normalize_bare_cr(text);
-    let mut plugin_lines: Vec<(usize, &str)> = Vec::new();
-    let mut include_lines: Vec<(usize, &str)> = Vec::new();
-
     for (idx, raw_line) in normalized.split('\n').enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim_start_matches('\u{feff}').trim_start();
-        let is_plugin = is_directive_keyword(trimmed, "plugin");
-        let is_include = is_directive_keyword(trimmed, "include");
-        if !is_plugin && !is_include {
+        if !is_directive_keyword(trimmed, "plugin") && !is_directive_keyword(trimmed, "include") {
             continue;
         }
         if let Some(arg) = first_quoted_arg(trimmed).filter(|s| !s.is_empty()) {
-            if message.contains(arg) {
+            if message_mentions_exact_path(message, arg) {
                 return line_full_range(idx, line);
             }
         }
-        if is_plugin {
-            plugin_lines.push((idx, line));
-        } else {
-            include_lines.push((idx, line));
-        }
-    }
-
-    let lower = message.to_ascii_lowercase();
-    if plugin_lines.len() == 1 && (lower.contains("plugin") || lower.contains("lua") || lower.contains("wasm")) {
-        return line_full_range(plugin_lines[0].0, plugin_lines[0].1);
-    }
-    if include_lines.len() == 1 && (lower.contains("cannot read") || lower.contains("directory") || lower.contains("include")) {
-        return line_full_range(include_lines[0].0, include_lines[0].1);
     }
     Range::new(Position::new(0, 0), Position::new(0, 0))
+}
+
+fn message_mentions_exact_path(message: &str, candidate: &str) -> bool {
+    let mut offset = 0;
+    while let Some(rel) = message[offset..].find(candidate) {
+        let start = offset + rel;
+        let end = start + candidate.len();
+        let prev = message[..start].chars().next_back();
+        let next = message[end..].chars().next();
+        if is_left_path_boundary(prev) && is_right_path_boundary(next) {
+            return true;
+        }
+        offset = start + candidate.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn is_left_path_boundary(ch: Option<char>) -> bool {
+    match ch {
+        None => true,
+        Some(c) => c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '`' | ',' | ';'),
+    }
+}
+
+fn is_right_path_boundary(ch: Option<char>) -> bool {
+    match ch {
+        None => true,
+        Some(c) => c.is_whitespace() || matches!(c, ':' | ')' | ']' | '}' | '"' | '\'' | '`' | ',' | ';'),
+    }
 }
 
 fn is_directive_keyword(trimmed: &str, keyword: &str) -> bool {

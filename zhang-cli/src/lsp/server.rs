@@ -443,6 +443,7 @@ impl LspServer {
 
     fn on_did_open(&mut self, params: DidOpenTextDocumentParams) -> Result<(), LspError> {
         let uri = params.text_document.uri;
+        let recovered = self.recover_explicit_config()?;
         let discovered = self.workspace.ensure_target_for_uri(&uri);
         if discovered {
             self.uri_index.rebuild(&self.workspace, self.documents.keys());
@@ -460,8 +461,8 @@ impl LspServer {
         // Open starts with immediate syntax diagnostics; semantic diagnostics arrive from the matching reload generation.
         self.diagnostics.semantic.remove(&uri);
         self.publish_for_uri(&uri)?;
-        if discovered || self.uri_index.key_for(&uri).is_some() {
-            self.schedule_reload(discovered);
+        if self.workspace.target().is_some() && (recovered || discovered || self.uri_index.key_for(&uri).is_some()) {
+            self.schedule_reload(recovered || discovered);
         }
         Ok(())
     }
@@ -483,6 +484,7 @@ impl LspServer {
 
     fn on_did_save(&mut self, params: DidSaveTextDocumentParams) -> Result<(), LspError> {
         let uri = params.text_document.uri;
+        let _ = self.recover_explicit_config()?;
         let mut published_uri = None;
         if let (Some(text), Some(doc)) = (params.text, self.documents.get_mut(&uri)) {
             let version = doc.version;
@@ -527,12 +529,39 @@ impl LspServer {
     }
 
     fn on_did_change_watched_files(&mut self, params: DidChangeWatchedFilesParams) -> Result<(), LspError> {
-        if params.changes.is_empty() || self.workspace.target().is_none() {
+        if params.changes.is_empty() {
             return Ok(());
         }
-        self.refresh_all_open_uris(None)?;
-        self.schedule_reload(false);
+        let recovered = self.recover_explicit_config()?;
+        if self.workspace.target().is_none() {
+            return Ok(());
+        }
+        if !recovered {
+            self.refresh_all_open_uris(None)?;
+        }
+        self.schedule_reload(recovered);
         Ok(())
+    }
+
+    /// Re-probe a failed explicit configuration (e.g. after the configured root/entry is created),
+    /// clearing stale `ConfigError` diagnostics across open documents and rebuilding URI mappings.
+    fn recover_explicit_config(&mut self) -> Result<bool, LspError> {
+        if !self.workspace.retry_explicit_config() {
+            return Ok(false);
+        }
+        let open_uris: Vec<Url> = self.documents.keys().cloned().collect();
+        if self.workspace.target().is_none() {
+            for uri in &open_uris {
+                if self.workspace.ensure_target_for_uri(uri) {
+                    break;
+                }
+            }
+        }
+        for uri in &open_uris {
+            let _ = self.refresh_open_uri_mapping(uri);
+            self.publish_for_uri(uri)?;
+        }
+        Ok(true)
     }
 
     /// Re-resolve every open document's canonical mapping so multi-hop symlink edits or atomic

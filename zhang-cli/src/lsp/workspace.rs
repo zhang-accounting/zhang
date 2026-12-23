@@ -117,6 +117,7 @@ enum WorkspaceState {
 pub(crate) struct Workspace {
     cli_root: Option<PathBuf>,
     cli_entry: Option<String>,
+    init_entry_file: Option<String>,
     workspace_roots: Vec<PathBuf>,
     state: WorkspaceState,
 }
@@ -127,6 +128,7 @@ impl Workspace {
         Self {
             cli_root,
             cli_entry,
+            init_entry_file: None,
             workspace_roots: Vec::new(),
             state: WorkspaceState::Unconfigured,
         }
@@ -135,10 +137,25 @@ impl Workspace {
     /// Apply LSP `initialize` workspace roots and optional `initializationOptions.entryFile`.
     pub(crate) fn configure(&mut self, workspace_roots: Vec<PathBuf>, init_entry_file: Option<String>) {
         self.workspace_roots = workspace_roots.into_iter().map(|p| canonicalize_best_effort(&p)).collect();
-        self.state = self.discover_initial_state(init_entry_file);
+        self.init_entry_file = init_entry_file;
+        self.state = self.discover_initial_state(self.init_entry_file.clone());
         if let WorkspaceState::ExplicitFailed(reason) = &self.state {
             warn!("explicit ledger configuration rejected: {reason}");
         }
+    }
+
+    /// Re-probe explicit `--root` / `--entry` / `initializationOptions.entryFile` configuration
+    /// when currently in `ExplicitFailed` (e.g. a configured file or directory was just created).
+    ///
+    /// Returns `true` when the workspace transitions out of `ExplicitFailed`.
+    pub(crate) fn retry_explicit_config(&mut self) -> bool {
+        if !matches!(self.state, WorkspaceState::ExplicitFailed(_)) {
+            return false;
+        }
+        let next = self.discover_initial_state(self.init_entry_file.clone());
+        let recovered = !matches!(next, WorkspaceState::ExplicitFailed(_));
+        self.state = next;
+        recovered
     }
 
     /// Active ledger target, if discovered.
