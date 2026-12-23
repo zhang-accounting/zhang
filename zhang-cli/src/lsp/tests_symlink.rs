@@ -475,6 +475,71 @@ fn repointing_via_symlink_to_broken_file_never_jumps_to_broken_lines() {
 }
 
 #[test]
+fn replacing_snapshot_target_file_with_symlink_returns_none_for_open_and_closed_target() {
+    let dir = TempDir::new().expect("tempdir");
+    let (a_path, b_path, via_path, main_path) = (
+        dir.path().join("a.zhang"),
+        dir.path().join("b.zhang"),
+        dir.path().join("via.zhang"),
+        dir.path().join("main.zhang"),
+    );
+    std::fs::write(&a_path, "1970-01-01 open Assets:Cash CNY\n").expect("write a");
+    let broken_b = "INVALID SYNTAX LINE ZERO {{{{\n";
+    std::fs::write(&b_path, broken_b).expect("write broken b");
+    std::os::unix::fs::symlink(&a_path, &via_path).expect("via -> a");
+    let main_text = "include \"via.zhang\"\n1970-01-01 open Expenses:Food\n2024-01-01 * \"Use\"\n  Expenses:Food 5 CNY\n  Assets:Cash -5 CNY\n";
+    std::fs::write(&main_path, main_text).expect("write main");
+
+    let (a_uri, b_uri, main_uri) = (
+        path_to_uri(&a_path).expect("a uri"),
+        path_to_uri(&b_path).expect("b uri"),
+        path_to_uri(&main_path).expect("main uri"),
+    );
+    let mut client = MemoryClient::start(default_opts(Some(dir.path().to_path_buf()), None), Duration::from_millis(20));
+    client.initialize(Some(dir.path()), None);
+    // Open only main so the initial snapshot captures A from disk (A and B both closed).
+    client.open_doc(&main_uri, "zhang", 1, main_text);
+    let _ = client.wait_hover_matching(&main_uri, Position::new(4, 5), |s| s.contains("Assets:Cash"));
+
+    // Keep via -> a intact, atomically replace regular file A with symlink a -> b, and reload.
+    let tmp_link = dir.path().join("a.tmp.link");
+    std::os::unix::fs::symlink(&b_path, &tmp_link).expect("tmp link -> b");
+    std::fs::rename(&tmp_link, &a_path).expect("atomic replace a with symlink -> b");
+    client.notify::<DidChangeWatchedFiles>(DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: a_uri,
+            typ: FileChangeType::CHANGED,
+        }],
+    });
+    // Wait deterministically for the failed background reload to publish broken B's parse error.
+    let fail_diag = client.wait_diagnostics(Duration::from_secs(5), |p| p.uri == b_uri && !p.diagnostics.is_empty());
+    assert!(!fail_diag.diagnostics.is_empty(), "expected parse diagnostic for newly linked broken B");
+
+    // 1. Open broken B after the failed reload: definition must return None (never jump to B).
+    client.open_doc(&b_uri, "zhang", 1, broken_b);
+    let _ = client.wait_diagnostics(Duration::from_secs(5), |p| p.uri == b_uri && p.version == Some(1) && !p.diagnostics.is_empty());
+    let def_open = client.goto_definition(&main_uri, Position::new(4, 5));
+    assert!(
+        def_open.is_none(),
+        "must return None when snapshot target A now symlinks to open B: {:?}",
+        def_open
+    );
+
+    // 2. Close broken B: definition must still return None (never jump to closed B).
+    client.notify::<DidCloseTextDocument>(DidCloseTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri: b_uri },
+    });
+    let _ = client.drain_publish_diagnostics(Duration::from_millis(100));
+    let def_closed = client.goto_definition(&main_uri, Position::new(4, 5));
+    assert!(
+        def_closed.is_none(),
+        "must return None when snapshot target A now symlinks to closed B: {:?}",
+        def_closed
+    );
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[test]
 fn symlinked_parent_directory_entry_resolves_identical_relative_includes() {
     let dir = TempDir::new().expect("tempdir");
     let root = dir.path().join("ledger");

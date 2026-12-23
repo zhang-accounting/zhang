@@ -640,7 +640,7 @@ impl LspServer {
             return self.find_matching_open_target(canon_key, captured, target_line);
         }
 
-        match self.workspace.resolve_ledger_file_to_uri(canon_key) {
+        match self.workspace.resolve_canonical_key_to_uri(canon_key) {
             Some(uri) => DefinitionTarget::Resolved(uri, Range::new(Position::new(target_line, 0), Position::new(target_line, 0))),
             None => DefinitionTarget::Unavailable,
         }

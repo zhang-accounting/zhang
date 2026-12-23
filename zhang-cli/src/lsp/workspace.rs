@@ -250,6 +250,16 @@ impl Workspace {
         self.target()?.resolve_file_to_uri(ledger_relative)
     }
 
+    /// Resolve a recorded canonical ledger key back to a `file://` URI only if it still
+    /// resolves to the exact same canonical key within the active ledger root.
+    pub(crate) fn resolve_canonical_key_to_uri(&self, canonical_key: &str) -> Option<Url> {
+        let (resolved_key, canonical_path) = self.target()?.resolve_within_root(canonical_key)?;
+        if resolved_key != canonical_key {
+            return None;
+        }
+        path_to_uri(&canonical_path)
+    }
+
     fn discover_initial_state(&self, init_entry_file: Option<String>) -> WorkspaceState {
         // Priority 1: CLI --root / --entry
         if self.cli_root.is_some() || self.cli_entry.is_some() {

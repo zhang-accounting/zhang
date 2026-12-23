@@ -62,7 +62,7 @@ impl MemoryClient {
         }
     }
 
-    pub(super) fn start_with_worker(opts: LspOpts, worker: ReloadWorker) -> Self {
+    fn start_with_worker(opts: LspOpts, worker: ReloadWorker) -> Self {
         let (server_conn, client_conn) = Connection::memory();
         let handle = std::thread::spawn(move || LspServer::run_with_worker(server_conn, opts, worker));
         Self {
@@ -77,7 +77,7 @@ impl MemoryClient {
         self.initialize_with_caps(root_dir, init_options, full_client_caps())
     }
 
-    pub(super) fn initialize_with_caps(&mut self, root_dir: Option<&Path>, init_options: Option<Value>, capabilities: Value) -> InitializeResult {
+    fn initialize_with_caps(&mut self, root_dir: Option<&Path>, init_options: Option<Value>, capabilities: Value) -> InitializeResult {
         let workspace_folders = root_dir.map(|dir| {
             vec![WorkspaceFolder {
                 uri: path_to_uri(dir).expect("valid dir URI"),
@@ -119,13 +119,13 @@ impl MemoryClient {
         });
     }
 
-    pub(super) fn request<R: LspRequest>(&mut self, params: R::Params) -> R::Result {
+    fn request<R: LspRequest>(&mut self, params: R::Params) -> R::Result {
         let resp = self.request_raw(R::METHOD, serde_json::to_value(params).expect("serialize params"));
         assert!(resp.error.is_none(), "request {} failed: {:?}", R::METHOD, resp.error);
         serde_json::from_value(resp.result.unwrap_or(Value::Null)).expect("decode response")
     }
 
-    pub(super) fn request_raw(&mut self, method: &str, params: Value) -> Response {
+    fn request_raw(&mut self, method: &str, params: Value) -> Response {
         let id = RequestId::from(self.next_id);
         self.next_id += 1;
         let req = Request::new(id.clone(), method.to_owned(), params);
@@ -226,7 +226,7 @@ impl MemoryClient {
         panic!("timed out waiting for matching diagnostics; received: {:?}", seen);
     }
 
-    pub(super) fn finish_without_shutdown(mut self) -> ExitOutcome {
+    fn finish_without_shutdown(mut self) -> ExitOutcome {
         drop(self.conn);
         self.server_handle
             .take()

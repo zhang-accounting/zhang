@@ -162,6 +162,18 @@ impl OverlayDataSource {
 
         Ok(merged.into_iter().map(|(name, is_dir)| SourceEntry { name, is_dir }).collect())
     }
+
+    fn read_resolved_bytes(&self, req_path: &str, canon_key: &str, disk_path: &Path) -> ZhangResult<Vec<u8>> {
+        if let Some(text) = self.overlays.get(canon_key) {
+            self.record_text(canon_key, Arc::clone(text));
+            return Ok(text.as_bytes().to_vec());
+        }
+        let bytes = std::fs::read(disk_path).map_err(|err| storage_error(req_path, Access::Read, err.kind().into(), err))?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            self.record_text(canon_key, Arc::from(text));
+        }
+        Ok(bytes)
+    }
 }
 
 impl DataSource for OverlayDataSource {
@@ -173,15 +185,7 @@ impl DataSource for OverlayDataSource {
         let Some((canon_key, disk_path)) = self.target.resolve_within_root(&path) else {
             return Err(ZhangError::FileNotFound);
         };
-        if let Some(text) = self.overlays.get(&canon_key) {
-            self.record_text(&canon_key, Arc::clone(text));
-            return Ok(text.as_bytes().to_vec());
-        }
-        let bytes = std::fs::read(&disk_path).map_err(|err| storage_error(&path, Access::Read, err.kind().into(), err))?;
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            self.record_text(&canon_key, Arc::from(text));
-        }
-        Ok(bytes)
+        self.read_resolved_bytes(&path, &canon_key, &disk_path)
     }
 
     fn local_root(&self, entry: &Path) -> Option<PathBuf> {
@@ -202,18 +206,21 @@ impl DataSource for OverlayDataSource {
         let mut seen_canonical: HashSet<String> = HashSet::new();
         while let Some(file) = files.next(|dir| self.list_dir(dir))? {
             let logical_path = file.path();
-            let canon_key = self.target.resolve_within_root(&logical_path).map(|(key, _)| key);
-            if let Some(key) = &canon_key {
+            let resolved = self.target.resolve_within_root(&logical_path);
+            if let Some((key, _)) = &resolved {
                 if seen_canonical.contains(key) {
                     continue;
                 }
             }
-            let content = self.get(logical_path.clone());
+            let content = match &resolved {
+                Some((key, disk_path)) => self.read_resolved_bytes(&logical_path, key, disk_path),
+                None => Err(ZhangError::FileNotFound),
+            };
             let is_loaded = content.is_ok();
             let ledger_content = content.map(normalize_ledger_bytes_bare_cr);
             files.read(file, ledger_content, &*self.data_type)?;
             if is_loaded {
-                if let Some(key) = canon_key {
+                if let Some((key, _)) = resolved {
                     seen_canonical.insert(key.clone());
                     self.record_logical_key(logical_path, key);
                 }
