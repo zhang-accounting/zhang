@@ -1653,7 +1653,7 @@ struct LoadFailureCase {
     extra_file: Option<(&'static str, &'static [u8])>,
     extra_dir: Option<&'static str>,
     bad_directive: &'static str,
-    expected_line: u32,
+    expected_msg_part: &'static str,
 }
 
 fn assert_load_failure_case(case: LoadFailureCase) {
@@ -1679,7 +1679,7 @@ fn assert_load_failure_case(case: LoadFailureCase) {
     let mut client = MemoryClient::start(opts, Duration::from_millis(20));
     client.initialize(Some(dir.path()), None);
 
-    // Cold start (before didOpen) must surface the load failure on the entry file instead of silent empty diagnostics.
+    // Cold start (before didOpen) must surface the load failure at line 0 of the entry file instead of silent empty diagnostics.
     let cold = client.wait_diagnostics(Duration::from_secs(5), |p| {
         p.uri == main_uri
             && p.diagnostics
@@ -1698,7 +1698,20 @@ fn assert_load_failure_case(case: LoadFailureCase) {
         case.label,
         cold_err
     );
-    assert_eq!(cold_err.range.start.line, case.expected_line, "{} line anchor: {:?}", case.label, cold_err);
+    assert_eq!(
+        cold_err.range,
+        Range::new(Position::new(0, 0), Position::new(0, 0)),
+        "{}: {:?}",
+        case.label,
+        cold_err
+    );
+    assert!(
+        cold_err.message.contains(case.expected_msg_part),
+        "{} message must name `{}`: {:?}",
+        case.label,
+        case.expected_msg_part,
+        cold_err
+    );
 
     // Opening the file and deleting the broken directive must clear LoadError and restore real accounting errors.
     client.open_doc(&main_uri, "zhang", 1, &broken_text);
@@ -1731,35 +1744,35 @@ fn load_failures_publish_entry_diagnostics_and_recover_on_fix() {
             extra_file: None,
             extra_dir: None,
             bad_directive: "plugin \"missing.lua\"\n",
-            expected_line: 1,
+            expected_msg_part: "missing.lua",
         },
         LoadFailureCase {
             label: "lua_syntax_error",
             extra_file: Some(("broken.lua", b"function (\n")),
             extra_dir: None,
             bad_directive: "plugin \"broken.lua\"\n",
-            expected_line: 1,
+            expected_msg_part: "broken.lua",
         },
         LoadFailureCase {
             label: "corrupt_wasm",
             extra_file: Some(("corrupt.wasm", b"not-valid-wasm-bytes")),
             extra_dir: None,
             bad_directive: "plugin \"corrupt.wasm\"\n",
-            expected_line: 1,
+            expected_msg_part: "corrupt.wasm",
         },
         LoadFailureCase {
             label: "uncached_remote_plugin",
             extra_file: None,
             extra_dir: None,
             bad_directive: "plugin \"https://example.invalid/uncached.wasm\"\n",
-            expected_line: 1,
+            expected_msg_part: "https://example.invalid/uncached.wasm",
         },
         LoadFailureCase {
             label: "include_directory",
             extra_file: None,
             extra_dir: Some("subdir"),
             bad_directive: "include \"subdir\"\n",
-            expected_line: 1,
+            expected_msg_part: "subdir",
         },
     ];
     for case in cases {
@@ -1922,12 +1935,12 @@ fn explicit_failed_refreshes_changed_error_message_before_full_recovery() {
 }
 
 #[test]
-fn load_error_anchoring_matches_exact_path_and_falls_back_to_line_zero() {
+fn load_errors_anchor_consistently_at_entry_line_zero_without_blaming_healthy_plugins() {
     let healthy_lua = "return { name = \"healthy\", version = \"0.1.0\", types = { \"Router\" } }\n";
 
-    // 1. Same file has healthy `plugin "x.lua"` (line 1) and missing `plugin "sub/x.lua"` or `plugin "my x.lua"` (line 2):
-    //    must anchor strictly on line 2, never falsely matching "x.lua" on line 1.
-    for missing_plugin in ["sub/x.lua", "my x.lua"] {
+    // 1. Same file has healthy `plugin "x.lua"` (line 1) plus missing plugins with slashes, spaces, or `" is "`:
+    //    all unstructured LoadErrors anchor consistently at entry line 0 with readable messages and never blame line 1.
+    for missing_plugin in ["sub/x.lua", "my x.lua", "a is b.lua"] {
         let dir1 = TempDir::new().expect("tempdir");
         std::fs::write(dir1.path().join("x.lua"), healthy_lua).expect("write x.lua");
         let main1 = dir1.path().join("main.zhang");
@@ -1948,16 +1961,18 @@ fn load_error_anchoring_matches_exact_path_and_falls_back_to_line_zero() {
             .find(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
             .expect("LoadError for missing plugin");
         assert_eq!(
-            err1.range.start.line, 2,
-            "must anchor on `plugin \"{}\"` (line 2), got: {:?}",
-            missing_plugin, err1
+            err1.range,
+            Range::new(Position::new(0, 0), Position::new(0, 0)),
+            "missing `{}` must anchor cleanly at entry line 0, got: {:?}",
+            missing_plugin,
+            err1
         );
+        assert!(err1.message.contains(missing_plugin), "message must name `{}`: {:?}", missing_plugin, err1);
         assert_eq!(client1.shutdown(), ExitOutcome::CleanAfterExit);
     }
 
     // 2. Entry has healthy `plugin "x.lua"` (line 1) and `include "child.zhang"` (line 2),
-    //    while child.zhang references missing `plugin "missing.lua"` or `plugin "my x.lua"`:
-    //    must fall back to entry line 0 instead of blaming healthy `plugin "x.lua"` on line 1.
+    //    while child.zhang references missing plugins: anchors cleanly at entry line 0 without blaming line 1.
     for child_missing in ["missing.lua", "my x.lua"] {
         let dir2 = TempDir::new().expect("tempdir");
         std::fs::write(dir2.path().join("x.lua"), healthy_lua).expect("write x.lua");
@@ -1980,10 +1995,13 @@ fn load_error_anchoring_matches_exact_path_and_falls_back_to_line_zero() {
             .find(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
             .expect("LoadError for child missing plugin");
         assert_eq!(
-            err2.range.start.line, 0,
-            "child `{}` must fall back to entry line 0, not blame healthy plugin on line 1: {:?}",
-            child_missing, err2
+            err2.range,
+            Range::new(Position::new(0, 0), Position::new(0, 0)),
+            "child `{}` must anchor cleanly at entry line 0: {:?}",
+            child_missing,
+            err2
         );
+        assert!(err2.message.contains(child_missing), "message must name `{}`: {:?}", child_missing, err2);
         assert_eq!(client2.shutdown(), ExitOutcome::CleanAfterExit);
     }
 }

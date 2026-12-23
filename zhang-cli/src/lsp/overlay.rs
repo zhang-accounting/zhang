@@ -436,13 +436,9 @@ impl LoaderRunner {
             }
         };
 
-        let entity = EditorContextEntity::of(&ledger).map_err(|err| {
-            let captured = source.captured_texts();
-            let diagnostics = entry_load_error_diagnostics(&target, &captured, &err.to_string());
-            ReloadFailure {
-                error: LoadError::EditorContext(err),
-                diagnostics,
-            }
+        let entity = EditorContextEntity::of(&ledger).map_err(|err| ReloadFailure {
+            diagnostics: entry_load_error_diagnostics(&target, &err.to_string()),
+            error: LoadError::EditorContext(err),
         })?;
         let context = Arc::new(LedgerContext::from(entity));
 
@@ -506,7 +502,7 @@ fn failure_diagnostics(err: &ZhangError, target: &LedgerTarget, captured: &HashM
         }
         _ => {
             let message = format_load_error_message(err);
-            return entry_load_error_diagnostics(target, captured, &message);
+            return entry_load_error_diagnostics(target, &message);
         }
     }
     out
@@ -519,14 +515,14 @@ fn format_load_error_message(err: &ZhangError) -> String {
     }
 }
 
-fn entry_load_error_diagnostics(target: &LedgerTarget, captured: &HashMap<String, Arc<str>>, message: &str) -> SemanticFileDiagnostics {
-    let entry_key = target.canonical_entry_key();
-    let range = locate_load_error_range(captured.get(&entry_key), message);
+/// Anchor unstructured ledger load failures consistently at line 0 of the entry file with the
+/// complete error message, avoiding fragile text heuristics that could blame unrelated lines.
+fn entry_load_error_diagnostics(target: &LedgerTarget, message: &str) -> SemanticFileDiagnostics {
     let mut out = SemanticFileDiagnostics::new();
     out.insert(
-        entry_key,
+        target.canonical_entry_key(),
         vec![Diagnostic {
-            range,
+            range: Range::new(Position::new(0, 0), Position::new(0, 0)),
             severity: Some(DiagnosticSeverity::ERROR),
             code: Some(lsp_types::NumberOrString::String("LoadError".to_owned())),
             source: Some(SEMANTIC_SOURCE.to_owned()),
@@ -535,130 +531,6 @@ fn entry_load_error_diagnostics(target: &LedgerTarget, captured: &HashMap<String
         }],
     );
     out
-}
-
-fn locate_load_error_range(entry_text: Option<&Arc<str>>, message: &str) -> Range {
-    let Some(text) = entry_text else {
-        return Range::new(Position::new(0, 0), Position::new(0, 0));
-    };
-    let extracted_target = extract_error_target(message);
-    let normalized = normalize_bare_cr(text);
-    let mut best_fallback: Option<(usize, Range)> = None;
-
-    for (idx, raw_line) in normalized.split('\n').enumerate() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let trimmed = line.trim_start_matches('\u{feff}').trim_start();
-        if !is_directive_keyword(trimmed, "plugin") && !is_directive_keyword(trimmed, "include") {
-            continue;
-        }
-        let Some(arg) = first_quoted_arg(trimmed).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if let Some(target) = extracted_target {
-            if arg == target {
-                return line_full_range(idx, line);
-            }
-        } else if message_mentions_exact_path(message, arg) {
-            let is_longer = best_fallback.as_ref().is_none_or(|(len, _)| arg.len() > *len);
-            if is_longer {
-                best_fallback = Some((arg.len(), line_full_range(idx, line)));
-            }
-        }
-    }
-    best_fallback.map_or_else(|| Range::new(Position::new(0, 0), Position::new(0, 0)), |(_, range)| range)
-}
-
-/// Extract the exact failing module/include target from structured `zhang-core` error messages
-/// so spaces or shared suffixes (e.g. `"x.lua"` vs `"my x.lua"` or `"sub/x.lua"`) match verbatim.
-fn extract_error_target(message: &str) -> Option<&str> {
-    if let Some(rest) = message.strip_prefix("plugin module not found: ") {
-        return Some(rest.trim()).filter(|s| !s.is_empty());
-    }
-    if let Some(rest) = message.strip_prefix("plugin module ") {
-        return rest.split(" is ").next().filter(|s| !s.is_empty());
-    }
-    if let Some(rest) = message.strip_prefix("plugin script ") {
-        return split_before_any(rest, &[" cannot be loaded:", " is "]);
-    }
-    if let Some(rest) = message.strip_prefix("plugin ") {
-        return split_before_any(rest, &[" cannot be loaded:", " declares ", " failed ", " timed out", " exceeded"]);
-    }
-    if let Some(rest) = message.strip_prefix("cannot load plugin ") {
-        return rest.split(": ").next().filter(|s| !s.is_empty());
-    }
-    if let Some(rest) = message.strip_prefix("invalid remote plugin URL ") {
-        return rest.split(": ").next().filter(|s| !s.is_empty());
-    }
-    if let Some(rest) = message.strip_prefix("remote plugin ") {
-        if rest.starts_with("host ") || rest.starts_with("redirect hop ") {
-            if let Some(inner) = rest.strip_suffix(')').and_then(|s| s.rsplit_once('(')).map(|(_, u)| u) {
-                return Some(inner).filter(|s| !s.is_empty());
-            }
-        }
-        return rest.split_whitespace().next().filter(|s| !s.is_empty());
-    }
-    if let Some(rest) = message.strip_prefix("cannot read ") {
-        return rest.split(": ").next().filter(|s| !s.is_empty());
-    }
-    if let Some(rest) = message.strip_prefix("the storage refused to read ") {
-        return Some(rest.trim()).filter(|s| !s.is_empty());
-    }
-    None
-}
-
-fn split_before_any<'a>(text: &'a str, delimiters: &[&str]) -> Option<&'a str> {
-    delimiters
-        .iter()
-        .filter_map(|delim| text.find(delim))
-        .min()
-        .and_then(|idx| text.get(..idx))
-        .filter(|s| !s.is_empty())
-}
-
-fn message_mentions_exact_path(message: &str, candidate: &str) -> bool {
-    let mut offset = 0;
-    while let Some(rel) = message[offset..].find(candidate) {
-        let start = offset + rel;
-        let end = start + candidate.len();
-        let prev = message[..start].chars().next_back();
-        let next = message[end..].chars().next();
-        if is_left_path_boundary(prev) && is_right_path_boundary(next) {
-            return true;
-        }
-        offset = start + candidate.chars().next().map_or(1, char::len_utf8);
-    }
-    false
-}
-
-fn is_left_path_boundary(ch: Option<char>) -> bool {
-    match ch {
-        None => true,
-        Some(c) => c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '`' | ',' | ';'),
-    }
-}
-
-fn is_right_path_boundary(ch: Option<char>) -> bool {
-    match ch {
-        None => true,
-        Some(c) => c.is_whitespace() || matches!(c, ':' | ')' | ']' | '}' | '"' | '\'' | '`' | ',' | ';'),
-    }
-}
-
-fn is_directive_keyword(trimmed: &str, keyword: &str) -> bool {
-    trimmed.strip_prefix(keyword).is_some_and(|rest| rest.starts_with(char::is_whitespace))
-}
-
-fn first_quoted_arg(line: &str) -> Option<&str> {
-    let start = line.find('"')? + 1;
-    let rest = line.get(start..)?;
-    let end = rest.find('"')?;
-    rest.get(..end)
-}
-
-fn line_full_range(line_idx: usize, line: &str) -> Range {
-    let line_u32 = u32::try_from(line_idx).unwrap_or(0);
-    let end_utf16 = u32::try_from(line.encode_utf16().count()).unwrap_or(0);
-    Range::new(Position::new(line_u32, 0), Position::new(line_u32, end_utf16))
 }
 
 fn resolve_error_path(raw: &str, target: &LedgerTarget) -> String {
