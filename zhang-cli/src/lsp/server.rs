@@ -201,6 +201,14 @@ struct LoaderState {
     is_alive: bool,
 }
 
+/// Last successfully loaded ledger context paired with the exact file snapshots it was built from.
+#[derive(Default)]
+struct ActiveSnapshot {
+    context: Arc<LedgerContext>,
+    analyzed_overlays: HashMap<String, OverlayEntry>,
+    captured_texts: HashMap<String, Arc<str>>,
+}
+
 /// Stateful Language Server Protocol handler.
 pub(crate) struct LspServer {
     connection: Connection,
@@ -209,7 +217,7 @@ pub(crate) struct LspServer {
     client_caps: NegotiatedCapabilities,
     documents: HashMap<Url, OpenDocument>,
     uri_index: UriIndex,
-    context: Arc<LedgerContext>,
+    snapshot: ActiveSnapshot,
     diagnostics: DiagnosticState,
     loader: LoaderState,
     is_shutdown_requested: bool,
@@ -261,7 +269,7 @@ impl LspServer {
             client_caps,
             documents: HashMap::new(),
             uri_index: UriIndex::default(),
-            context: Arc::new(LedgerContext::default()),
+            snapshot: ActiveSnapshot::default(),
             diagnostics: DiagnosticState::default(),
             loader: LoaderState {
                 generation: 0,
@@ -470,7 +478,7 @@ impl LspServer {
 
     fn on_did_save(&mut self, params: DidSaveTextDocumentParams) -> Result<(), LspError> {
         let uri = params.text_document.uri;
-        let mut published = false;
+        let mut published_uri = None;
         if let (Some(text), Some(doc)) = (params.text, self.documents.get_mut(&uri)) {
             let version = doc.version;
             doc.apply_changes(
@@ -483,14 +491,12 @@ impl LspServer {
             );
             self.diagnostics.semantic.remove(&uri);
             self.publish_for_uri(&uri)?;
-            published = true;
+            published_uri = Some(uri.clone());
         }
         if self.documents.contains_key(&uri) {
             self.uri_index.touch(&uri);
-            if self.refresh_open_uri_mapping(&uri)? && !published {
-                self.publish_for_uri(&uri)?;
-            }
         }
+        self.refresh_all_open_uris(published_uri.as_ref())?;
         if self.workspace.target().is_some() {
             self.schedule_reload(true);
         }
@@ -519,48 +525,26 @@ impl LspServer {
         if params.changes.is_empty() || self.workspace.target().is_none() {
             return Ok(());
         }
-        let affected_uris = self.open_uris_affected_by_watch(&params.changes);
-        for uri in affected_uris {
-            if self.refresh_open_uri_mapping(&uri)? {
-                self.publish_for_uri(&uri)?;
-            }
-        }
+        self.refresh_all_open_uris(None)?;
         self.schedule_reload(false);
         Ok(())
     }
 
-    fn open_uris_affected_by_watch(&self, changes: &[lsp_types::FileEvent]) -> Vec<Url> {
-        let mut rebuild_all = false;
-        let mut changed_uris = HashSet::with_capacity(changes.len());
-        let mut changed_paths = Vec::with_capacity(changes.len());
-
-        for event in changes {
-            changed_uris.insert(&event.uri);
-            if let Some(path) = uri_to_path(&event.uri) {
-                match std::fs::symlink_metadata(&path) {
-                    Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => rebuild_all = true,
-                    Err(_) => rebuild_all = true,
-                    Ok(_) => {}
-                }
-                changed_paths.push(path);
+    /// Re-resolve every open document's canonical mapping so multi-hop symlink edits or atomic
+    /// replacements update indirect aliases consistently while keeping `didChange` disk-free.
+    fn refresh_all_open_uris(&mut self, skip_publish_for: Option<&Url>) -> Result<(), LspError> {
+        let open_uris: Vec<Url> = self.documents.keys().cloned().collect();
+        for uri in open_uris {
+            if self.refresh_open_uri_mapping(&uri) && skip_publish_for != Some(&uri) {
+                self.publish_for_uri(&uri)?;
             }
         }
-
-        if rebuild_all {
-            return self.documents.keys().cloned().collect();
-        }
-        self.documents
-            .keys()
-            .filter(|open_uri| {
-                changed_uris.contains(open_uri) || uri_to_path(open_uri).is_some_and(|open_path| changed_paths.iter().any(|p| open_path.starts_with(p)))
-            })
-            .cloned()
-            .collect()
+        Ok(())
     }
 
-    /// Re-resolve an open URI's canonical ledger key and dialect after save or filesystem change.
+    /// Re-resolve one open URI's canonical ledger key and dialect after save or filesystem change.
     /// Clears stale semantic diagnostics and returns `true` when the canonical mapping changed.
-    fn refresh_open_uri_mapping(&mut self, uri: &Url) -> Result<bool, LspError> {
+    fn refresh_open_uri_mapping(&mut self, uri: &Url) -> bool {
         let new_key = self.workspace.relative_key_for_uri(uri);
         let new_dialect = self.workspace.dialect_for_uri(uri);
         if let Some(doc) = self.documents.get_mut(uri) {
@@ -570,7 +554,7 @@ impl LspServer {
         if changed {
             self.diagnostics.semantic.remove(uri);
         }
-        Ok(changed)
+        changed
     }
 
     fn on_semantic_tokens_full(&self, req: Request) -> Response {
@@ -598,7 +582,7 @@ impl LspServer {
         self.handle_typed::<Completion, _>(req, |params| {
             let uri = &params.text_document_position.text_document.uri;
             let doc = self.documents.get(uri)?;
-            convert::completion(doc, params.text_document_position.position, &self.context)
+            convert::completion(doc, params.text_document_position.position, &self.snapshot.context)
         })
     }
 
@@ -606,7 +590,8 @@ impl LspServer {
         self.handle_typed::<HoverRequest, _>(req, |params| {
             let uri = &params.text_document_position_params.text_document.uri;
             let doc = self.documents.get(uri)?;
-            self.client_caps.hover(doc, params.text_document_position_params.position, &self.context)
+            self.client_caps
+                .hover(doc, params.text_document_position_params.position, &self.snapshot.context)
         })
     }
 
@@ -617,29 +602,66 @@ impl LspServer {
             let def_req = DefinitionRequest {
                 doc,
                 position: params.text_document_position_params.position,
-                context: &self.context,
+                context: &self.snapshot.context,
                 workspace: &self.workspace,
                 caps: self.client_caps,
             };
-            def_req.resolve(|rel_file, target_line| {
-                let Some(target) = self.workspace.target() else {
-                    return OpenTarget::NotOpen;
-                };
-                let Some((canon_key, _)) = target.resolve_within_root(rel_file) else {
-                    return OpenTarget::NotOpen;
-                };
-                let Some(open_uri) = self.uri_index.owner_for_key(&canon_key) else {
-                    return OpenTarget::NotOpen;
-                };
-                match self.documents.get(open_uri) {
-                    Some(open_doc) => match open_doc.line_range(target_line) {
-                        Some(range) => OpenTarget::OpenValid(open_uri.clone(), range),
-                        None => OpenTarget::OpenStale,
-                    },
-                    None => OpenTarget::NotOpen,
-                }
-            })
+            def_req.resolve(|rel_file, target_line| self.resolve_definition_target(rel_file, target_line))
         })
+    }
+
+    /// Resolve a definition location strictly against the last successful snapshot so failed reloads
+    /// never jump to a diverging buffer's unrelated line.
+    fn resolve_definition_target(&self, rel_file: &str, target_line: u32) -> OpenTarget {
+        let Some(target) = self.workspace.target() else {
+            return OpenTarget::NotOpen;
+        };
+        let Some((canon_key, _)) = target.resolve_within_root(rel_file) else {
+            return OpenTarget::NotOpen;
+        };
+
+        if let Some(analyzed) = self.snapshot.analyzed_overlays.get(&canon_key) {
+            if self.uri_index.key_for(&analyzed.owner_uri) == Some(canon_key.as_str()) {
+                if let Some(doc) = self.documents.get(&analyzed.owner_uri) {
+                    if texts_equal(&doc.text, &analyzed.text) {
+                        return match doc.line_range(target_line) {
+                            Some(range) => OpenTarget::OpenValid(analyzed.owner_uri.clone(), range),
+                            None => OpenTarget::OpenStale,
+                        };
+                    }
+                }
+            }
+            return self.find_matching_open_target(&canon_key, &analyzed.text, target_line);
+        }
+
+        let open_uris = self.uri_index.uris_for_key(&canon_key);
+        if open_uris.is_empty() {
+            return OpenTarget::NotOpen;
+        }
+        let Some(captured) = self.snapshot.captured_texts.get(&canon_key) else {
+            return OpenTarget::OpenStale;
+        };
+        self.find_matching_open_target(&canon_key, captured, target_line)
+    }
+
+    fn find_matching_open_target(&self, canon_key: &str, expected_text: &Arc<str>, target_line: u32) -> OpenTarget {
+        if let Some(owner) = self.uri_index.owner_for_key(canon_key) {
+            if let Some(doc) = self.documents.get(owner).filter(|doc| texts_equal(&doc.text, expected_text)) {
+                return match doc.line_range(target_line) {
+                    Some(range) => OpenTarget::OpenValid(owner.clone(), range),
+                    None => OpenTarget::OpenStale,
+                };
+            }
+        }
+        for open_uri in self.uri_index.uris_for_key(canon_key) {
+            if let Some(doc) = self.documents.get(open_uri).filter(|doc| texts_equal(&doc.text, expected_text)) {
+                return match doc.line_range(target_line) {
+                    Some(range) => OpenTarget::OpenValid(open_uri.clone(), range),
+                    None => OpenTarget::OpenStale,
+                };
+            }
+        }
+        OpenTarget::OpenStale
     }
 
     fn on_folding_range(&self, req: Request) -> Response {
@@ -725,19 +747,25 @@ impl LspServer {
             return Ok(());
         }
         match result.outcome {
-            Ok(snapshot) => self.apply_snapshot(snapshot, &result.analyzed_overlays),
+            Ok(snapshot) => self.apply_snapshot(snapshot, result.analyzed_overlays),
             Err(failure) => self.apply_failure(failure, &result.analyzed_overlays),
         }
     }
 
-    fn apply_snapshot(&mut self, snapshot: LedgerSnapshot, analyzed: &HashMap<String, OverlayEntry>) -> Result<(), LspError> {
-        self.context = snapshot.context;
-        self.replace_semantic_diagnostics(snapshot.diagnostics, analyzed)
+    fn apply_snapshot(&mut self, snapshot: LedgerSnapshot, analyzed: HashMap<String, OverlayEntry>) -> Result<(), LspError> {
+        let diagnostics = snapshot.diagnostics;
+        self.snapshot = ActiveSnapshot {
+            context: snapshot.context,
+            analyzed_overlays: analyzed,
+            captured_texts: snapshot.captured_texts,
+        };
+        let analyzed_ref = self.snapshot.analyzed_overlays.clone();
+        self.replace_semantic_diagnostics(diagnostics, &analyzed_ref)
     }
 
     fn apply_failure(&mut self, failure: ReloadFailure, analyzed: &HashMap<String, OverlayEntry>) -> Result<(), LspError> {
-        // Keep the last valid `Arc<LedgerContext>` for completion/hover, but replace stale semantic
-        // diagnostics with any fresh parse/UTF-8 failure diagnostics so fixed files clear immediately.
+        // Keep the last valid snapshot (context + analyzed file identity) for completion/hover/definition,
+        // while replacing stale semantic diagnostics with fresh failure diagnostics so fixed files clear immediately.
         warn!("background ledger reload failed (retaining last valid context): {}", failure.error);
         self.replace_semantic_diagnostics(failure.diagnostics, analyzed)
     }
@@ -840,8 +868,12 @@ fn wait_for_initialize(connection: &Connection) -> Result<Option<(Option<Request
     }
 }
 
+fn texts_equal(a: &Arc<str>, b: &Arc<str>) -> bool {
+    Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
+}
+
 fn buffer_matches_analyzed(open_uri: &Url, doc: &OpenDocument, analyzed: &OverlayEntry) -> bool {
-    let same_text = Arc::ptr_eq(&doc.text, &analyzed.text) || doc.text.as_ref() == analyzed.text.as_ref();
+    let same_text = texts_equal(&doc.text, &analyzed.text);
     if open_uri == &analyzed.owner_uri {
         doc.version == analyzed.version && same_text
     } else {

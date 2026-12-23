@@ -145,7 +145,22 @@ impl MemoryClient {
         self.conn.sender.send(Message::Notification(notif)).expect("send notification");
     }
 
+    fn goto_definition(&mut self, uri: &Url, position: Position) -> Option<GotoDefinitionResponse> {
+        self.request::<GotoDefinition>(GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: Default::default(),
+        })
+    }
+
     fn wait_hover(&mut self, uri: &Url, position: Position) -> Hover {
+        self.wait_hover_matching(uri, position, |_| true)
+    }
+
+    fn wait_hover_matching(&mut self, uri: &Url, position: Position, mut predicate: impl FnMut(&str) -> bool) -> Hover {
         for _ in 0..80 {
             let res = self.request::<HoverRequest>(HoverParams {
                 text_document_position_params: TextDocumentPositionParams {
@@ -155,34 +170,47 @@ impl MemoryClient {
                 work_done_progress_params: WorkDoneProgressParams::default(),
             });
             if let Some(hover) = res {
-                return hover;
+                let text = match &hover.contents {
+                    HoverContents::Markup(m) => m.value.as_str(),
+                    _ => "",
+                };
+                if predicate(text) {
+                    return hover;
+                }
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("timed out waiting for hover at {:?}", position);
+        panic!("timed out waiting for matching hover at {:?}", position);
     }
 
-    fn wait_diagnostics<F>(&self, timeout: Duration, mut predicate: F) -> PublishDiagnosticsParams
+    fn wait_diagnostics<F>(&self, timeout: Duration, predicate: F) -> PublishDiagnosticsParams
+    where
+        F: FnMut(&PublishDiagnosticsParams) -> bool,
+    {
+        self.wait_diagnostics_collecting(timeout, predicate).0
+    }
+
+    fn wait_diagnostics_collecting<F>(&self, timeout: Duration, mut predicate: F) -> (PublishDiagnosticsParams, Vec<PublishDiagnosticsParams>)
     where
         F: FnMut(&PublishDiagnosticsParams) -> bool,
     {
         let deadline = Instant::now() + timeout;
-        let mut last = None;
+        let mut seen = Vec::new();
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match self.conn.receiver.recv_timeout(remaining) {
                 Ok(Message::Notification(notif)) if notif.method == PublishDiagnostics::METHOD => {
                     let params: PublishDiagnosticsParams = serde_json::from_value(notif.params).expect("decode diagnostics");
+                    seen.push(params.clone());
                     if predicate(&params) {
-                        return params;
+                        return (params, seen);
                     }
-                    last = Some(params);
                 }
                 Ok(_) => {}
                 Err(_) => break,
             }
         }
-        panic!("timed out waiting for matching diagnostics; last received: {:?}", last);
+        panic!("timed out waiting for matching diagnostics; received: {:?}", seen);
     }
 
     fn finish_without_shutdown(mut self) -> ExitOutcome {
@@ -1004,23 +1032,23 @@ fn line_map_handles_lf_crlf_and_bare_cr_without_mid_crlf_positions() {
     assert_eq!(crlf_map.byte_to_position(crlf, 1), Position::new(0, 1));
     assert_eq!(crlf_map.byte_to_position(crlf, 2), Position::new(0, 1));
     assert_eq!(crlf_map.byte_to_position(crlf, 3), Position::new(1, 0));
-    assert_eq!(crlf_map.utf16_to_position(crlf, 1), Position::new(0, 1));
-    assert_eq!(crlf_map.utf16_to_position(crlf, 2), Position::new(0, 1));
-    assert_eq!(crlf_map.utf16_to_position(crlf, 3), Position::new(1, 0));
+    assert_eq!(crlf_map.utf16_to_position(1), Position::new(0, 1));
+    assert_eq!(crlf_map.utf16_to_position(2), Position::new(0, 1));
+    assert_eq!(crlf_map.utf16_to_position(3), Position::new(1, 0));
 
     // Non-BMP surrogate-pair interior UTF-16 offsets floor to character start and roundtrip cleanly.
     let emoji = "a😀b";
     let emoji_map = LspLineMap::new(emoji);
-    let inner_pos = emoji_map.utf16_to_position(emoji, 2);
+    let inner_pos = emoji_map.utf16_to_position(2);
     assert_eq!(inner_pos, Position::new(0, 1));
     let inner_byte = emoji_map.position_to_byte(emoji, inner_pos);
     assert_eq!(inner_byte, 1);
     assert_eq!(emoji_map.byte_to_position(emoji, inner_byte), inner_pos);
-    assert_eq!(emoji_map.utf16_to_position(emoji, 3), Position::new(0, 3));
+    assert_eq!(emoji_map.utf16_to_position(3), Position::new(0, 3));
 
     let single_emoji = "😀";
     let single_map = LspLineMap::new(single_emoji);
-    assert_eq!(single_map.utf16_to_position(single_emoji, 1), Position::new(0, 0));
+    assert_eq!(single_map.utf16_to_position(1), Position::new(0, 0));
     assert_eq!(single_map.position_to_byte(single_emoji, Position::new(0, 1)), 0);
 }
 
@@ -1402,6 +1430,7 @@ fn multi_file_incremental_latency_benchmark() {
     assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
 }
 
+#[cfg(unix)]
 #[test]
 fn wildcard_and_direct_symlink_include_deduplicates_transactions_balance_and_errors() {
     let dir = TempDir::new().expect("tempdir");
@@ -1456,6 +1485,7 @@ fn wildcard_and_direct_symlink_include_deduplicates_transactions_balance_and_err
     assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
 }
 
+#[cfg(unix)]
 #[test]
 fn dual_uri_alias_buffers_keep_deterministic_owner_and_isolated_diagnostics() {
     let dir = TempDir::new().expect("tempdir");
@@ -1470,13 +1500,13 @@ fn dual_uri_alias_buffers_keep_deterministic_owner_and_isolated_diagnostics() {
     let main_text = "1970-01-01 open Expenses:Food\ninclude \"data/real.zhang\"\n2024-01-01 * \"Use\"\n  Expenses:Food 5 CNY\n  Assets:Cash -5 CNY\n";
     std::fs::write(&main_path, main_text).expect("write main");
 
-    let real_uri = path_to_uri(&real_path).expect("real uri");
-    let alias_uri = path_to_uri(&alias_path).expect("alias uri");
-    let main_uri = path_to_uri(&main_path).expect("main uri");
-
+    let (real_uri, alias_uri, main_uri) = (
+        path_to_uri(&real_path).expect("real uri"),
+        path_to_uri(&alias_path).expect("alias uri"),
+        path_to_uri(&main_path).expect("main uri"),
+    );
     let broken_long = concat!(
-        "1970-01-01 open Assets:Cash CNY\n",
-        "; pad1\n; pad2\n; pad3\n; pad4\n",
+        "1970-01-01 open Assets:Cash CNY\n; pad1\n; pad2\n; pad3\n; pad4\n",
         "2024-01-02 * \"Broken\"\n  Expenses:Food 10 CNY\n  Assets:Cash -4 CNY\n",
     );
     let clean_short = "1970-01-01 open Assets:Cash CNY\n";
@@ -1484,83 +1514,67 @@ fn dual_uri_alias_buffers_keep_deterministic_owner_and_isolated_diagnostics() {
     let mut client = MemoryClient::start(default_opts(Some(dir.path().to_path_buf()), None), Duration::from_millis(20));
     client.initialize(Some(dir.path()), None);
     client.open_doc(&main_uri, "zhang", 1, main_text);
-    // Open A (broken long) first, then B (clean short) -> B becomes owner.
     client.open_doc(&real_uri, "zhang", 1, broken_long);
     client.open_doc(&alias_uri, "zhang", 1, clean_short);
     let _ = client.wait_hover(&main_uri, Position::new(4, 5));
+    let _ = client.drain_publish_diagnostics(Duration::from_millis(60));
 
-    // Edit A -> A becomes deterministic owner; A receives line-5 semantic error, B does NOT receive A's out-of-range error.
+    // Edit A -> A becomes owner; collect EVERY notification across the cycle and prove B never got A's semantic error.
     client.change_range(&real_uri, 2, Range::new(Position::new(1, 0), Position::new(1, 0)), "; edited\n");
-    let a_diag = client.wait_diagnostics(Duration::from_secs(5), |p| {
+    let (a_diag, mut cycle) = client.wait_diagnostics_collecting(Duration::from_secs(5), |p| {
         p.uri == real_uri && p.version == Some(2) && p.diagnostics.iter().any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE))
     });
     assert!(a_diag.diagnostics.iter().any(|d| d.message == "Transaction is Unbalanced"));
-
-    let late = client.drain_publish_diagnostics(Duration::from_millis(120));
+    cycle.extend(client.drain_publish_diagnostics(Duration::from_millis(100)));
     assert!(
-        !late
+        !cycle
             .iter()
             .any(|p| p.uri == alias_uri && p.diagnostics.iter().any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE))),
         "mismatched alias buffer B must never receive A's semantic errors: {:?}",
-        late
+        cycle
     );
 
-    // Definition from main.zhang resolves to active owner A.
-    let def = client
-        .request::<GotoDefinition>(GotoDefinitionParams {
-            text_document_position_params: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: main_uri.clone() },
-                position: Position::new(4, 5),
-            },
-            work_done_progress_params: WorkDoneProgressParams::default(),
-            partial_result_params: Default::default(),
-        })
-        .expect("definition");
+    let def = client.goto_definition(&main_uri, Position::new(4, 5)).expect("definition");
     assert!(matches!(def, GotoDefinitionResponse::Link(ref l) if l[0].target_uri == real_uri));
 
     // Close active owner A -> falls back deterministically to remaining alias B.
     client.notify::<DidCloseTextDocument>(DidCloseTextDocumentParams {
-        text_document: TextDocumentIdentifier { uri: real_uri.clone() },
+        text_document: TextDocumentIdentifier { uri: real_uri },
     });
     let _ = client.wait_diagnostics(Duration::from_secs(5), |p| p.uri == alias_uri && p.diagnostics.is_empty());
-    let def_after = client
-        .request::<GotoDefinition>(GotoDefinitionParams {
-            text_document_position_params: TextDocumentPositionParams {
-                text_document: TextDocumentIdentifier { uri: main_uri },
-                position: Position::new(4, 5),
-            },
-            work_done_progress_params: WorkDoneProgressParams::default(),
-            partial_result_params: Default::default(),
-        })
-        .expect("definition after close");
+    let def_after = client.goto_definition(&main_uri, Position::new(4, 5)).expect("definition after close");
     assert!(matches!(def_after, GotoDefinitionResponse::Link(ref l) if l[0].target_uri == alias_uri));
     assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
 }
 
+#[cfg(unix)]
 #[test]
 fn symlink_repoint_and_atomic_replace_refresh_uri_index_and_diagnostics() {
     let dir = TempDir::new().expect("tempdir");
-    let a_path = dir.path().join("a.zhang");
-    let b_path = dir.path().join("b.zhang");
-    let alias_path = dir.path().join("alias.zhang");
-    let main_path = dir.path().join("main.zhang");
-
+    let (a_path, b_path, alias_path, main_path) = (
+        dir.path().join("a.zhang"),
+        dir.path().join("b.zhang"),
+        dir.path().join("alias.zhang"),
+        dir.path().join("main.zhang"),
+    );
     std::fs::write(&a_path, "1970-01-01 open Assets:FromA CNY\n").expect("write a");
     std::fs::write(&b_path, "1970-01-01 open Assets:FromB CNY\n").expect("write b");
     std::os::unix::fs::symlink(&a_path, &alias_path).expect("symlink a");
-    let main_text = "include \"a.zhang\"\ninclude \"b.zhang\"\n1970-01-01 open Expenses:Food\n";
+    let main_text =
+        "include \"a.zhang\"\ninclude \"b.zhang\"\n1970-01-01 open Expenses:Food\n2024-01-01 * \"Probe\"\n  Assets:FromA 0 CNY\n  Assets:FromB 0 CNY\n";
     std::fs::write(&main_path, main_text).expect("write main");
 
-    let alias_uri = path_to_uri(&alias_path).expect("alias uri");
+    let (alias_uri, main_uri) = (path_to_uri(&alias_path).expect("alias uri"), path_to_uri(&main_path).expect("main uri"));
     let mut client = MemoryClient::start(default_opts(Some(dir.path().to_path_buf()), None), Duration::from_millis(20));
     client.initialize(Some(dir.path()), None);
-    let broken_buf = "1970-01-01 open Assets:FromOverlay CNY\n2024-01-01 * \"Bad\"\n  Expenses:Food 9 CNY\n  Assets:FromOverlay -2 CNY\n";
-    client.open_doc(&alias_uri, "zhang", 1, broken_buf);
+    client.open_doc(&main_uri, "zhang", 1, main_text);
+    let broken = "1970-01-01 open Assets:FromOverlay CNY\n2024-01-01 * \"Bad\"\n  Expenses:Food 9 CNY\n  Assets:FromOverlay -2 CNY\n";
+    client.open_doc(&alias_uri, "zhang", 1, broken);
     let _ = client.wait_diagnostics(Duration::from_secs(5), |p| {
         p.uri == alias_uri && p.diagnostics.iter().any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE))
     });
 
-    // 1. Repoint alias.zhang -> b.zhang and notify watched files; subsequent edits must target b.zhang (not a.zhang).
+    // 1. Repoint alias.zhang -> b.zhang: a.zhang reverts to disk (`Assets:FromA`), b.zhang takes alias overlay (`Assets:NowInB`).
     std::fs::remove_file(&alias_path).expect("rm alias");
     std::os::unix::fs::symlink(&b_path, &alias_path).expect("repoint alias to b");
     client.notify::<DidChangeWatchedFiles>(DidChangeWatchedFilesParams {
@@ -1575,29 +1589,40 @@ fn symlink_repoint_and_atomic_replace_refresh_uri_index_and_diagnostics() {
         Range::new(Position::new(0, 0), Position::new(4, 0)),
         "1970-01-01 open Assets:NowInB CNY\n",
     );
-    let _ = client.wait_diagnostics(Duration::from_secs(5), |p| {
-        p.uri == alias_uri && p.version == Some(2) && p.diagnostics.is_empty()
-    });
-    let hov_b = client.wait_hover(&alias_uri, Position::new(0, 20));
-    let HoverContents::Markup(m) = hov_b.contents else {
-        panic!("expected markup");
-    };
-    assert!(m.value.contains("Assets:NowInB"));
+    let _ = client.wait_hover_matching(&alias_uri, Position::new(0, 20), |s| s.contains("Assets:NowInB"));
+    let _ = client.wait_hover_matching(&main_uri, Position::new(4, 5), |s| s.contains("opened `1970-01-01`"));
+    let def_a = client
+        .goto_definition(&main_uri, Position::new(4, 5))
+        .expect("Assets:FromA resolves to a.zhang");
+    assert!(matches!(def_a, GotoDefinitionResponse::Link(ref l) if l[0].target_uri == path_to_uri(&a_path).expect("a uri")));
+    assert!(
+        client.goto_definition(&main_uri, Position::new(5, 5)).is_none(),
+        "Assets:FromB definition must disappear while overlaid by Assets:NowInB"
+    );
 
-    // 2. Atomically replace alias.zhang symlink with a regular file (not included by main.zhang) and send didSave.
+    // 2. Atomically replace alias.zhang with regular file (not included) + didSave; wait for new-generation Assets:FromB open date.
     let tmp_path = dir.path().join("alias.zhang.tmp");
     let atomic_text = "1970-01-01 open Assets:RegularOnly CNY\n2024-01-02 * \"Unbal\"\n  Expenses:Food 8 CNY\n  Assets:RegularOnly -1 CNY\n";
     std::fs::write(&tmp_path, atomic_text).expect("write tmp");
     std::fs::rename(&tmp_path, &alias_path).expect("atomic rename");
+    let _ = client.drain_publish_diagnostics(Duration::from_millis(50));
     client.notify::<DidSaveTextDocument>(DidSaveTextDocumentParams {
         text_document: TextDocumentIdentifier { uri: alias_uri.clone() },
         text: Some(atomic_text.to_owned()),
     });
-    // Because alias.zhang is now its own regular file not included by main.zhang, it must no longer overlay b.zhang.
-    let _ = client.wait_diagnostics(Duration::from_secs(5), |p| p.uri == alias_uri && p.diagnostics.is_empty());
+    let _ = client.wait_hover_matching(&main_uri, Position::new(5, 5), |s| s.contains("opened `1970-01-01`"));
+    let def_b_restored = client
+        .goto_definition(&main_uri, Position::new(5, 5))
+        .expect("Assets:FromB resolves to b.zhang");
+    assert!(matches!(def_b_restored, GotoDefinitionResponse::Link(ref l) if l[0].target_uri == path_to_uri(&b_path).expect("b uri")));
+    let after = client.drain_publish_diagnostics(Duration::from_millis(80));
+    assert!(!after
+        .iter()
+        .any(|p| p.uri == alias_uri && p.diagnostics.iter().any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE))));
     assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
 }
 
+#[cfg(unix)]
 #[test]
 fn symlink_entry_keeps_identical_dialect_and_include_base_across_all_discovery_modes() {
     let dir = TempDir::new().expect("tempdir");
@@ -1759,4 +1784,229 @@ fn capability_negotiation_respects_hover_format_order_and_related_info_fallback(
     };
     assert_eq!(markup.kind, MarkupKind::PlainText, "client listed plaintext first");
     assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_hop_symlink_chain_atomic_replace_refreshes_indirect_alias() {
+    let dir = TempDir::new().expect("tempdir");
+    let (a_path, via_path, alias_path, main_path) = (
+        dir.path().join("a.zhang"),
+        dir.path().join("via.zhang"),
+        dir.path().join("alias.zhang"),
+        dir.path().join("main.zhang"),
+    );
+    std::fs::write(&a_path, "1970-01-01 open Assets:DiskA CNY\n").expect("write a");
+    std::os::unix::fs::symlink(&a_path, &via_path).expect("via -> a");
+    std::os::unix::fs::symlink(&via_path, &alias_path).expect("alias -> via");
+    let main_text = "include \"via.zhang\"\ninclude \"a.zhang\"\n2024-01-01 * \"Probe\"\n  Assets:DiskA 0 CNY\n  Assets:UnsavedVia 0 CNY\n";
+    std::fs::write(&main_path, main_text).expect("write main");
+
+    let (via_uri, alias_uri, main_uri) = (
+        path_to_uri(&via_path).expect("via uri"),
+        path_to_uri(&alias_path).expect("alias uri"),
+        path_to_uri(&main_path).expect("main uri"),
+    );
+    let mut client = MemoryClient::start(default_opts(Some(dir.path().to_path_buf()), None), Duration::from_millis(20));
+    client.initialize(Some(dir.path()), None);
+    client.open_doc(&main_uri, "zhang", 1, main_text);
+    client.open_doc(&alias_uri, "zhang", 1, "1970-01-01 open Assets:InitialAlias CNY\n");
+    let _ = client.wait_hover_matching(&alias_uri, Position::new(0, 20), |s| s.contains("Assets:InitialAlias"));
+
+    // Atomically replace intermediate symlink `via.zhang` with a regular file and report only `via.zhang` CHANGED.
+    let tmp = dir.path().join("via.zhang.tmp");
+    std::fs::write(&tmp, "1970-01-01 open Assets:DiskVia CNY\n").expect("write tmp");
+    std::fs::rename(&tmp, &via_path).expect("atomic replace via");
+    client.notify::<DidChangeWatchedFiles>(DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: via_uri,
+            typ: FileChangeType::CHANGED,
+        }],
+    });
+    client.change_range(
+        &alias_uri,
+        2,
+        Range::new(Position::new(0, 0), Position::new(1, 0)),
+        "1970-01-01 open Assets:UnsavedVia CNY\n",
+    );
+
+    // `a.zhang` serves disk `Assets:DiskA` while `via.zhang` serves indirect `alias.zhang` overlay `Assets:UnsavedVia`.
+    let _ = client.wait_hover_matching(&main_uri, Position::new(3, 5), |s| s.contains("Assets:DiskA"));
+    let _ = client.wait_hover_matching(&main_uri, Position::new(4, 5), |s| s.contains("Assets:UnsavedVia"));
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[cfg(unix)]
+#[test]
+fn definition_stays_consistent_with_last_successful_snapshot_on_failed_owner() {
+    let dir = TempDir::new().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    let (real_path, alias_path, main_path) = (data_dir.join("real.zhang"), dir.path().join("alias.zhang"), dir.path().join("main.zhang"));
+    std::fs::write(&real_path, "1970-01-01 open Assets:Cash CNY\n").expect("write real");
+    std::os::unix::fs::symlink(&real_path, &alias_path).expect("symlink alias");
+    let main_text = "include \"data/real.zhang\"\n1970-01-01 open Expenses:Food\n2024-01-01 * \"Use\"\n  Expenses:Food 5 CNY\n  Assets:Cash -5 CNY\n";
+    std::fs::write(&main_path, main_text).expect("write main");
+
+    let (real_uri, alias_uri, main_uri) = (
+        path_to_uri(&real_path).expect("real uri"),
+        path_to_uri(&alias_path).expect("alias uri"),
+        path_to_uri(&main_path).expect("main uri"),
+    );
+    let mut client = MemoryClient::start(default_opts(Some(dir.path().to_path_buf()), None), Duration::from_millis(20));
+    client.initialize(Some(dir.path()), None);
+    client.open_doc(&main_uri, "zhang", 1, main_text);
+    client.open_doc(&real_uri, "zhang", 1, "1970-01-01 open Assets:Cash CNY\n");
+    let _ = client.wait_hover_matching(&main_uri, Position::new(4, 5), |s| s.contains("Assets:Cash"));
+
+    // Open alias B with invalid line 0 -> B becomes owner and reload fails; definition must still resolve to matching A, NOT B.
+    client.open_doc(&alias_uri, "zhang", 1, "BROKEN LINE ZERO !!!\n");
+    let _ = client.wait_diagnostics(Duration::from_secs(5), |p| p.uri == alias_uri && !p.diagnostics.is_empty());
+    let def1 = client.goto_definition(&main_uri, Position::new(4, 5)).expect("def still points to A");
+    assert!(matches!(def1, GotoDefinitionResponse::Link(ref l) if l[0].target_uri == real_uri));
+
+    // Close A while B stays broken -> no open buffer matches last valid snapshot -> definition must return None.
+    client.notify::<DidCloseTextDocument>(DidCloseTextDocumentParams {
+        text_document: TextDocumentIdentifier { uri: real_uri },
+    });
+    let _ = client.drain_publish_diagnostics(Duration::from_millis(80));
+    assert!(client.goto_definition(&main_uri, Position::new(4, 5)).is_none(), "must not jump to broken B");
+
+    // Fix B -> reload succeeds -> definition jumps cleanly to B.
+    client.change_range(
+        &alias_uri,
+        2,
+        Range::new(Position::new(0, 0), Position::new(1, 0)),
+        "1970-01-01 open Assets:Cash CNY\n",
+    );
+    let _ = client.wait_diagnostics(Duration::from_secs(5), |p| {
+        p.uri == alias_uri && p.version == Some(2) && p.diagnostics.is_empty()
+    });
+    let def2 = client.goto_definition(&main_uri, Position::new(4, 5)).expect("def points to fixed B");
+    assert!(matches!(def2, GotoDefinitionResponse::Link(ref l) if l[0].target_uri == alias_uri));
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_parent_directory_entry_resolves_identical_relative_includes() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().join("ledger");
+    let nested = root.join("data/2024");
+    std::fs::create_dir_all(&nested).expect("mkdir nested");
+    std::os::unix::fs::symlink(&nested, root.join("views")).expect("views -> data/2024");
+
+    let book_text = "option \"operating_currency\" \"USD\"\ninclude \"../shared.bean\"\n1970-01-01 open Expenses:Food\n2024-01-01 txn \"Lunch\"\n  Expenses:Food 5 USD\n  Assets:RootShared -5 USD\n";
+    std::fs::write(nested.join("book.bean"), book_text).expect("write book");
+    std::fs::write(root.join("shared.bean"), "1970-01-01 open Assets:RootShared USD\n").expect("write root shared");
+    std::fs::write(root.join("data/shared.bean"), "1970-01-01 open Assets:DataShared USD\n").expect("write data shared");
+    let abs_logical_entry = root.join("views/book.bean").to_string_lossy().into_owned();
+
+    let cases = [
+        (Workspace::new(Some(root.clone()), Some("views/book.bean".to_owned())), Vec::new(), None),
+        (Workspace::new(Some(root.clone()), Some(abs_logical_entry.clone())), Vec::new(), None),
+        (Workspace::new(None, None), vec![root.clone()], Some("views/book.bean".to_owned())),
+        (Workspace::new(None, None), vec![root.clone()], Some(abs_logical_entry)),
+    ];
+    for (mut ws, roots, entry_file) in cases {
+        ws.configure(roots, entry_file);
+        let target = ws.target().expect("configured target").clone();
+        assert_eq!((target.entry.as_str(), target.dialect), ("views/book.bean", CoreDialect::Beancount));
+        let source = Arc::new(OverlayDataSource::new(target.clone(), HashMap::new()));
+        let ledger = Ledger::load(target.root, target.entry, source).expect("load ledger");
+        assert!(ledger.errors.is_empty(), "unexpected errors: {:?}", ledger.errors);
+        let opens: Vec<&str> = ledger
+            .directives
+            .iter()
+            .filter_map(|d| match &d.data {
+                zhang_ast::Directive::Open(open) => Some(open.account.name()),
+                _ => None,
+            })
+            .collect();
+        assert!(opens.contains(&"Assets:RootShared") && !opens.contains(&"Assets:DataShared"));
+    }
+}
+
+#[test]
+fn duplicate_missing_includes_report_both_locations_and_clear_on_creation() {
+    let dir = TempDir::new().expect("tempdir");
+    let (a_path, b_path, missing_path, main_path) = (
+        dir.path().join("a.zhang"),
+        dir.path().join("b.zhang"),
+        dir.path().join("missing.zhang"),
+        dir.path().join("main.zhang"),
+    );
+    std::fs::write(&a_path, "include \"missing.zhang\"\n").expect("write a");
+    std::fs::write(&b_path, "include \"missing.zhang\"\n").expect("write b");
+    std::fs::write(
+        &main_path,
+        "option \"operating_currency\" \"CNY\"\n1970-01-01 open Assets:Cash CNY\n1970-01-01 open Expenses:Food\ninclude \"a.zhang\"\ninclude \"b.zhang\"\n",
+    )
+    .expect("write main");
+
+    let target = LedgerTarget::new(dir.path().to_path_buf(), "main.zhang".to_owned(), CoreDialect::Zhang);
+    let src1 = Arc::new(OverlayDataSource::new(target.clone(), HashMap::new()));
+    let l1 = Ledger::load(target.root.clone(), target.entry.clone(), src1).expect("load missing");
+    assert_eq!(l1.errors.len(), 2, "both a.zhang and b.zhang must report MissingInclude: {:?}", l1.errors);
+
+    // Creating missing.zhang clears both errors and loads its transaction exactly once.
+    std::fs::write(&missing_path, "2024-01-01 * \"Once\"\n  Expenses:Food 10 CNY\n  Assets:Cash -10 CNY\n").expect("write missing");
+    let src2 = Arc::new(OverlayDataSource::new(target.clone(), HashMap::new()));
+    let l2 = Ledger::load(target.root, target.entry, src2).expect("load present");
+    assert!(l2.errors.is_empty(), "missing include errors must clear: {:?}", l2.errors);
+    let tx_count = l2.directives.iter().filter(|d| matches!(d.data, zhang_ast::Directive::Transaction(_))).count();
+    assert_eq!(tx_count, 1, "created file included twice must still load once");
+}
+
+#[test]
+fn bare_cr_backend_load_updates_hover_definition_and_semantic_diagnostics() {
+    let dir = TempDir::new().expect("tempdir");
+    let accounts_path = dir.path().join("accounts.zhang");
+    let main_path = dir.path().join("main.zhang");
+    // Unopened disk file and opened main file both use classic bare-CR line endings.
+    std::fs::write(&accounts_path, "; header\r1970-01-01 open Assets:Cash CNY\r1970-01-01 open Expenses:Food\r").expect("write accounts");
+    let main_text = "option \"operating_currency\" \"CNY\"\rinclude \"accounts.zhang\"\r2024-01-01 * \"Shop\"\r  Expenses:Food 10 CNY\r  Assets:Cash -4 CNY\r";
+    std::fs::write(&main_path, main_text).expect("write main");
+    let (main_uri, accounts_uri) = (path_to_uri(&main_path).expect("main uri"), path_to_uri(&accounts_path).expect("acc uri"));
+
+    let mut client = MemoryClient::start(default_opts(Some(dir.path().to_path_buf()), None), Duration::from_millis(20));
+    client.initialize(Some(dir.path()), None);
+    client.open_doc(&main_uri, "zhang", 1, main_text);
+
+    let sem = client.wait_diagnostics(Duration::from_secs(5), |p| {
+        p.uri == main_uri && p.diagnostics.iter().any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE))
+    });
+    assert!(sem
+        .diagnostics
+        .iter()
+        .any(|d| d.message == "Transaction is Unbalanced" && d.range.start.line == 2));
+    let _ = client.wait_hover_matching(&main_uri, Position::new(4, 5), |s| s.contains("Assets:Cash"));
+    let def = client
+        .goto_definition(&main_uri, Position::new(4, 5))
+        .expect("definition into unopened bare-CR file");
+    assert!(matches!(def, GotoDefinitionResponse::Link(ref l) if l[0].target_uri == accounts_uri && l[0].target_range.start.line == 1));
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[test]
+fn long_cjk_line_with_many_tags_semantic_tokens_stay_linear() {
+    let mut line = String::from("2024-01-01 * \"星巴克😀长中文说明\" \"拿铁测试\"");
+    for i in 0..500usize {
+        line.push_str(&format!(" #标签{i}"));
+    }
+    line.push('\n');
+    let doc = OpenDocument::new(line, 1, Dialect::Zhang);
+    let t0 = Instant::now();
+    let SemanticTokensResult::Tokens(tokens) = semantic_tokens_full(&doc) else {
+        panic!("expected tokens");
+    };
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(tokens.data.len() >= 500, "expected >= 500 tokens, got {}", tokens.data.len());
+    let limit_ms = if cfg!(debug_assertions) { 150.0 } else { 15.0 };
+    assert!(
+        elapsed_ms < limit_ms,
+        "long CJK line semantic tokens took {:.2}ms (limit {}ms)",
+        elapsed_ms,
+        limit_ms
+    );
 }

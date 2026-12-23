@@ -60,7 +60,7 @@ impl NegotiatedCapabilities {
 
         Some(Hover {
             contents: HoverContents::Markup(MarkupContent { kind, value }),
-            range: Some(doc.line_map.utf16_range_to_lsp(&doc.text, result.start, result.end)),
+            range: Some(doc.line_map.utf16_range_to_lsp(result.start, result.end)),
         })
     }
 
@@ -73,8 +73,8 @@ impl NegotiatedCapabilities {
             let nested = raw
                 .into_iter()
                 .map(|sym| {
-                    let range = doc.line_map.utf16_range_to_lsp(&doc.text, sym.start, sym.end);
-                    let selection_range = doc.line_map.utf16_range_to_lsp(&doc.text, sym.start, sym.header_end.min(sym.end));
+                    let range = doc.line_map.utf16_range_to_lsp(sym.start, sym.end);
+                    let selection_range = doc.line_map.utf16_range_to_lsp(sym.start, sym.header_end.min(sym.end));
                     let detail = match (sym.date, sym.detail) {
                         (Some(date), Some(detail)) => Some(format!("{date} {detail}")),
                         (Some(date), None) if date != sym.name => Some(date),
@@ -95,7 +95,7 @@ impl NegotiatedCapabilities {
             let flat = raw
                 .into_iter()
                 .map(|sym| {
-                    let range = doc.line_map.utf16_range_to_lsp(&doc.text, sym.start, sym.end);
+                    let range = doc.line_map.utf16_range_to_lsp(sym.start, sym.end);
                     WireSymbolInformation {
                         name: sym.name,
                         kind: map_symbol_kind(sym.kind),
@@ -203,8 +203,8 @@ pub(crate) fn semantic_tokens_full(doc: &OpenDocument) -> SemanticTokensResult {
         if token.start >= token.end {
             continue;
         }
-        let start_pos = doc.line_map.utf16_to_position(&doc.text, token.start);
-        let end_pos = doc.line_map.utf16_to_position(&doc.text, token.end);
+        let start_pos = doc.line_map.utf16_to_position(token.start);
+        let end_pos = doc.line_map.utf16_to_position(token.end);
         let token_type = token.kind as u32;
 
         if start_pos.line == end_pos.line {
@@ -550,8 +550,8 @@ pub(crate) fn completion(doc: &OpenDocument, position: Position, context: &Ledge
     let analysis = doc.analysis_text();
     let list = Document::new(&analysis, doc.dialect).complete(offset, context)?;
 
-    let start_pos = doc.line_map.utf16_to_position(&doc.text, list.from);
-    let end_pos = doc.line_map.utf16_to_position(&doc.text, list.to.max(list.from));
+    let start_pos = doc.line_map.utf16_to_position(list.from);
+    let end_pos = doc.line_map.utf16_to_position(list.to.max(list.from));
 
     // Reject ranges that do not contain the cursor line (e.g. cursor at col 0 before a UTF-8 BOM).
     if start_pos.line > position.line || end_pos.line != position.line {
@@ -822,7 +822,7 @@ impl DefinitionRequest<'_> {
         };
 
         if self.caps.has_definition_link_support {
-            let origin_selection_range = Some(self.doc.line_map.utf16_range_to_lsp(&self.doc.text, def.start, def.end));
+            let origin_selection_range = Some(self.doc.line_map.utf16_range_to_lsp(def.start, def.end));
             Some(GotoDefinitionResponse::Link(vec![LocationLink {
                 origin_selection_range,
                 target_uri,

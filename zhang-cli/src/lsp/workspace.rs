@@ -177,7 +177,7 @@ impl Workspace {
         let canonical = canonicalize_best_effort(&path);
 
         if let Some(root) = explicit_root {
-            let Some(logical_rel) = path_in_ledger(&root, &logical_abs).filter(|p| !p.as_os_str().is_empty()) else {
+            let Some(logical_rel) = logical_relative_to_root(&root, &root, &path) else {
                 return false;
             };
             if path_in_ledger(&root, &canonical).filter(|p| !p.as_os_str().is_empty()).is_none() {
@@ -285,8 +285,8 @@ impl Workspace {
             }
             (None, Some(entry)) => {
                 let entry_path = Path::new(entry);
-                if !entry_path.is_absolute() {
-                    if let Some(ws_root) = self.workspace_roots.first() {
+                if let Some(ws_root) = self.workspace_roots.first() {
+                    if !entry_path.is_absolute() || logical_relative_to_root(ws_root, ws_root, entry_path).is_some() {
                         return resolve_explicit_pair(ws_root, entry);
                     }
                 }
@@ -316,20 +316,19 @@ impl Workspace {
 fn resolve_explicit_pair(root: &Path, entry: &str) -> WorkspaceState {
     let canonical_root = canonicalize_best_effort(root);
     let entry_path = Path::new(entry);
-    let (logical_rel, logical_abs) = if entry_path.is_absolute() {
-        let logical_abs = canonicalize_parent_keep_leaf(entry_path);
-        let Some(rel) = path_in_ledger(&canonical_root, &logical_abs).filter(|p| !p.as_os_str().is_empty()) else {
+    let logical_rel = if entry_path.is_absolute() {
+        let Some(rel) = logical_relative_to_root(root, &canonical_root, entry_path) else {
             return WorkspaceState::ExplicitFailed(format!("entry `{entry}` is outside root `{}`", canonical_root.display()));
         };
-        (rel, logical_abs)
+        rel
     } else {
         let Some(norm) = normalize_relative(entry_path).filter(|p| !p.as_os_str().is_empty()) else {
             return WorkspaceState::ExplicitFailed(format!("entry path escapes root: {entry}"));
         };
-        let joined = canonical_root.join(&norm);
-        (norm, joined)
+        norm
     };
 
+    let logical_abs = canonical_root.join(&logical_rel);
     let canonical_target = canonicalize_best_effort(&logical_abs);
     if path_in_ledger(&canonical_root, &canonical_target)
         .filter(|p| !p.as_os_str().is_empty())
@@ -343,6 +342,27 @@ fn resolve_explicit_pair(root: &Path, entry: &str) -> WorkspaceState {
         Err(err) => return WorkspaceState::ExplicitFailed(err.to_string()),
     };
     WorkspaceState::Configured(LedgerTarget::new(canonical_root, logical_entry, dialect))
+}
+
+/// Strip `raw_root`, `canonical_root`, or any ancestor resolving to `canonical_root` from an
+/// absolute path while preserving all logical directory segments inside the ledger root.
+fn logical_relative_to_root(raw_root: &Path, canonical_root: &Path, abs_path: &Path) -> Option<PathBuf> {
+    let abs_root = make_absolute(raw_root);
+    if let Ok(rel) = abs_path.strip_prefix(&abs_root) {
+        return normalize_relative(rel).filter(|p| !p.as_os_str().is_empty());
+    }
+    if let Ok(rel) = abs_path.strip_prefix(canonical_root) {
+        return normalize_relative(rel).filter(|p| !p.as_os_str().is_empty());
+    }
+    let mut ancestor = abs_path.parent();
+    while let Some(dir) = ancestor {
+        if canonicalize_best_effort(dir) == canonical_root {
+            let rel = abs_path.strip_prefix(dir).ok()?;
+            return normalize_relative(rel).filter(|p| !p.as_os_str().is_empty());
+        }
+        ancestor = dir.parent();
+    }
+    None
 }
 
 /// Convert a `zhang_core` dialect into a `zhang_syntax` dialect.

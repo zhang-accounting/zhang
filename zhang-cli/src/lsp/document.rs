@@ -31,6 +31,8 @@ pub(crate) struct LineSpan {
 #[derive(Debug, Clone)]
 pub(crate) struct LspLineMap {
     lines: Vec<LineSpan>,
+    /// Sorted UTF-16 document offsets of trailing surrogate code units for O(log k) boundary alignment.
+    surrogate_trails: Vec<u32>,
     total_bytes: usize,
     total_utf16: u32,
 }
@@ -40,6 +42,7 @@ impl LspLineMap {
     pub(crate) fn new(source: &str) -> Self {
         let bytes = source.as_bytes();
         let mut lines = Vec::new();
+        let mut surrogate_trails = Vec::new();
         let mut line_byte_start = 0usize;
         let mut line_utf16_start = 0u32;
         let mut cur_utf16 = 0u32;
@@ -82,7 +85,11 @@ impl LspLineMap {
                 line_byte_start = byte_end;
                 line_utf16_start = cur_utf16;
             } else {
-                cur_utf16 = cur_utf16.saturating_add(ch.len_utf16() as u32);
+                let width = ch.len_utf16() as u32;
+                if width == 2 {
+                    surrogate_trails.push(cur_utf16.saturating_add(1));
+                }
+                cur_utf16 = cur_utf16.saturating_add(width);
             }
         }
 
@@ -97,6 +104,7 @@ impl LspLineMap {
 
         Self {
             lines,
+            surrogate_trails,
             total_bytes: source.len(),
             total_utf16: cur_utf16,
         }
@@ -168,19 +176,21 @@ impl LspLineMap {
 
     /// Convert a UTF-16 document code unit offset into a 0-based LSP [`Position`],
     /// clamped to line content so it never falls inside a `\r\n` terminator and aligned
-    /// to character boundaries so it never lands inside a UTF-16 surrogate pair.
-    pub(crate) fn utf16_to_position(&self, source: &str, utf16_offset: u32) -> Position {
-        let clamped = utf16_offset.min(self.total_utf16);
+    /// in O(log k) so it never lands inside a UTF-16 surrogate pair.
+    pub(crate) fn utf16_to_position(&self, utf16_offset: u32) -> Position {
+        let mut clamped = utf16_offset.min(self.total_utf16);
+        if !self.surrogate_trails.is_empty() && self.surrogate_trails.binary_search(&clamped).is_ok() {
+            clamped = clamped.saturating_sub(1);
+        }
         let line_idx = self.lines.partition_point(|span| span.utf16_start <= clamped).saturating_sub(1);
         let span = self.lines[line_idx];
-        let raw_col = clamped.saturating_sub(span.utf16_start).min(span.content_utf16_len);
-        let col = align_utf16_column(source, span, raw_col);
+        let col = clamped.saturating_sub(span.utf16_start).min(span.content_utf16_len);
         Position::new(u32::try_from(line_idx).unwrap_or(u32::MAX), col)
     }
 
     /// Convert a UTF-16 document offset range `[start, end)` to an LSP [`Range`].
-    pub(crate) fn utf16_range_to_lsp(&self, source: &str, start: u32, end: u32) -> Range {
-        Range::new(self.utf16_to_position(source, start), self.utf16_to_position(source, end.max(start)))
+    pub(crate) fn utf16_range_to_lsp(&self, start: u32, end: u32) -> Range {
+        Range::new(self.utf16_to_position(start), self.utf16_to_position(end.max(start)))
     }
 
     /// Convert a UTF-8 byte range `[start, end)` to an LSP [`Range`].
@@ -294,24 +304,6 @@ pub(crate) fn utf16_len(slice: &str) -> u32 {
     } else {
         slice.chars().map(|ch| ch.len_utf16() as u32).sum()
     }
-}
-
-fn align_utf16_column(source: &str, span: LineSpan, raw_col: u32) -> u32 {
-    if raw_col == 0 || span.content_utf16_len as usize == span.content_end - span.byte_start {
-        return raw_col;
-    }
-    let mut utf16 = 0u32;
-    for ch in source[span.byte_start..span.content_end].chars() {
-        if utf16 >= raw_col {
-            return utf16;
-        }
-        let width = ch.len_utf16() as u32;
-        if utf16.saturating_add(width) > raw_col {
-            return utf16;
-        }
-        utf16 = utf16.saturating_add(width);
-    }
-    span.content_utf16_len
 }
 
 fn floor_char_boundary(source: &str, byte_offset: usize) -> usize {

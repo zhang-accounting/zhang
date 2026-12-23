@@ -39,7 +39,7 @@ pub(crate) fn syntax_diagnostics_for_text(text: &str, dialect: Dialect, line_map
     zhang_syntax::diagnostics(&analysis, dialect)
         .into_iter()
         .map(|diag| Diagnostic {
-            range: line_map.utf16_range_to_lsp(text, diag.start, diag.end),
+            range: line_map.utf16_range_to_lsp(diag.start, diag.end),
             severity: Some(match diag.severity {
                 Severity::Error => DiagnosticSeverity::ERROR,
                 Severity::Warning => DiagnosticSeverity::WARNING,

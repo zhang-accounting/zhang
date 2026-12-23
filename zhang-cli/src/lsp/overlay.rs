@@ -5,6 +5,7 @@
 //! root are never read or enumerated, while root-internal symlink aliases and case-insensitive
 //! spellings hit the same in-memory overlay buffer.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::TryFrom;
 use std::path::{Path, PathBuf};
@@ -33,7 +34,7 @@ use zhang_server::editor_context::EditorContextEntity;
 use zhang_server::error::ServerError;
 
 use crate::lsp::diagnostics::{syntax_diagnostics_for_text, SemanticCollector, SemanticFileDiagnostics, SEMANTIC_SOURCE};
-use crate::lsp::document::LspLineMap;
+use crate::lsp::document::{normalize_bare_cr, LspLineMap};
 use crate::lsp::workspace::{core_to_syntax_dialect, LedgerTarget};
 use crate::lsp::LspError;
 
@@ -160,11 +161,14 @@ impl DataSource for OverlayDataSource {
         };
         if let Some(text) = self.overlays.get(&canon_key) {
             self.record_text(&canon_key, Arc::clone(text));
-            return Ok(text.as_bytes().to_vec());
+            return Ok(normalize_bare_cr(text).as_bytes().to_vec());
         }
         let bytes = std::fs::read(&disk_path).map_err(|err| storage_error(&path, Access::Read, err.kind().into(), err))?;
         if let Ok(text) = std::str::from_utf8(&bytes) {
             self.record_text(&canon_key, Arc::from(text));
+            if let Cow::Owned(normalized) = normalize_bare_cr(text) {
+                return Ok(normalized.into_bytes());
+            }
         }
         Ok(bytes)
     }
@@ -187,13 +191,20 @@ impl DataSource for OverlayDataSource {
         let mut seen_canonical: HashSet<String> = HashSet::new();
         while let Some(file) = files.next(|dir| self.list_dir(dir))? {
             let logical_path = file.path();
-            if let Some((canon_key, _)) = self.target.resolve_within_root(&logical_path) {
-                if !seen_canonical.insert(canon_key) {
+            let canon_key = self.target.resolve_within_root(&logical_path).map(|(key, _)| key);
+            if let Some(key) = &canon_key {
+                if seen_canonical.contains(key) {
                     continue;
                 }
             }
             let content = self.get(logical_path);
+            let is_loaded = content.is_ok();
             files.read(file, content, &*self.data_type)?;
+            if is_loaded {
+                if let Some(key) = canon_key {
+                    seen_canonical.insert(key);
+                }
+            }
         }
         Ok(files.finish())
     }
@@ -223,6 +234,7 @@ pub(crate) struct ReloadJob {
 pub(crate) struct LedgerSnapshot {
     pub(crate) context: Arc<LedgerContext>,
     pub(crate) diagnostics: SemanticFileDiagnostics,
+    pub(crate) captured_texts: HashMap<String, Arc<str>>,
 }
 
 /// Result posted back from the background loader thread.
@@ -395,13 +407,17 @@ impl LoaderRunner {
         })?;
         let context = Arc::new(LedgerContext::from(entity));
 
-        let captured = source.captured_texts();
-        let diagnostics = SemanticCollector::new(&ledger, &target, &captured).collect();
+        let captured_texts = source.captured_texts();
+        let diagnostics = SemanticCollector::new(&ledger, &target, &captured_texts).collect();
         if !ledger.errors.is_empty() {
             warn!("ledger load generation={} produced {} semantic error(s)", job.generation, ledger.errors.len());
         }
 
-        Ok(LedgerSnapshot { context, diagnostics })
+        Ok(LedgerSnapshot {
+            context,
+            diagnostics,
+            captured_texts,
+        })
     }
 }
 
