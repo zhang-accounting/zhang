@@ -97,7 +97,7 @@ pub struct EditorDefinitionEntity {
     /// the file by its path within the ledger, as `/api/files` lists it
     pub file: String,
     /// the 1-based line of the directive
-    pub line: usize,
+    pub line: u32,
 }
 
 impl EditorContextEntity {
@@ -239,11 +239,9 @@ impl<'a> Definitions<'a> {
         if span.start >= span.end || span.content.is_empty() {
             return None;
         }
+        let line = u32::try_from(span.line?).ok()?;
         let file = self.files.entry(span.filename.as_deref()?).or_insert_with(|| loaded_file(self.ledger, span));
-        Some(EditorDefinitionEntity {
-            file: file.clone()?,
-            line: span.line?,
-        })
+        Some(EditorDefinitionEntity { file: file.clone()?, line })
     }
 }
 
@@ -251,7 +249,7 @@ impl From<EditorDefinitionEntity> for zhang_lsp::Location {
     fn from(definition: EditorDefinitionEntity) -> Self {
         Self {
             file: definition.file,
-            line: u32::try_from(definition.line).unwrap_or(u32::MAX),
+            line: definition.line,
         }
     }
 }

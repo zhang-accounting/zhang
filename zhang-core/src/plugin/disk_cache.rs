@@ -55,10 +55,16 @@ pub const SOFT_LIMIT: u64 = 128 * MIB;
 static SHARED: OnceLock<Option<Cache>> = OnceLock::new();
 
 /// The disk cache every plugin compiles with, set up from the environment at the first call (or by
-/// [`set_up_serving`]): none when [`CACHE_DIR_ENV`] turns it off, or when it cannot be had, which the first call logs as
-/// a warning.
+/// [`set_up_serving`]): none when [`CACHE_DIR_ENV`] turns it off, when [`disable_shared`] turned it off, or when it
+/// cannot be had, which the first call logs as a warning.
 pub fn shared() -> Option<&'static Cache> {
     shared_for(None)
+}
+
+/// Turn off the process-wide compiled-code disk cache before its first use, without creating directories or probing
+/// the filesystem. Read-only access to already-cached remote plugin downloads is unaffected.
+pub fn disable_shared() {
+    let _ = SHARED.set(None);
 }
 
 /// The disk cache every plugin compiles with, set up now for a server serving the ledger in `ledger_root`, a folder of

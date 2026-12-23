@@ -1,17 +1,25 @@
-//! In-memory unsaved buffer overlay [`DataSource`] and debounced background ledger loader.
+//! In-memory unsaved buffer overlay [`DataSource`] and bounded debounced background ledger loader.
+//!
+//! File reads, directory listings, overlay lookups, and post-load diagnostic span resolution all
+//! share [`LedgerTarget`]'s canonical root-bounded identity checks: symlinks escaping the ledger
+//! root are never read or enumerated, while root-internal symlink aliases and case-insensitive
+//! spellings hit the same in-memory overlay buffer.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
+use std::convert::TryFrom;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use beancount::Beancount;
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, Sender};
 use log::{debug, warn};
+use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range};
+use thiserror::Error;
 use zhang_ast::{Directive, SpanInfo, Spanned};
 use zhang_core::clock::Clock;
-use zhang_core::data_source::{normalize_relative, slashed, DataSource, LedgerFiles, LoadResult, SourceEntry};
+use zhang_core::data_source::{DataSource, LedgerFiles, LoadResult, SourceEntry};
 use zhang_core::data_type::text::ZhangDataType;
 use zhang_core::data_type::{DataType, Dialect as CoreDialect};
 use zhang_core::error::{storage_error, Access, IoErrorIntoZhangError};
@@ -21,49 +29,96 @@ use zhang_core::{ZhangError, ZhangResult};
 use zhang_lsp::LedgerContext;
 use zhang_server::analysis::load_options;
 use zhang_server::editor_context::EditorContextEntity;
+use zhang_server::error::ServerError;
 
-use crate::lsp::diagnostics::{collect_semantic_diagnostics, SemanticFileDiagnostics};
+use crate::lsp::diagnostics::{syntax_diagnostics_for_text, SemanticCollector, SemanticFileDiagnostics, SEMANTIC_SOURCE};
+use crate::lsp::document::LspLineMap;
+use crate::lsp::workspace::{core_to_syntax_dialect, LedgerTarget};
+use crate::lsp::LspError;
 
 /// Default debounce window for background ledger reloads (150–300 ms target).
 pub(crate) const RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 
-/// Read-only [`DataSource`] overlaying unsaved LSP document buffers over the local filesystem.
+/// Structured errors raised during background ledger loading.
+#[derive(Debug, Error)]
+pub(crate) enum LoadError {
+    #[error("failed to load ledger: {0}")]
+    Ledger(#[from] ZhangError),
+
+    #[error("failed to extract editor context: {0}")]
+    EditorContext(#[from] ServerError),
+}
+
+/// Structured failure outcome returned from a background reload, preserving any
+/// parse/UTF-8 diagnostics discovered on unopened or included files.
+#[derive(Debug)]
+pub(crate) struct ReloadFailure {
+    pub(crate) error: LoadError,
+    pub(crate) diagnostics: SemanticFileDiagnostics,
+}
+
+/// Read-only [`DataSource`] overlaying shared immutable LSP document buffers over the local filesystem.
 ///
-/// Unsaved open files are served directly from memory keyed by their ledger-relative
-/// `slashed` path; unopened files and wildcard `include` directory listings fall back
-/// to the local disk while merging any unsaved overlay files into directory listings.
+/// Every path is canonicalized and verified to stay strictly within `target.root`.
+/// Captured file texts from the load are retained in `captured` so diagnostic mapping
+/// reuses the exact same-generation content without re-reading disk.
 pub(crate) struct OverlayDataSource {
-    root: PathBuf,
+    target: LedgerTarget,
     data_type: Box<dyn DataType<Carrier = String> + Send + Sync>,
-    overlays: HashMap<String, Vec<u8>>,
+    overlays: HashMap<String, Arc<str>>,
+    captured: Mutex<HashMap<String, Arc<str>>>,
 }
 
 impl OverlayDataSource {
-    pub(crate) fn new(root: PathBuf, dialect: CoreDialect, overlays: HashMap<String, Vec<u8>>) -> Self {
-        let data_type: Box<dyn DataType<Carrier = String> + Send + Sync> = match dialect {
+    pub(crate) fn new(target: LedgerTarget, overlays: HashMap<String, Arc<str>>) -> Self {
+        let data_type: Box<dyn DataType<Carrier = String> + Send + Sync> = match target.dialect {
             CoreDialect::Zhang => Box::new(ZhangDataType {}),
             CoreDialect::Beancount => Box::new(Beancount::default()),
         };
-        Self { root, data_type, overlays }
+        Self {
+            target,
+            data_type,
+            overlays,
+            captured: Mutex::new(HashMap::new()),
+        }
     }
 
-    fn resolve_within_root(&self, path: &str) -> Option<(String, PathBuf)> {
-        let normalized = normalize_relative(Path::new(path))?;
-        let key = slashed(&normalized);
-        let disk = self.root.join(&normalized);
-        Some((key, disk))
+    /// Clone the captured file texts actually read during the load (keyed by canonical relative path).
+    pub(crate) fn captured_texts(&self) -> HashMap<String, Arc<str>> {
+        self.captured.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
-    /// List entries of `rel_dir` (relative to `root`), merging disk entries with overlay paths.
-    fn list_dir(&self, root: &Path, rel_dir: &Path) -> ZhangResult<Vec<SourceEntry>> {
+    fn record_text(&self, key: &str, text: Arc<str>) {
+        self.captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.to_owned(), text);
+    }
+
+    /// List entries of `rel_dir` (relative to `target.root`), skipping symlinks that escape the root
+    /// and merging any unsaved overlay files under that directory.
+    fn list_dir(&self, rel_dir: &Path) -> ZhangResult<Vec<SourceEntry>> {
+        let Some((canon_dir_key, disk_dir)) = self.target.resolve_dir_within_root(rel_dir) else {
+            return Ok(Vec::new());
+        };
         let mut merged: BTreeMap<String, bool> = BTreeMap::new();
-        let disk_dir = root.join(rel_dir);
         match std::fs::read_dir(&disk_dir) {
             Ok(entries) => {
                 for entry in entries {
                     let entry = entry.with_path(&disk_dir)?;
+                    let entry_path = entry.path();
+                    let is_dir = entry_path.is_dir();
+                    // Never enumerate symlinks whose canonical target escapes the ledger root.
+                    let within = if is_dir {
+                        let candidate = rel_dir.join(entry.file_name());
+                        self.target.resolve_dir_within_root(&candidate).is_some()
+                    } else {
+                        self.target.canonical_relative_key(&entry_path).is_some()
+                    };
+                    if !within {
+                        continue;
+                    }
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let is_dir = entry.path().is_dir();
                     merged.insert(name, is_dir);
                 }
             }
@@ -71,13 +126,12 @@ impl OverlayDataSource {
             Err(err) => return Err(err).with_path(&disk_dir),
         }
 
-        // Merge any unsaved overlay files residing under `rel_dir` so wildcard `include` sees them.
-        let dir_prefix = slashed(rel_dir);
+        // Merge unsaved overlay files residing under `canon_dir_key` so wildcard `include` sees them.
         for key in self.overlays.keys() {
-            let remainder = if dir_prefix.is_empty() {
+            let remainder = if canon_dir_key.is_empty() {
                 Some(key.as_str())
             } else {
-                key.strip_prefix(&dir_prefix).and_then(|rest| rest.strip_prefix('/'))
+                key.strip_prefix(&canon_dir_key).and_then(|rest| rest.strip_prefix('/'))
             };
             if let Some(rest) = remainder {
                 if let Some((child_dir, _)) = rest.split_once('/') {
@@ -100,13 +154,18 @@ impl DataSource for OverlayDataSource {
     }
 
     fn get(&self, path: String) -> ZhangResult<Vec<u8>> {
-        let Some((key, disk_path)) = self.resolve_within_root(&path) else {
+        let Some((canon_key, disk_path)) = self.target.resolve_within_root(&path) else {
             return Err(ZhangError::FileNotFound);
         };
-        if let Some(bytes) = self.overlays.get(&key) {
-            return Ok(bytes.clone());
+        if let Some(text) = self.overlays.get(&canon_key) {
+            self.record_text(&canon_key, Arc::clone(text));
+            return Ok(text.as_bytes().to_vec());
         }
-        std::fs::read(&disk_path).map_err(|err| storage_error(&path, Access::Read, err.kind().into(), err))
+        let bytes = std::fs::read(&disk_path).map_err(|err| storage_error(&path, Access::Read, err.kind().into(), err))?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            self.record_text(&canon_key, Arc::from(text));
+        }
+        Ok(bytes)
     }
 
     fn local_root(&self, entry: &Path) -> Option<PathBuf> {
@@ -114,18 +173,17 @@ impl DataSource for OverlayDataSource {
     }
 
     fn list(&self, path: String, max_entries: usize) -> ZhangResult<Vec<SourceEntry>> {
-        let rel = normalize_relative(Path::new(&path)).ok_or(ZhangError::FileNotFound)?;
-        let entries = self.list_dir(&self.root, &rel)?;
+        let entries = self.list_dir(Path::new(&path))?;
         if entries.len() > max_entries {
             return Err(ZhangError::TooLarge(format!("directory {path:?} has more than {max_entries} entries")));
         }
         Ok(entries)
     }
 
-    fn load(&self, entry: String, endpoint: String) -> ZhangResult<LoadResult> {
-        let root = PathBuf::from(entry);
-        let mut files = LedgerFiles::new(root.clone(), &endpoint);
-        while let Some(file) = files.next(|dir| self.list_dir(&root, dir))? {
+    fn load(&self, _entry: String, endpoint: String) -> ZhangResult<LoadResult> {
+        let root = self.target.root.clone();
+        let mut files = LedgerFiles::new(root, &endpoint);
+        while let Some(file) = files.next(|dir| self.list_dir(dir))? {
             let content = self.get(file.path());
             files.read(file, content, &*self.data_type)?;
         }
@@ -140,10 +198,8 @@ impl DataSource for OverlayDataSource {
 /// Request queued from the LSP foreground loop to the background loader thread.
 pub(crate) struct ReloadJob {
     pub(crate) generation: u64,
-    pub(crate) root: PathBuf,
-    pub(crate) entry: String,
-    pub(crate) dialect: CoreDialect,
-    pub(crate) overlays: HashMap<String, Vec<u8>>,
+    pub(crate) target: LedgerTarget,
+    pub(crate) overlays: HashMap<String, Arc<str>>,
     pub(crate) immediate: bool,
 }
 
@@ -151,131 +207,336 @@ pub(crate) struct ReloadJob {
 pub(crate) struct LedgerSnapshot {
     pub(crate) context: Arc<LedgerContext>,
     pub(crate) diagnostics: SemanticFileDiagnostics,
-    pub(crate) visited_files: HashSet<String>,
 }
 
 /// Result posted back from the background loader thread.
 pub(crate) struct ReloadResult {
     pub(crate) generation: u64,
-    pub(crate) outcome: Result<LedgerSnapshot, String>,
+    pub(crate) outcome: Result<LedgerSnapshot, ReloadFailure>,
 }
 
-/// Single-threaded debounced background loader for `Ledger::load_with_options`.
+/// Single-slot mailbox keeping only the most recent pending [`ReloadJob`].
+struct PendingSlot {
+    state: Mutex<PendingState>,
+    notify: Condvar,
+}
+
+struct PendingState {
+    job: Option<ReloadJob>,
+    closed: bool,
+}
+
+impl PendingSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PendingState { job: None, closed: false }),
+            notify: Condvar::new(),
+        }
+    }
+
+    /// Overwrite any superseded pending job with `job` in O(1) memory.
+    fn put(&self, job: ReloadJob) {
+        let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.closed {
+            guard.job = Some(job);
+            self.notify.notify_one();
+        }
+    }
+
+    /// Mark closed, discard any unstarted pending job, and wake the worker immediately.
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.closed = true;
+        guard.job = None;
+        self.notify.notify_all();
+    }
+
+    /// Wait for the next job, coalescing bursts for `debounce` unless an immediate job arrives.
+    fn take_debounced(&self, debounce: Duration) -> Option<ReloadJob> {
+        let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if guard.closed {
+                return None;
+            }
+            if guard.job.is_some() {
+                break;
+            }
+            guard = self.notify.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+
+        let mut latest = guard.job.take()?;
+        if latest.immediate || debounce.is_zero() {
+            return Some(latest);
+        }
+
+        let mut deadline = Instant::now() + debounce;
+        loop {
+            if guard.closed {
+                return None;
+            }
+            if let Some(newer) = guard.job.take() {
+                let immediate = newer.immediate;
+                latest = newer;
+                if immediate {
+                    return Some(latest);
+                }
+                deadline = Instant::now() + debounce;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Some(latest);
+            }
+            let (next_guard, timeout) = self.notify.wait_timeout(guard, remaining).unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+            if timeout.timed_out() && guard.job.is_none() {
+                return (!guard.closed).then_some(latest);
+            }
+        }
+    }
+}
+
+/// Bounded single-slot result handoff from the background worker to the foreground loop.
+struct ResultSlot {
+    latest: Mutex<Option<ReloadResult>>,
+}
+
+impl ResultSlot {
+    fn new() -> Self {
+        Self { latest: Mutex::new(None) }
+    }
+
+    fn store(&self, result: ReloadResult) {
+        *self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+    }
+
+    fn take(&self) -> Option<ReloadResult> {
+        self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+    }
+}
+
+/// Background thread runner executing debounced ledger loads.
+struct LoaderRunner {
+    pending: Arc<PendingSlot>,
+    result_slot: Arc<ResultSlot>,
+    wakeup_tx: Sender<()>,
+    plugin_policy: Arc<PluginPolicy>,
+    debounce: Duration,
+    #[cfg(test)]
+    extra_delay: Duration,
+}
+
+impl LoaderRunner {
+    fn run(self) {
+        while let Some(job) = self.pending.take_debounced(self.debounce) {
+            #[cfg(test)]
+            if !self.extra_delay.is_zero() {
+                std::thread::sleep(self.extra_delay);
+            }
+            let generation = job.generation;
+            let outcome = self.execute(job);
+            self.result_slot.store(ReloadResult { generation, outcome });
+            // Bounded(1) wakeup: if a notification is already queued, the slot already holds the latest result.
+            match self.wakeup_tx.try_send(()) {
+                Ok(()) | Err(crossbeam_channel::TrySendError::Full(())) => {}
+                Err(crossbeam_channel::TrySendError::Disconnected(())) => break,
+            }
+        }
+    }
+
+    fn execute(&self, job: ReloadJob) -> Result<LedgerSnapshot, ReloadFailure> {
+        debug!(
+            "reloading ledger generation={} root={} entry={}",
+            job.generation,
+            job.target.root.display(),
+            job.target.entry
+        );
+        let target = job.target;
+        let source = Arc::new(OverlayDataSource::new(target.clone(), job.overlays));
+        let options = load_options(Arc::clone(&self.plugin_policy));
+
+        let ledger = match Ledger::load_with_options(target.root.clone(), target.entry.clone(), source.clone(), Clock::System, options) {
+            Ok(ledger) => ledger,
+            Err(err) => {
+                let captured = source.captured_texts();
+                let diagnostics = failure_diagnostics(&err, &target, &captured);
+                return Err(ReloadFailure {
+                    error: LoadError::Ledger(err),
+                    diagnostics,
+                });
+            }
+        };
+
+        let entity = EditorContextEntity::of(&ledger).map_err(|err| ReloadFailure {
+            error: LoadError::EditorContext(err),
+            diagnostics: HashMap::new(),
+        })?;
+        let context = Arc::new(LedgerContext::from(entity));
+
+        let captured = source.captured_texts();
+        let diagnostics = SemanticCollector::new(&ledger, &target, &captured).collect();
+        if !ledger.errors.is_empty() {
+            warn!("ledger load generation={} produced {} semantic error(s)", job.generation, ledger.errors.len());
+        }
+
+        Ok(LedgerSnapshot { context, diagnostics })
+    }
+}
+
+/// Derive file diagnostics when `Ledger::load_with_options` fails with a parse or UTF-8 error,
+/// ensuring unopened included files still surface actionable diagnostics to the client.
+fn failure_diagnostics(err: &ZhangError, target: &LedgerTarget, captured: &HashMap<String, Arc<str>>) -> SemanticFileDiagnostics {
+    let mut out = SemanticFileDiagnostics::new();
+    match err {
+        ZhangError::PestError { path, msg } => {
+            let rel_path = resolve_error_path(path, target);
+            let mut diags = captured
+                .get(&rel_path)
+                .map(|text| {
+                    let line_map = LspLineMap::new(text);
+                    syntax_diagnostics_for_text(text, core_to_syntax_dialect(target.dialect), &line_map)
+                })
+                .unwrap_or_default();
+            if diags.is_empty() {
+                diags.push(Diagnostic {
+                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    code: Some(lsp_types::NumberOrString::String("ParseError".to_owned())),
+                    source: Some(SEMANTIC_SOURCE.to_owned()),
+                    message: msg.clone(),
+                    ..Diagnostic::default()
+                });
+            }
+            out.insert(rel_path, diags);
+        }
+        ZhangError::InvalidUtf8 { path, line } => {
+            let rel_path = resolve_error_path(path, target);
+            let zero_line = u32::try_from(line.saturating_sub(1)).unwrap_or(0);
+            let pos = Position::new(zero_line, 0);
+            out.insert(
+                rel_path,
+                vec![Diagnostic {
+                    range: Range::new(pos, pos),
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    code: Some(lsp_types::NumberOrString::String("InvalidUtf8".to_owned())),
+                    source: Some(SEMANTIC_SOURCE.to_owned()),
+                    message: err.to_string(),
+                    ..Diagnostic::default()
+                }],
+            );
+        }
+        _ => {}
+    }
+    out
+}
+
+fn resolve_error_path(raw: &str, target: &LedgerTarget) -> String {
+    target
+        .resolve_within_root(raw)
+        .map(|(canon, _)| canon)
+        .or_else(|| target.canonical_relative_key(Path::new(raw)))
+        .unwrap_or_else(|| target.entry.clone())
+}
+
+/// Single-threaded bounded debounced background loader for `Ledger::load_with_options`.
 pub(crate) struct ReloadWorker {
-    job_tx: Option<Sender<ReloadJob>>,
-    result_rx: Receiver<ReloadResult>,
+    pending: Arc<PendingSlot>,
+    result_slot: Arc<ResultSlot>,
+    wakeup_rx: Receiver<()>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ReloadWorker {
     /// Spawn the background loader thread with `plugin_policy` and `debounce` delay.
     pub(crate) fn spawn(plugin_policy: Arc<PluginPolicy>, debounce: Duration) -> std::io::Result<Self> {
-        let (job_tx, job_rx) = crossbeam_channel::unbounded::<ReloadJob>();
-        let (result_tx, result_rx) = crossbeam_channel::unbounded::<ReloadResult>();
-        let handle = std::thread::Builder::new()
-            .name("zhang-lsp-loader".to_owned())
-            .spawn(move || worker_loop(job_rx, result_tx, plugin_policy, debounce))?;
+        Self::spawn_inner(plugin_policy, debounce, Duration::ZERO)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_with_delay(plugin_policy: Arc<PluginPolicy>, debounce: Duration, extra_delay: Duration) -> std::io::Result<Self> {
+        Self::spawn_inner(plugin_policy, debounce, extra_delay)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_failing_for_test() -> std::io::Result<Self> {
+        let pending = Arc::new(PendingSlot::new());
+        let result_slot = Arc::new(ResultSlot::new());
+        let (wakeup_tx, wakeup_rx) = crossbeam_channel::bounded::<()>(1);
+        let handle = std::thread::Builder::new().name("zhang-lsp-loader-test-exit".to_owned()).spawn(move || {
+            drop(wakeup_tx);
+        })?;
         Ok(Self {
-            job_tx: Some(job_tx),
-            result_rx,
+            pending,
+            result_slot,
+            wakeup_rx,
             handle: Some(handle),
         })
     }
 
-    /// Enqueue a new reload job. Newer jobs supersede older pending jobs during debounce.
+    fn spawn_inner(plugin_policy: Arc<PluginPolicy>, debounce: Duration, extra_delay: Duration) -> std::io::Result<Self> {
+        let pending = Arc::new(PendingSlot::new());
+        let result_slot = Arc::new(ResultSlot::new());
+        let (wakeup_tx, wakeup_rx) = crossbeam_channel::bounded::<()>(1);
+
+        let runner = LoaderRunner {
+            pending: Arc::clone(&pending),
+            result_slot: Arc::clone(&result_slot),
+            wakeup_tx,
+            plugin_policy,
+            debounce,
+            #[cfg(test)]
+            extra_delay,
+        };
+        #[cfg(not(test))]
+        let _ = extra_delay;
+
+        let handle = std::thread::Builder::new().name("zhang-lsp-loader".to_owned()).spawn(move || runner.run())?;
+        Ok(Self {
+            pending,
+            result_slot,
+            wakeup_rx,
+            handle: Some(handle),
+        })
+    }
+
+    /// Enqueue a reload job, replacing any unstarted older job in the single pending slot.
     pub(crate) fn schedule(&self, job: ReloadJob) {
-        if let Some(tx) = &self.job_tx {
-            let _ = tx.send(job);
-        }
+        self.pending.put(job);
     }
 
-    /// Channel receiving completed background reload results.
-    pub(crate) fn receiver(&self) -> &Receiver<ReloadResult> {
-        &self.result_rx
+    /// Bounded wakeup channel indicating that [`Self::take_result`] has a fresh result (or disconnected on worker exit).
+    pub(crate) fn wakeup_receiver(&self) -> &Receiver<()> {
+        &self.wakeup_rx
     }
 
-    /// Stop the worker thread and wait for it to finish cleanly.
-    pub(crate) fn shutdown(mut self) {
-        drop(self.job_tx.take());
+    /// Take the latest completed reload result, if any.
+    pub(crate) fn take_result(&self) -> Option<ReloadResult> {
+        self.result_slot.take()
+    }
+
+    /// Join the worker thread if it has already exited or after closing the slot, propagating any panic.
+    pub(crate) fn join(&mut self) -> Result<(), LspError> {
+        self.pending.close();
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            handle
+                .join()
+                .map_err(|_| LspError::LoaderDisconnected("background loader thread panicked".to_owned()))?;
         }
+        Ok(())
+    }
+
+    /// Number of queued pending jobs (`0` or `1` — guaranteed bounded).
+    #[cfg(test)]
+    pub(crate) fn pending_count(&self) -> usize {
+        let guard = self.pending.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        usize::from(guard.job.is_some())
     }
 }
 
 impl Drop for ReloadWorker {
     fn drop(&mut self) {
-        drop(self.job_tx.take());
+        self.pending.close();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
-}
-
-fn worker_loop(job_rx: Receiver<ReloadJob>, result_tx: Sender<ReloadResult>, plugin_policy: Arc<PluginPolicy>, debounce: Duration) {
-    while let Ok(mut pending) = job_rx.recv() {
-        // Coalesce bursts of edits within the debounce window unless an immediate reload was requested.
-        if !pending.immediate && !debounce.is_zero() {
-            let mut deadline = Instant::now() + debounce;
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match job_rx.recv_timeout(remaining) {
-                    Ok(newer) => {
-                        let immediate = newer.immediate;
-                        pending = newer;
-                        if immediate {
-                            break;
-                        }
-                        deadline = Instant::now() + debounce;
-                    }
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-            }
-        }
-        // Drain any already-queued newer jobs before starting the load.
-        while let Ok(newer) = job_rx.try_recv() {
-            pending = newer;
-        }
-
-        let generation = pending.generation;
-        let outcome = execute_load(pending, &plugin_policy);
-        if result_tx.send(ReloadResult { generation, outcome }).is_err() {
-            break;
-        }
-    }
-}
-
-fn execute_load(job: ReloadJob, plugin_policy: &Arc<PluginPolicy>) -> Result<LedgerSnapshot, String> {
-    debug!("reloading ledger generation={} root={} entry={}", job.generation, job.root.display(), job.entry);
-    let overlays_for_diags = job.overlays.clone();
-    let root = job.root.clone();
-    let entry = job.entry.clone();
-    let source = Arc::new(OverlayDataSource::new(root.clone(), job.dialect, job.overlays));
-    let options = load_options(plugin_policy.clone());
-
-    let ledger = Ledger::load_with_options(root.clone(), entry.clone(), source, Clock::System, options).map_err(|err| format!("ledger load failed: {err}"))?;
-    let entity = EditorContextEntity::of(&ledger).map_err(|err| format!("editor context failed: {err}"))?;
-    let context = Arc::new(LedgerContext::from(entity));
-
-    let diagnostics = collect_semantic_diagnostics(&ledger, &root, &entry, &overlays_for_diags);
-    let visited_files = ledger
-        .visited_files
-        .iter()
-        .filter_map(|path| ledger.path_in_ledger(path))
-        .map(|rel| slashed(&rel))
-        .collect();
-
-    if !ledger.errors.is_empty() {
-        warn!("ledger load generation={} produced {} semantic error(s)", job.generation, ledger.errors.len());
-    }
-
-    Ok(LedgerSnapshot {
-        context,
-        diagnostics,
-        visited_files,
-    })
 }

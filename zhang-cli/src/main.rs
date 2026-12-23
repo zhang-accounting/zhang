@@ -19,7 +19,7 @@ use zhang_server::ServeConfig;
 use crate::opendal::OpendalDataSource;
 
 mod allocator;
-pub mod lsp;
+mod lsp;
 pub mod opendal;
 pub mod plugin;
 
@@ -193,10 +193,7 @@ impl Opts {
                 }
             }
             Opts::Plugin(opts) => plugin::run(opts).await.map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
-            Opts::Lsp(opts) => spawn_blocking(move || lsp::run_stdio(opts))
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
+            Opts::Lsp(_) => Err("`zhang lsp` must be invoked via the synchronous CLI entry point".into()),
         }
     }
 }
@@ -411,7 +408,7 @@ fn main() -> ExitCode {
 
     if let Opts::Lsp(lsp_opts) = opts {
         return match lsp::run_stdio(lsp_opts) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(code) => code,
             Err(e) => {
                 eprintln!("error: {e}");
                 ExitCode::FAILURE

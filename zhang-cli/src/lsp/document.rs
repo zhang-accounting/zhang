@@ -1,85 +1,142 @@
 //! Open document state, incremental text synchronization, and UTF-16 position mapping.
+//!
+//! Recognizes all three LSP line break sequences (`\r\n`, `\n`, and `\r`) and guarantees
+//! that reverse coordinate conversions never land inside a `\r\n` pair or a UTF-16 surrogate pair.
 
 use std::convert::TryFrom;
+use std::sync::Arc;
 
 use lsp_types::{Position, Range, TextDocumentContentChangeEvent};
 use zhang_syntax::lex::BOM;
 use zhang_syntax::Dialect;
 
+/// Byte and UTF-16 metadata for one 0-based line of a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LineSpan {
+    /// Start byte offset of the line.
+    pub(crate) byte_start: usize,
+    /// Exclusive end byte offset of the line content (excluding `\r\n`, `\n`, or `\r`).
+    pub(crate) content_end: usize,
+    /// Exclusive end byte offset of the line including its line terminator.
+    pub(crate) byte_end: usize,
+    /// Cumulative UTF-16 code unit offset of `byte_start`.
+    pub(crate) utf16_start: u32,
+    /// UTF-16 length of `source[byte_start..content_end]`.
+    pub(crate) content_utf16_len: u32,
+}
+
 /// Precomputed 0-based line table mapping between UTF-8 byte offsets,
 /// UTF-16 document code unit offsets, and LSP `(line, utf16_character)` positions.
 #[derive(Debug, Clone)]
 pub(crate) struct LspLineMap {
-    /// `(byte_start, utf16_start)` for each 0-based line.
-    lines: Vec<(usize, u32)>,
+    lines: Vec<LineSpan>,
     total_bytes: usize,
     total_utf16: u32,
 }
 
 impl LspLineMap {
-    /// Build a line map over `source` in a single linear scan.
+    /// Build a line map over `source` in a single linear scan supporting `\r\n`, `\n`, and `\r`.
     pub(crate) fn new(source: &str) -> Self {
-        let mut lines = vec![(0, 0)];
-        let mut utf16 = 0u32;
-        for (byte_idx, ch) in source.char_indices() {
-            utf16 = utf16.saturating_add(ch.len_utf16() as u32);
-            if ch == '\n' {
-                lines.push((byte_idx + 1, utf16));
+        let bytes = source.as_bytes();
+        let mut lines = Vec::new();
+        let mut line_byte_start = 0usize;
+        let mut line_utf16_start = 0u32;
+        let mut cur_utf16 = 0u32;
+
+        let mut chars = source.char_indices().peekable();
+        while let Some((byte_idx, ch)) = chars.next() {
+            if ch == '\r' {
+                let content_end = byte_idx;
+                let content_utf16_len = cur_utf16.saturating_sub(line_utf16_start);
+                let is_crlf = bytes.get(byte_idx + 1) == Some(&b'\n');
+                let eol_len = if is_crlf {
+                    let _ = chars.next();
+                    2
+                } else {
+                    1
+                };
+                let byte_end = byte_idx + eol_len;
+                cur_utf16 = cur_utf16.saturating_add(eol_len as u32);
+                lines.push(LineSpan {
+                    byte_start: line_byte_start,
+                    content_end,
+                    byte_end,
+                    utf16_start: line_utf16_start,
+                    content_utf16_len,
+                });
+                line_byte_start = byte_end;
+                line_utf16_start = cur_utf16;
+            } else if ch == '\n' {
+                let content_end = byte_idx;
+                let content_utf16_len = cur_utf16.saturating_sub(line_utf16_start);
+                let byte_end = byte_idx + 1;
+                cur_utf16 = cur_utf16.saturating_add(1);
+                lines.push(LineSpan {
+                    byte_start: line_byte_start,
+                    content_end,
+                    byte_end,
+                    utf16_start: line_utf16_start,
+                    content_utf16_len,
+                });
+                line_byte_start = byte_end;
+                line_utf16_start = cur_utf16;
+            } else {
+                cur_utf16 = cur_utf16.saturating_add(ch.len_utf16() as u32);
             }
         }
+
+        // Always push the trailing line (even when the document is empty or ends with a newline).
+        lines.push(LineSpan {
+            byte_start: line_byte_start,
+            content_end: source.len(),
+            byte_end: source.len(),
+            utf16_start: line_utf16_start,
+            content_utf16_len: cur_utf16.saturating_sub(line_utf16_start),
+        });
+
         Self {
             lines,
             total_bytes: source.len(),
-            total_utf16: utf16,
+            total_utf16: cur_utf16,
         }
     }
 
-    /// Byte range `[start, content_end)` of 0-based `line`, excluding any trailing `\r` or `\n`.
-    pub(crate) fn line_content_bytes(&self, source: &str, line: usize) -> (usize, usize) {
-        let Some(&(start, _)) = self.lines.get(line) else {
-            return (source.len(), source.len());
-        };
-        let raw_end = self.lines.get(line + 1).map_or(source.len(), |&(next, _)| next);
-        let mut content_end = raw_end;
-        if content_end > start && source.as_bytes().get(content_end - 1) == Some(&b'\n') {
-            content_end -= 1;
-        }
-        if content_end > start && source.as_bytes().get(content_end - 1) == Some(&b'\r') {
-            content_end -= 1;
-        }
-        (start, content_end)
+    /// All line spans in document order.
+    pub(crate) fn lines(&self) -> &[LineSpan] {
+        &self.lines
     }
 
-    /// Length of 0-based `line` in UTF-16 code units, excluding line endings (`\r`, `\n`).
-    pub(crate) fn line_content_utf16_len(&self, source: &str, line: usize) -> u32 {
-        let (start, end) = self.line_content_bytes(source, line);
-        utf16_len(&source[start..end])
+    /// Lookup a 0-based line span.
+    pub(crate) fn line(&self, line: usize) -> Option<LineSpan> {
+        self.lines.get(line).copied()
+    }
+
+    /// Length of 0-based `line` in UTF-16 code units, excluding its line terminator.
+    pub(crate) fn line_content_utf16_len(&self, line: usize) -> u32 {
+        self.lines.get(line).map_or(0, |span| span.content_utf16_len)
     }
 
     /// Convert an LSP 0-based `(line, character)` position to a valid UTF-8 byte offset.
     ///
-    /// Out-of-bounds lines or columns clamp safely to the line or document end,
+    /// Out-of-bounds lines clamp to EOF, out-of-bounds columns clamp to line content end,
     /// and positions inside a surrogate pair align to the start of that character.
     pub(crate) fn position_to_byte(&self, source: &str, pos: Position) -> usize {
-        let line_idx = pos.line as usize;
-        let Some(&(line_start, _)) = self.lines.get(line_idx) else {
+        let Some(span) = self.lines.get(pos.line as usize) else {
             return source.len();
         };
-        let line_end = self.lines.get(line_idx + 1).map_or(source.len(), |&(next, _)| next);
-        let line_slice = &source[line_start..line_end];
+        let content = &source[span.byte_start..span.content_end];
         let mut utf16 = 0u32;
-        for (rel_byte, ch) in line_slice.char_indices() {
-            if utf16 >= pos.character || ch == '\n' || ch == '\r' {
-                return line_start + rel_byte;
+        for (rel_byte, ch) in content.char_indices() {
+            if utf16 >= pos.character {
+                return span.byte_start + rel_byte;
             }
             let width = ch.len_utf16() as u32;
             if utf16.saturating_add(width) > pos.character {
-                return line_start + rel_byte;
+                return span.byte_start + rel_byte;
             }
             utf16 = utf16.saturating_add(width);
         }
-        // Reached end of line slice (last line without trailing newline).
-        line_end
+        span.content_end
     }
 
     /// Convert an LSP 0-based position to a UTF-16 document code unit offset.
@@ -92,25 +149,30 @@ impl LspLineMap {
     pub(crate) fn byte_to_utf16(&self, source: &str, byte_offset: usize) -> u32 {
         let clamped = floor_char_boundary(source, byte_offset);
         let line_idx = self.line_index_for_byte(clamped);
-        let (line_byte, line_utf16) = self.lines[line_idx];
-        line_utf16.saturating_add(utf16_len(&source[line_byte..clamped]))
+        let span = self.lines[line_idx];
+        let capped = clamped.min(span.content_end);
+        span.utf16_start.saturating_add(utf16_len(&source[span.byte_start..capped]))
     }
 
-    /// Convert a UTF-8 byte offset into a 0-based LSP [`Position`].
+    /// Convert a UTF-8 byte offset into a 0-based LSP [`Position`], clamped to line content
+    /// so it never falls between `\r` and `\n`.
     pub(crate) fn byte_to_position(&self, source: &str, byte_offset: usize) -> Position {
         let clamped = floor_char_boundary(source, byte_offset);
         let line_idx = self.line_index_for_byte(clamped);
-        let (line_byte, _) = self.lines[line_idx];
-        let col = utf16_len(&source[line_byte..clamped]);
+        let span = self.lines[line_idx];
+        let capped = clamped.min(span.content_end);
+        let col = utf16_len(&source[span.byte_start..capped]);
         Position::new(u32::try_from(line_idx).unwrap_or(u32::MAX), col)
     }
 
-    /// Convert a UTF-16 document code unit offset into a 0-based LSP [`Position`].
+    /// Convert a UTF-16 document code unit offset into a 0-based LSP [`Position`],
+    /// clamped to line content so it never falls inside a `\r\n` terminator.
     pub(crate) fn utf16_to_position(&self, utf16_offset: u32) -> Position {
         let clamped = utf16_offset.min(self.total_utf16);
-        let line_idx = self.lines.partition_point(|&(_, start)| start <= clamped).saturating_sub(1);
-        let (_, line_utf16) = self.lines[line_idx];
-        Position::new(u32::try_from(line_idx).unwrap_or(u32::MAX), clamped.saturating_sub(line_utf16))
+        let line_idx = self.lines.partition_point(|span| span.utf16_start <= clamped).saturating_sub(1);
+        let span = self.lines[line_idx];
+        let col = clamped.saturating_sub(span.utf16_start).min(span.content_utf16_len);
+        Position::new(u32::try_from(line_idx).unwrap_or(u32::MAX), col)
     }
 
     /// Convert a UTF-16 document offset range `[start, end)` to an LSP [`Range`].
@@ -126,17 +188,17 @@ impl LspLineMap {
     }
 
     fn line_index_for_byte(&self, byte_offset: usize) -> usize {
-        match self.lines.binary_search_by_key(&byte_offset, |&(b, _)| b) {
-            Ok(idx) => idx,
-            Err(idx) => idx.saturating_sub(1),
-        }
+        self.lines.partition_point(|span| span.byte_start <= byte_offset).saturating_sub(1)
     }
 }
 
 /// An in-memory open document synchronized from the LSP client.
+///
+/// Text is stored as a shared immutable [`Arc<str>`] so background reload snapshots
+/// clone only a reference count rather than copying the full file buffer.
 #[derive(Debug, Clone)]
 pub(crate) struct OpenDocument {
-    pub(crate) text: String,
+    pub(crate) text: Arc<str>,
     pub(crate) version: i32,
     pub(crate) dialect: Dialect,
     pub(crate) line_map: LspLineMap,
@@ -147,7 +209,7 @@ impl OpenDocument {
     pub(crate) fn new(text: String, version: i32, dialect: Dialect) -> Self {
         let line_map = LspLineMap::new(&text);
         Self {
-            text,
+            text: Arc::from(text),
             version,
             dialect,
             line_map,
@@ -156,27 +218,33 @@ impl OpenDocument {
 
     /// Apply a sequence of incremental or full-document LSP change events.
     pub(crate) fn apply_changes(&mut self, version: i32, changes: Vec<TextDocumentContentChangeEvent>) {
+        if changes.is_empty() {
+            self.version = version;
+            return;
+        }
+        let mut buffer = self.text.to_string();
         for change in changes {
             match change.range {
                 Some(range) => {
-                    let start = self.line_map.position_to_byte(&self.text, range.start);
-                    let end = self.line_map.position_to_byte(&self.text, range.end).max(start);
-                    self.text.replace_range(start..end, &change.text);
+                    let start = self.line_map.position_to_byte(&buffer, range.start);
+                    let end = self.line_map.position_to_byte(&buffer, range.end).max(start);
+                    buffer.replace_range(start..end, &change.text);
                 }
                 None => {
-                    self.text = change.text;
+                    buffer = change.text;
                 }
             }
-            self.line_map = LspLineMap::new(&self.text);
+            self.line_map = LspLineMap::new(&buffer);
         }
+        self.text = Arc::from(buffer);
         self.version = version;
     }
 
     /// Range covering the entire 0-based `line` (without trailing line break),
-    /// or `(line, 0)..(line, 0)` when out of range.
-    pub(crate) fn line_range(&self, line: u32) -> Range {
-        let len = self.line_map.line_content_utf16_len(&self.text, line as usize);
-        Range::new(Position::new(line, 0), Position::new(line, len))
+    /// or `None` when `line` is out of bounds of the current document.
+    pub(crate) fn line_range(&self, line: u32) -> Option<Range> {
+        let span = self.line_map.line(line as usize)?;
+        Some(Range::new(Position::new(line, 0), Position::new(line, span.content_utf16_len)))
     }
 }
 
@@ -189,7 +257,8 @@ pub(crate) fn bom_byte_len(text: &str) -> usize {
     }
 }
 
-fn utf16_len(slice: &str) -> u32 {
+/// Count UTF-16 code units in `slice` (fast path for pure ASCII).
+pub(crate) fn utf16_len(slice: &str) -> u32 {
     if slice.is_ascii() {
         u32::try_from(slice.len()).unwrap_or(u32::MAX)
     } else {

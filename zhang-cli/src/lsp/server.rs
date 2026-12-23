@@ -1,4 +1,9 @@
 //! Main LSP server event loop coordinating foreground requests and background ledger reloads.
+//!
+//! Enforces strict LSP 3.17 lifecycle exit codes, negotiates client capabilities, maintains a
+//! bidirectional URI <-> canonical-key index to avoid per-keystroke disk `canonicalize()` calls,
+//! invalidates stale semantic diagnostics independently from the retained symbol snapshot, and
+//! gracefully degrades to syntax-only mode if the background worker disconnects unexpectedly.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -6,30 +11,32 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::select;
-use log::{debug, info, warn};
+use log::{debug, error, info, warn};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as LspNotification,
-    PublishDiagnostics,
+    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Exit, Initialized,
+    Notification as LspNotification, PublishDiagnostics,
 };
 use lsp_types::request::{
-    Completion, DocumentSymbolRequest, FoldingRangeRequest, Formatting, GotoDefinition, HoverRequest, RangeFormatting, Request as LspRequest,
-    SemanticTokensFullRequest,
+    Completion, DocumentSymbolRequest, FoldingRangeRequest, Formatting, GotoDefinition, HoverRequest, Initialize, RangeFormatting, Request as LspRequest,
+    SemanticTokensFullRequest, Shutdown,
 };
 use lsp_types::{
-    DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    InitializeResult, PublishDiagnosticsParams, ServerInfo, WorkspaceFolder,
+    ClientCapabilities, DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentSymbolParams, InitializeResult, MarkupKind, PublishDiagnosticsParams, ServerInfo, TextDocumentContentChangeEvent,
+    WorkspaceFolder,
 };
 use serde::Deserialize;
 use url::Url;
 use zhang_lsp::LedgerContext;
 use zhang_syntax::FormatOptions;
 
-use crate::lsp::diagnostics::{merge_diagnostics, syntax_diagnostics};
+use crate::lsp::convert::{self, DefinitionRequest, NegotiatedCapabilities, OpenTarget};
+use crate::lsp::diagnostics::{dedup_diagnostics, merge_and_dedup, remap_related_uris, syntax_diagnostics, SemanticFileDiagnostics};
 use crate::lsp::document::OpenDocument;
-use crate::lsp::overlay::{LedgerSnapshot, ReloadJob, ReloadResult, ReloadWorker, RELOAD_DEBOUNCE};
+use crate::lsp::overlay::{LedgerSnapshot, ReloadFailure, ReloadJob, ReloadResult, ReloadWorker, RELOAD_DEBOUNCE};
 use crate::lsp::workspace::{uri_to_path, Workspace};
-use crate::lsp::{convert, LspError, LspOpts};
+use crate::lsp::{ExitOutcome, LspError, LspOpts, LspPluginMode};
 
 /// Subset of LSP `InitializeParams` decoded directly to support both `workspaceFolders`
 /// and legacy `rootUri`/`rootPath` without referencing deprecated `lsp-types` fields.
@@ -44,6 +51,8 @@ struct ClientInitParams {
     root_path: Option<String>,
     #[serde(default)]
     initialization_options: Option<serde_json::Value>,
+    #[serde(default)]
+    capabilities: ClientCapabilities,
 }
 
 impl ClientInitParams {
@@ -76,6 +85,82 @@ impl ClientInitParams {
     fn entry_file(&self) -> Option<String> {
         self.initialization_options.as_ref()?.get("entryFile")?.as_str().map(str::to_owned)
     }
+
+    fn negotiated_capabilities(&self) -> NegotiatedCapabilities {
+        let text_doc = self.capabilities.text_document.as_ref();
+        let definition_link_support = text_doc.and_then(|td| td.definition.as_ref()).and_then(|def| def.link_support).unwrap_or(false);
+        let hierarchical_document_symbol_support = text_doc
+            .and_then(|td| td.document_symbol.as_ref())
+            .and_then(|sym| sym.hierarchical_document_symbol_support)
+            .unwrap_or(false);
+        let hover_markdown = text_doc
+            .and_then(|td| td.hover.as_ref())
+            .and_then(|hover| hover.content_format.as_ref())
+            .is_some_and(|formats| formats.contains(&MarkupKind::Markdown));
+        NegotiatedCapabilities {
+            definition_link_support,
+            hierarchical_document_symbol_support,
+            hover_markdown,
+        }
+    }
+}
+
+/// Bidirectional index between open client URIs and canonical ledger-relative keys.
+#[derive(Debug, Default)]
+struct UriIndex {
+    uri_to_key: HashMap<Url, String>,
+    key_to_uris: HashMap<String, Vec<Url>>,
+}
+
+impl UriIndex {
+    fn insert(&mut self, uri: Url, key: String) {
+        self.remove(&uri);
+        self.uri_to_key.insert(uri.clone(), key.clone());
+        self.key_to_uris.entry(key).or_default().push(uri);
+    }
+
+    fn remove(&mut self, uri: &Url) {
+        if let Some(key) = self.uri_to_key.remove(uri) {
+            if let Some(uris) = self.key_to_uris.get_mut(&key) {
+                uris.retain(|existing| existing != uri);
+                if uris.is_empty() {
+                    self.key_to_uris.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn key_for(&self, uri: &Url) -> Option<&str> {
+        self.uri_to_key.get(uri).map(String::as_str)
+    }
+
+    fn uris_for_key(&self, key: &str) -> &[Url] {
+        self.key_to_uris.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    fn rebuild<'a>(&mut self, workspace: &Workspace, open_uris: impl Iterator<Item = &'a Url>) {
+        self.uri_to_key.clear();
+        self.key_to_uris.clear();
+        for uri in open_uris {
+            if let Some(key) = workspace.relative_key_for_uri(uri) {
+                self.insert(uri.clone(), key);
+            }
+        }
+    }
+}
+
+/// Published semantic diagnostics and active URI set tracked across reloads.
+#[derive(Debug, Default)]
+struct DiagnosticState {
+    semantic: HashMap<Url, Vec<lsp_types::Diagnostic>>,
+    published: HashSet<Url>,
+}
+
+/// Background reload coordination state.
+struct LoaderState {
+    generation: u64,
+    worker: ReloadWorker,
+    alive: bool,
 }
 
 /// Stateful Language Server Protocol handler.
@@ -83,25 +168,41 @@ pub(crate) struct LspServer {
     connection: Connection,
     workspace: Workspace,
     format_options: FormatOptions,
+    client_caps: NegotiatedCapabilities,
     documents: HashMap<Url, OpenDocument>,
+    uri_index: UriIndex,
     context: Arc<LedgerContext>,
-    semantic_diagnostics: HashMap<Url, Vec<lsp_types::Diagnostic>>,
-    published_uris: HashSet<Url>,
-    generation: u64,
-    loader: ReloadWorker,
+    diagnostics: DiagnosticState,
+    loader: LoaderState,
+    shutdown_requested: bool,
 }
 
 impl LspServer {
     /// Initialize and run the LSP server on `connection` using production debounce settings.
-    pub(crate) fn run(connection: Connection, opts: LspOpts) -> Result<(), LspError> {
+    pub(crate) fn run(connection: Connection, opts: LspOpts) -> Result<ExitOutcome, LspError> {
         Self::run_with_debounce(connection, opts, RELOAD_DEBOUNCE)
     }
 
     /// Initialize and run the LSP server with a custom debounce interval (used by tests).
-    pub(crate) fn run_with_debounce(connection: Connection, opts: LspOpts, debounce: Duration) -> Result<(), LspError> {
-        let (init_id, init_params_raw) = connection.initialize_start()?;
-        let init_params: ClientInitParams = serde_json::from_value(init_params_raw).unwrap_or_default();
+    pub(crate) fn run_with_debounce(connection: Connection, opts: LspOpts, debounce: Duration) -> Result<ExitOutcome, LspError> {
+        if opts.plugins != LspPluginMode::All {
+            zhang_core::plugin::disk_cache::disable_shared();
+        }
+        let policy = Arc::new(opts.plugin_policy());
+        let loader = ReloadWorker::spawn(policy, debounce)?;
+        Self::run_with_worker(connection, opts, loader)
+    }
 
+    /// Initialize and run the LSP server with an injected [`ReloadWorker`] (used by disconnect/delay tests).
+    pub(crate) fn run_with_worker(connection: Connection, opts: LspOpts, loader: ReloadWorker) -> Result<ExitOutcome, LspError> {
+        let Some((init_id, init_params)) = wait_for_initialize(&connection)? else {
+            return Ok(ExitOutcome::ExitWithoutShutdown);
+        };
+        let Some(init_id) = init_id else {
+            return Ok(ExitOutcome::CleanAfterEof);
+        };
+
+        let client_caps = init_params.negotiated_capabilities();
         let init_result = InitializeResult {
             capabilities: convert::server_capabilities(),
             server_info: Some(ServerInfo {
@@ -109,25 +210,27 @@ impl LspServer {
                 version: Some(env!("ZHANG_BUILD_VERSION").to_owned()),
             }),
         };
-        connection.initialize_finish(init_id, serde_json::to_value(init_result)?)?;
+        let init_response = Response::new_ok(init_id, serde_json::to_value(init_result)?);
+        send_on(&connection, Message::Response(init_response))?;
 
         let mut workspace = Workspace::new(opts.root.clone(), opts.entry.clone());
         workspace.configure(init_params.workspace_roots(), init_params.entry_file());
 
-        let policy = Arc::new(opts.plugin_policy());
-        let loader = ReloadWorker::spawn(policy, debounce)?;
-        let format_options = opts.format_options();
-
         let mut server = Self {
             connection,
             workspace,
-            format_options,
+            format_options: opts.format_options(),
+            client_caps,
             documents: HashMap::new(),
+            uri_index: UriIndex::default(),
             context: Arc::new(LedgerContext::default()),
-            semantic_diagnostics: HashMap::new(),
-            published_uris: HashSet::new(),
-            generation: 0,
-            loader,
+            diagnostics: DiagnosticState::default(),
+            loader: LoaderState {
+                generation: 0,
+                worker: loader,
+                alive: true,
+            },
+            shutdown_requested: false,
         };
 
         if server.workspace.target().is_some() {
@@ -136,45 +239,91 @@ impl LspServer {
 
         info!("zhang-lsp initialized");
         let loop_result = server.event_loop();
-        server.loader.shutdown();
-        loop_result
+        let join_result = server.loader.worker.join();
+        drop(server.connection);
+
+        let outcome = loop_result?;
+        if let Err(err) = join_result {
+            warn!("background loader exited with error: {err}");
+        }
+        Ok(outcome)
     }
 
-    fn event_loop(&mut self) -> Result<(), LspError> {
+    fn event_loop(&mut self) -> Result<ExitOutcome, LspError> {
         loop {
+            if !self.loader.alive {
+                match self.connection.receiver.recv() {
+                    Ok(msg) => {
+                        if let Some(outcome) = self.handle_message(msg)? {
+                            return Ok(outcome);
+                        }
+                    }
+                    Err(_) => return Ok(self.eof_outcome()),
+                }
+                continue;
+            }
+
             let lsp_rx = self.connection.receiver.clone();
-            let reload_rx = self.loader.receiver().clone();
+            let wakeup_rx = self.loader.worker.wakeup_receiver().clone();
             select! {
                 recv(lsp_rx) -> msg => {
                     match msg {
-                        Ok(Message::Request(req)) => {
-                            if self.connection.handle_shutdown(&req)? {
-                                debug!("zhang-lsp received shutdown request");
-                                break;
+                        Ok(msg) => {
+                            if let Some(outcome) = self.handle_message(msg)? {
+                                return Ok(outcome);
                             }
-                            self.handle_request(req)?;
                         }
-                        Ok(Message::Notification(notif)) => {
-                            self.handle_notification(notif)?;
-                        }
-                        Ok(Message::Response(_)) => {}
-                        Err(_) => {
-                            debug!("zhang-lsp input stream closed");
-                            break;
-                        }
+                        Err(_) => return Ok(self.eof_outcome()),
                     }
                 }
-                recv(reload_rx) -> result => {
-                    if let Ok(result) = result {
-                        self.handle_reload_result(result)?;
+                recv(wakeup_rx) -> wakeup => {
+                    match wakeup {
+                        Ok(()) => {
+                            if let Some(result) = self.loader.worker.take_result() {
+                                self.handle_reload_result(result)?;
+                            }
+                        }
+                        Err(_) => {
+                            error!("background ledger loader disconnected unexpectedly; switching to syntax-only mode");
+                            self.loader.alive = false;
+                            if let Err(err) = self.loader.worker.join() {
+                                error!("background ledger loader join error: {err}");
+                            }
+                        }
                     }
                 }
             }
         }
-        Ok(())
+    }
+
+    fn eof_outcome(&self) -> ExitOutcome {
+        if self.shutdown_requested {
+            ExitOutcome::ShutdownWithoutExit
+        } else {
+            ExitOutcome::CleanAfterEof
+        }
+    }
+
+    fn handle_message(&mut self, msg: Message) -> Result<Option<ExitOutcome>, LspError> {
+        match msg {
+            Message::Request(req) => self.handle_request(req).map(|()| None),
+            Message::Notification(notif) => self.handle_notification(notif),
+            Message::Response(_) => Ok(None),
+        }
     }
 
     fn handle_request(&mut self, req: Request) -> Result<(), LspError> {
+        if self.shutdown_requested {
+            let resp = Response::new_err(req.id, ErrorCode::InvalidRequest as i32, "server is shutting down".to_owned());
+            return self.send_message(Message::Response(resp));
+        }
+
+        if req.method == Shutdown::METHOD {
+            self.shutdown_requested = true;
+            debug!("zhang-lsp received shutdown request");
+            return self.send_message(Message::Response(Response::new_ok(req.id, serde_json::Value::Null)));
+        }
+
         let id = req.id.clone();
         let response = match req.method.as_str() {
             SemanticTokensFullRequest::METHOD => self.on_semantic_tokens_full(req),
@@ -193,7 +342,18 @@ impl LspServer {
         self.send_message(Message::Response(response))
     }
 
-    fn handle_notification(&mut self, notif: Notification) -> Result<(), LspError> {
+    fn handle_notification(&mut self, notif: Notification) -> Result<Option<ExitOutcome>, LspError> {
+        if notif.method == Exit::METHOD {
+            return Ok(Some(if self.shutdown_requested {
+                ExitOutcome::CleanAfterExit
+            } else {
+                ExitOutcome::ExitWithoutShutdown
+            }));
+        }
+        if self.shutdown_requested || notif.method == Initialized::METHOD {
+            return Ok(None);
+        }
+
         match notif.method.as_str() {
             DidOpenTextDocument::METHOD => {
                 if let Ok(params) = serde_json::from_value::<DidOpenTextDocumentParams>(notif.params) {
@@ -207,7 +367,7 @@ impl LspServer {
             }
             DidSaveTextDocument::METHOD => {
                 if let Ok(params) = serde_json::from_value::<DidSaveTextDocumentParams>(notif.params) {
-                    self.on_did_save(params);
+                    self.on_did_save(params)?;
                 }
             }
             DidCloseTextDocument::METHOD => {
@@ -224,17 +384,27 @@ impl LspServer {
                 debug!("ignoring LSP notification: {other}");
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn on_did_open(&mut self, params: DidOpenTextDocumentParams) -> Result<(), LspError> {
         let uri = params.text_document.uri;
         let discovered = self.workspace.ensure_target_for_uri(&uri);
+        if discovered {
+            self.uri_index.rebuild(&self.workspace, self.documents.keys());
+        }
         let dialect = self.workspace.dialect_for_uri(&uri);
         let doc = OpenDocument::new(params.text_document.text, params.text_document.version, dialect);
         self.documents.insert(uri.clone(), doc);
+
+        if let Some(key) = self.workspace.relative_key_for_uri(&uri) {
+            self.uri_index.insert(uri.clone(), key);
+        }
+
+        // Open starts with immediate syntax diagnostics; semantic diagnostics arrive from the matching reload generation.
+        self.diagnostics.semantic.remove(&uri);
         self.publish_for_uri(&uri)?;
-        if discovered || self.workspace.relative_key_for_uri(&uri).is_some() {
+        if discovered || self.uri_index.key_for(&uri).is_some() {
             self.schedule_reload(discovered);
         }
         Ok(())
@@ -244,43 +414,51 @@ impl LspServer {
         let uri = params.text_document.uri;
         if let Some(doc) = self.documents.get_mut(&uri) {
             doc.apply_changes(params.text_document.version, params.content_changes);
+            // Invalidate previous-version semantic diagnostics so stale errors are never stamped with the new version.
+            self.diagnostics.semantic.remove(&uri);
             self.publish_for_uri(&uri)?;
-            if self.workspace.relative_key_for_uri(&uri).is_some() {
+            if self.uri_index.key_for(&uri).is_some() {
                 self.schedule_reload(false);
             }
         }
         Ok(())
     }
 
-    fn on_did_save(&mut self, params: DidSaveTextDocumentParams) {
+    fn on_did_save(&mut self, params: DidSaveTextDocumentParams) -> Result<(), LspError> {
         let uri = params.text_document.uri;
         if let (Some(text), Some(doc)) = (params.text, self.documents.get_mut(&uri)) {
             let version = doc.version;
             doc.apply_changes(
                 version,
-                vec![lsp_types::TextDocumentContentChangeEvent {
+                vec![TextDocumentContentChangeEvent {
                     range: None,
                     range_length: None,
                     text,
                 }],
             );
+            self.diagnostics.semantic.remove(&uri);
+            self.publish_for_uri(&uri)?;
         }
         if self.workspace.target().is_some() {
             self.schedule_reload(true);
         }
+        Ok(())
     }
 
     fn on_did_close(&mut self, params: DidCloseTextDocumentParams) -> Result<(), LspError> {
         let uri = params.text_document.uri;
+        let was_in_ledger = self.uri_index.key_for(&uri).is_some();
         self.documents.remove(&uri);
-        if self.workspace.relative_key_for_uri(&uri).is_some() {
-            // Re-evaluate against disk now that the unsaved overlay is closed.
+        self.uri_index.remove(&uri);
+        self.diagnostics.semantic.remove(&uri);
+
+        // Immediately clear any published diagnostics for the closed buffer; if it belongs to the ledger,
+        // the subsequent disk reload will re-publish disk errors (if any remain on disk).
+        if self.diagnostics.published.remove(&uri) {
+            self.send_diagnostics(uri, Vec::new(), None)?;
+        }
+        if was_in_ledger {
             self.schedule_reload(true);
-        } else {
-            self.semantic_diagnostics.remove(&uri);
-            if self.published_uris.remove(&uri) {
-                self.send_diagnostics(uri, Vec::new(), None)?;
-            }
         }
         Ok(())
     }
@@ -293,98 +471,90 @@ impl LspServer {
 
     fn on_semantic_tokens_full(&self, req: Request) -> Response {
         self.handle_typed::<SemanticTokensFullRequest, _>(req, |params| {
-            let Some(doc) = self.documents.get(&params.text_document.uri) else {
-                return Ok(None);
-            };
-            Ok(Some(convert::semantic_tokens_full(doc)))
+            let doc = self.documents.get(&params.text_document.uri)?;
+            Some(convert::semantic_tokens_full(doc))
         })
     }
 
     fn on_formatting(&self, req: Request) -> Response {
         self.handle_typed::<Formatting, _>(req, |params| {
-            let Some(doc) = self.documents.get(&params.text_document.uri) else {
-                return Ok(None);
-            };
-            let edits = convert::format_document(doc, self.format_options);
-            Ok(Some(edits))
+            let doc = self.documents.get(&params.text_document.uri)?;
+            Some(convert::format_document(doc, self.format_options))
         })
     }
 
     fn on_range_formatting(&self, req: Request) -> Response {
         self.handle_typed::<RangeFormatting, _>(req, |params| {
-            let Some(doc) = self.documents.get(&params.text_document.uri) else {
-                return Ok(None);
-            };
-            let edits = convert::format_document_range(doc, params.range, self.format_options);
-            Ok(Some(edits))
+            let doc = self.documents.get(&params.text_document.uri)?;
+            Some(convert::format_document_range(doc, params.range, self.format_options))
         })
     }
 
     fn on_completion(&self, req: Request) -> Response {
         self.handle_typed::<Completion, _>(req, |params| {
             let uri = &params.text_document_position.text_document.uri;
-            let Some(doc) = self.documents.get(uri) else {
-                return Ok(None);
-            };
-            let pos = params.text_document_position.position;
-            Ok(convert::completion(doc, pos, &self.context))
+            let doc = self.documents.get(uri)?;
+            convert::completion(doc, params.text_document_position.position, &self.context)
         })
     }
 
     fn on_hover(&self, req: Request) -> Response {
         self.handle_typed::<HoverRequest, _>(req, |params| {
             let uri = &params.text_document_position_params.text_document.uri;
-            let Some(doc) = self.documents.get(uri) else {
-                return Ok(None);
-            };
-            let pos = params.text_document_position_params.position;
-            Ok(convert::hover(doc, pos, &self.context))
+            let doc = self.documents.get(uri)?;
+            convert::hover(doc, params.text_document_position_params.position, &self.context, self.client_caps)
         })
     }
 
     fn on_definition(&self, req: Request) -> Response {
         self.handle_typed::<GotoDefinition, _>(req, |params| {
             let uri = &params.text_document_position_params.text_document.uri;
-            let Some(doc) = self.documents.get(uri) else {
-                return Ok(None);
+            let doc = self.documents.get(uri)?;
+            let def_req = DefinitionRequest {
+                doc,
+                position: params.text_document_position_params.position,
+                context: &self.context,
+                workspace: &self.workspace,
+                caps: self.client_caps,
             };
-            let pos = params.text_document_position_params.position;
-            let mut result = convert::definition(doc, pos, &self.context, &self.workspace, |target, line| {
-                self.open_uri_for_target(target)
-                    .and_then(|uri| self.documents.get(&uri))
-                    .map(|open| open.line_range(line))
-            });
-            // Prefer the client's open URI spelling when the definition target is open (e.g. symlinked root).
-            if let Some(lsp_types::GotoDefinitionResponse::Link(ref mut links)) = result {
-                for link in links {
-                    if let Some(open_uri) = self.open_uri_for_target(&link.target_uri) {
-                        link.target_uri = open_uri;
-                    }
+            def_req.resolve(|rel_file, target_line| {
+                let Some(target) = self.workspace.target() else {
+                    return OpenTarget::NotOpen;
+                };
+                let Some((canon_key, _)) = target.resolve_within_root(rel_file) else {
+                    return OpenTarget::NotOpen;
+                };
+                let Some(open_uri) = self.uri_index.uris_for_key(&canon_key).first() else {
+                    return OpenTarget::NotOpen;
+                };
+                match self.documents.get(open_uri) {
+                    Some(open_doc) => match open_doc.line_range(target_line) {
+                        Some(range) => OpenTarget::OpenValid(open_uri.clone(), range),
+                        None => OpenTarget::OpenStale,
+                    },
+                    None => OpenTarget::NotOpen,
                 }
-            }
-            Ok(result)
+            })
         })
     }
 
     fn on_folding_range(&self, req: Request) -> Response {
         self.handle_typed::<FoldingRangeRequest, _>(req, |params| {
-            let Some(doc) = self.documents.get(&params.text_document.uri) else {
-                return Ok(None);
-            };
-            Ok(Some(convert::folding_ranges(doc)))
+            let doc = self.documents.get(&params.text_document.uri)?;
+            Some(convert::folding_ranges(doc))
         })
     }
 
     fn on_document_symbol(&self, req: Request) -> Response {
         let id = req.id.clone();
-        let params: lsp_types::DocumentSymbolParams = match serde_json::from_value(req.params) {
+        let params: DocumentSymbolParams = match serde_json::from_value(req.params) {
             Ok(params) => params,
             Err(err) => return invalid_params(id, err),
         };
         let Some(doc) = self.documents.get(&params.text_document.uri) else {
             return Response::new_ok(id, serde_json::Value::Null);
         };
-        let symbols = convert::document_symbols(doc);
+        let symbols = convert::document_symbols(doc, &params.text_document.uri, self.client_caps);
         match serde_json::to_value(symbols) {
             Ok(value) => Response::new_ok(id, value),
             Err(err) => Response::new_err(id, ErrorCode::InternalError as i32, err.to_string()),
@@ -394,108 +564,98 @@ impl LspServer {
     fn handle_typed<R, F>(&self, req: Request, handler: F) -> Response
     where
         R: LspRequest,
-        F: FnOnce(R::Params) -> Result<R::Result, String>,
+        F: FnOnce(R::Params) -> R::Result,
     {
         let id = req.id.clone();
         let params: R::Params = match serde_json::from_value(req.params) {
             Ok(params) => params,
             Err(err) => return invalid_params(id, err),
         };
-        match handler(params) {
-            Ok(result) => match serde_json::to_value(result) {
-                Ok(value) => Response::new_ok(id, value),
-                Err(err) => Response::new_err(id, ErrorCode::InternalError as i32, err.to_string()),
-            },
-            Err(err) => Response::new_err(id, ErrorCode::InternalError as i32, err),
+        let result = handler(params);
+        match serde_json::to_value(result) {
+            Ok(value) => Response::new_ok(id, value),
+            Err(err) => Response::new_err(id, ErrorCode::InternalError as i32, err.to_string()),
         }
     }
 
     fn schedule_reload(&mut self, immediate: bool) {
+        if !self.loader.alive {
+            return;
+        }
         let Some(target) = self.workspace.target().cloned() else {
             return;
         };
-        self.generation = self.generation.saturating_add(1);
-        let mut overlays = HashMap::new();
-        for (uri, doc) in &self.documents {
-            if let Some(rel) = self.workspace.relative_key_for_uri(uri) {
-                overlays.insert(rel, doc.text.as_bytes().to_vec());
+        self.loader.generation = self.loader.generation.saturating_add(1);
+        let mut overlays = HashMap::with_capacity(self.uri_index.uri_to_key.len());
+        for (uri, key) in &self.uri_index.uri_to_key {
+            if let Some(doc) = self.documents.get(uri) {
+                overlays.insert(key.clone(), Arc::clone(&doc.text));
             }
         }
-        self.loader.schedule(ReloadJob {
-            generation: self.generation,
-            root: target.root,
-            entry: target.entry,
-            dialect: target.dialect,
+        self.loader.worker.schedule(ReloadJob {
+            generation: self.loader.generation,
+            target,
             overlays,
             immediate,
         });
     }
 
     fn handle_reload_result(&mut self, result: ReloadResult) -> Result<(), LspError> {
-        if result.generation < self.generation {
-            debug!("discarding stale ledger reload generation={} (latest={})", result.generation, self.generation);
+        if result.generation < self.loader.generation {
+            debug!(
+                "discarding stale ledger reload generation={} (latest={})",
+                result.generation, self.loader.generation
+            );
             return Ok(());
         }
         match result.outcome {
             Ok(snapshot) => self.apply_snapshot(snapshot),
-            Err(err) => {
-                // Keep the previous valid `Arc<LedgerContext>` so completions and hover never go blank while typing.
-                warn!("background ledger reload failed (retaining last valid context): {err}");
-                Ok(())
-            }
+            Err(failure) => self.apply_failure(failure),
         }
     }
 
     fn apply_snapshot(&mut self, snapshot: LedgerSnapshot) -> Result<(), LspError> {
         self.context = snapshot.context;
+        self.replace_semantic_diagnostics(snapshot.diagnostics)
+    }
 
+    fn apply_failure(&mut self, failure: ReloadFailure) -> Result<(), LspError> {
+        // Keep the last valid `Arc<LedgerContext>` for completion/hover, but replace stale semantic
+        // diagnostics with any fresh parse/UTF-8 failure diagnostics so fixed files clear immediately.
+        warn!("background ledger reload failed (retaining last valid context): {}", failure.error);
+        self.replace_semantic_diagnostics(failure.diagnostics)
+    }
+
+    fn replace_semantic_diagnostics(&mut self, by_key: SemanticFileDiagnostics) -> Result<(), LspError> {
         let mut next_semantic: HashMap<Url, Vec<lsp_types::Diagnostic>> = HashMap::new();
-        for (rel_path, diags) in snapshot.diagnostics {
-            if let Some(uri) = self.resolve_client_uri(&rel_path) {
-                next_semantic.insert(uri, diags);
+        for (canon_key, diags) in by_key {
+            let canonical_uri = self.workspace.resolve_ledger_file_to_uri(&canon_key);
+            let open_uris = self.uri_index.uris_for_key(&canon_key);
+            if !open_uris.is_empty() {
+                for open_uri in open_uris {
+                    let mut mapped = diags.clone();
+                    if let Some(canon_uri) = &canonical_uri {
+                        remap_related_uris(&mut mapped, canon_uri, open_uri);
+                    }
+                    next_semantic.entry(open_uri.clone()).or_default().extend(mapped);
+                }
+            } else if let Some(uri) = canonical_uri {
+                next_semantic.entry(uri).or_default().extend(diags);
             }
         }
+        for diags in next_semantic.values_mut() {
+            dedup_diagnostics(diags);
+        }
 
-        let mut affected: HashSet<Url> = self.published_uris.clone();
+        let mut affected: HashSet<Url> = self.diagnostics.published.clone();
         affected.extend(self.documents.keys().cloned());
         affected.extend(next_semantic.keys().cloned());
-        for rel_path in &snapshot.visited_files {
-            if let Some(uri) = self.resolve_client_uri(rel_path) {
-                if self.published_uris.contains(&uri) {
-                    affected.insert(uri);
-                }
-            }
-        }
 
-        self.semantic_diagnostics = next_semantic;
+        self.diagnostics.semantic = next_semantic;
         for uri in affected {
             self.publish_for_uri(&uri)?;
         }
         Ok(())
-    }
-
-    /// Resolve a ledger-relative path to the client's open URI spelling when open,
-    /// falling back to the canonical URI within the ledger root.
-    fn resolve_client_uri(&self, rel_path: &str) -> Option<Url> {
-        for open_uri in self.documents.keys() {
-            if self.workspace.relative_key_for_uri(open_uri).as_deref() == Some(rel_path) {
-                return Some(open_uri.clone());
-            }
-        }
-        self.workspace.resolve_ledger_file_to_uri(rel_path)
-    }
-
-    fn open_uri_for_target(&self, canonical_target: &Url) -> Option<Url> {
-        if self.documents.contains_key(canonical_target) {
-            return Some(canonical_target.clone());
-        }
-        let rel = self.workspace.relative_key_for_uri(canonical_target)?;
-        for open_uri in self.documents.keys() {
-            if self.workspace.relative_key_for_uri(open_uri).as_deref() == Some(rel.as_str()) {
-                return Some(open_uri.clone());
-            }
-        }
-        None
     }
 
     fn publish_for_uri(&mut self, uri: &Url) -> Result<(), LspError> {
@@ -503,15 +663,15 @@ impl LspServer {
             Some(doc) => (syntax_diagnostics(doc), Some(doc.version)),
             None => (Vec::new(), None),
         };
-        let semantic = self.semantic_diagnostics.get(uri).map(Vec::as_slice);
-        let merged = merge_diagnostics(syntax, semantic);
+        let semantic = self.diagnostics.semantic.get(uri).map(Vec::as_slice);
+        let merged = merge_and_dedup(syntax, semantic);
 
         if merged.is_empty() {
-            if self.published_uris.remove(uri) || self.documents.contains_key(uri) {
+            if self.diagnostics.published.remove(uri) || self.documents.contains_key(uri) {
                 self.send_diagnostics(uri.clone(), merged, version)?;
             }
         } else {
-            self.published_uris.insert(uri.clone());
+            self.diagnostics.published.insert(uri.clone());
             self.send_diagnostics(uri.clone(), merged, version)?;
         }
         Ok(())
@@ -524,11 +684,39 @@ impl LspServer {
     }
 
     fn send_message(&self, msg: Message) -> Result<(), LspError> {
-        self.connection
-            .sender
-            .send(msg)
-            .map_err(|err| LspError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())))
+        send_on(&self.connection, msg)
     }
+}
+
+/// Wait for the LSP `initialize` request, rejecting pre-initialization requests per LSP 3.17
+/// and returning `Ok(None)` if a bare `exit` notification arrives before initialization.
+fn wait_for_initialize(connection: &Connection) -> Result<Option<(Option<RequestId>, ClientInitParams)>, LspError> {
+    loop {
+        let Ok(msg) = connection.receiver.recv() else {
+            return Ok(Some((None, ClientInitParams::default())));
+        };
+        match msg {
+            Message::Request(req) if req.method == Initialize::METHOD => {
+                let params: ClientInitParams = serde_json::from_value(req.params).unwrap_or_default();
+                return Ok(Some((Some(req.id), params)));
+            }
+            Message::Request(req) => {
+                let resp = Response::new_err(req.id, ErrorCode::ServerNotInitialized as i32, "server not initialized".to_owned());
+                send_on(connection, Message::Response(resp))?;
+            }
+            Message::Notification(notif) if notif.method == Exit::METHOD => {
+                return Ok(None);
+            }
+            Message::Notification(_) | Message::Response(_) => {}
+        }
+    }
+}
+
+fn send_on(connection: &Connection, msg: Message) -> Result<(), LspError> {
+    connection
+        .sender
+        .send(msg)
+        .map_err(|err| LspError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, err.to_string())))
 }
 
 fn invalid_params(id: RequestId, err: serde_json::Error) -> Response {

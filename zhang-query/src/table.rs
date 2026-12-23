@@ -41,7 +41,7 @@ mod accounts;
 mod cache;
 mod directives;
 mod entries;
-pub mod errors;
+mod errors;
 mod lookups;
 mod postings;
 mod prices;
@@ -61,6 +61,7 @@ use zhang_core::ledger::Ledger;
 pub(crate) use self::cache::{Head, LedgerCache};
 pub(crate) use self::directives::date_of;
 pub(crate) use self::entries::entry_type;
+pub use self::errors::render_message;
 #[cfg(test)]
 pub(crate) use self::postings::time_value;
 pub use self::postings::COLUMNS;
