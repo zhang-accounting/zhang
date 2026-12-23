@@ -41,6 +41,9 @@ function writeFakeLspBinary(targetPath, options) {
   const script = `#!/usr/bin/env node
 const fs = require('node:fs');
 const opts = ${JSON.stringify(options)};
+if (opts.ignoreSigterm) {
+  process.on('SIGTERM', () => {});
+}
 const pid = process.pid;
 if (opts.spawnLogFile) {
   fs.appendFileSync(opts.spawnLogFile, JSON.stringify({ pid, argv: process.argv.slice(2) }) + '\\n');
@@ -75,13 +78,17 @@ process.stdin.on('data', (chunk) => {
           JSON.stringify({ pid, argv: process.argv.slice(2), initOptions: msg.params?.initializationOptions ?? null }) + '\\n',
         );
       }
-      if (opts.hangInit) {
+      const idx = spawnIndex();
+      if (opts.hangInit || (opts.hangOnRestart && idx > 1)) {
         return;
       }
-      const idx = spawnIndex();
       const delay = opts.slowOnRestartMs && idx > 1 ? opts.slowOnRestartMs : (opts.initDelayMs || 0);
       const reply = () => {
-        send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: { textDocumentSync: 2 } } });
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { capabilities: { textDocumentSync: 2, documentFormattingProvider: true } },
+        });
         if (opts.crashAfterInitMs && (!opts.crashOnlyFirst || idx === 1)) {
           setTimeout(() => process.exit(1), opts.crashAfterInitMs);
         }
@@ -140,6 +147,7 @@ function createMockVscodeHarness(initialSettings, options = {}) {
   const errorNotifications = [];
   const outputLines = [];
   const watcherGlobs = [];
+  const registeredSelectors = [];
   let watcherDisposeCount = 0;
   let configChangeHandler;
 
@@ -244,7 +252,10 @@ function createMockVscodeHarness(initialSettings, options = {}) {
       },
       languages: {
         createDiagnosticCollection: () => ({ set: () => {}, delete: () => {}, clear: () => {}, dispose: () => {} }),
-        registerDocumentFormattingEditProvider: () => ({ dispose: () => {} }),
+        registerDocumentFormattingEditProvider: (selector) => {
+          registeredSelectors.push(selector);
+          return { dispose: () => {} };
+        },
         registerDocumentRangeFormattingEditProvider: () => ({ dispose: () => {} }),
         registerCompletionItemProvider: () => ({ dispose: () => {} }),
         registerHoverProvider: () => ({ dispose: () => {} }),
@@ -270,6 +281,7 @@ function createMockVscodeHarness(initialSettings, options = {}) {
     errorNotifications,
     outputLines,
     watcherGlobs,
+    registeredSelectors,
     getWatcherDisposeCount: () => watcherDisposeCount,
     fireConfigChange: (changedKey) => {
       assert.equal(typeof configChangeHandler, 'function', 'configuration listener must be registered');
@@ -357,6 +369,15 @@ describe('bundled dist/extension.js module verification', () => {
 
       assert.equal(harness.errorNotifications.length, 0);
       assert.deepEqual(harness.watcherGlobs, ['**/*.{zhang,bean,beancount,bc}']);
+      assert.ok(harness.registeredSelectors.length >= 1, 'formatting provider should register with documentSelector');
+      const selector = harness.registeredSelectors[0];
+      assert.ok(selector.some((entry) => entry.scheme === 'file' && entry.language === 'zhang'));
+      assert.ok(selector.some((entry) => entry.scheme === 'file' && entry.language === 'beancount'));
+      assert.ok(selector.some((entry) => entry.scheme === 'untitled' && entry.language === 'zhang'));
+      assert.ok(
+        !selector.some((entry) => entry.scheme === 'untitled' && entry.language === 'beancount'),
+        'untitled beancount buffers should not attach to LSP before saving',
+      );
 
       const restartHandler = harness.registeredCommands.get('zhang.lsp.restart');
       await restartHandler();
@@ -540,10 +561,9 @@ describe('bundled dist/extension.js module verification', () => {
       const ext = loadBundledExtensionWithMockVscode(harness.mockVscode);
       await ext.activate({ subscriptions: [] });
 
-      assert.ok(
-        harness.errorNotifications.some((n) => /timed out/.test(n.message) && n.items.includes('Open Settings')),
-        'hung initialize must emit a timeout notification',
-      );
+      assert.equal(harness.errorNotifications.length, 1, 'hung initialize must emit exactly one actionable timeout notification');
+      assert.match(harness.errorNotifications[0].message, /timed out/);
+      assert.ok(harness.errorNotifications[0].items.includes('Open Settings'));
       const hungPids = readJsonLines(spawnLogFile).map((s) => s.pid);
       assert.equal(hungPids.length, 1);
       await waitFor(() => !isPidAlive(hungPids[0]), 3000);
@@ -557,6 +577,159 @@ describe('bundled dist/extension.js module verification', () => {
       const allPids = readJsonLines(spawnLogFile).map((s) => s.pid);
       await waitFor(() => allPids.every((pid) => !isPidAlive(pid)), 3000);
     } finally {
+      if (prevTimeout === undefined) {
+        delete process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS;
+      } else {
+        process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS = prevTimeout;
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('escalates to SIGKILL when a hung server ignores SIGTERM', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'zhang-vscode-sigkill-'));
+    const spawnLogFile = join(tempDir, 'spawn.jsonl');
+    const stubbornBin = join(tempDir, 'stubborn-zhang');
+    writeFakeLspBinary(stubbornBin, { spawnLogFile, hangInit: true, ignoreSigterm: true });
+
+    const prevTimeout = process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS;
+    process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS = '400';
+
+    try {
+      const harness = createMockVscodeHarness(
+        {
+          'lsp.path': stubbornBin,
+          'lsp.entryFile': '',
+          'lsp.args': [],
+          'format.amountColumn': 52,
+          'lsp.plugins': 'read',
+        },
+        { neverResolveErrorNotification: true },
+      );
+
+      const ext = loadBundledExtensionWithMockVscode(harness.mockVscode);
+      await ext.activate({ subscriptions: [] });
+
+      const pids = readJsonLines(spawnLogFile).map((s) => s.pid);
+      assert.equal(pids.length, 1);
+      await waitFor(() => !isPidAlive(pids[0]), 2000);
+      assert.equal(harness.errorNotifications.length, 1);
+
+      await ext.deactivate();
+    } finally {
+      if (prevTimeout === undefined) {
+        delete process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS;
+      } else {
+        process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS = prevTimeout;
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts a hung initialize immediately on deactivate without waiting for the full startup timeout', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'zhang-vscode-abort-deactivate-'));
+    const spawnLogFile = join(tempDir, 'spawn.jsonl');
+    const hungBin = join(tempDir, 'hung-zhang');
+    writeFakeLspBinary(hungBin, { spawnLogFile, hangInit: true });
+
+    const prevTimeout = process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS;
+    process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS = '10000';
+
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const harness = createMockVscodeHarness({
+        'lsp.path': hungBin,
+        'lsp.entryFile': '',
+        'lsp.args': [],
+        'format.amountColumn': 52,
+        'lsp.plugins': 'read',
+      });
+
+      const ext = loadBundledExtensionWithMockVscode(harness.mockVscode);
+      const activatePromise = ext.activate({ subscriptions: [] });
+
+      await waitFor(() => readJsonLines(spawnLogFile).length === 1, 3000);
+      const hungPid = readJsonLines(spawnLogFile)[0].pid;
+
+      const t0 = Date.now();
+      await Promise.all([ext.deactivate(), activatePromise]);
+      const elapsedMs = Date.now() - t0;
+
+      assert.ok(elapsedMs < 1500, `deactivate should abort hung startup quickly, took ${elapsedMs} ms`);
+      await waitFor(() => !isPidAlive(hungPid), 2000);
+      assert.equal(harness.errorNotifications.length, 0, 'intentional deactivate abort must not show error popups');
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(unhandled.length, 0, `expected zero unhandled rejections, got: ${String(unhandled[0])}`);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      if (prevTimeout === undefined) {
+        delete process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS;
+      } else {
+        process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS = prevTimeout;
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('times out a crash auto-restart that hangs on initialize and recovers cleanly on manual restart', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'zhang-vscode-autorestart-timeout-'));
+    const spawnLogFile = join(tempDir, 'spawn.jsonl');
+    const healthyLog = join(tempDir, 'healthy.jsonl');
+    const flakyBin = join(tempDir, 'flaky-hang-restart-zhang');
+    const healthyBin = join(tempDir, 'healthy-zhang');
+
+    writeFakeLspBinary(flakyBin, { spawnLogFile, crashAfterInitMs: 25, crashOnlyFirst: true, hangOnRestart: true });
+    writeFakeLspBinary(healthyBin, { spawnLogFile, logFile: healthyLog });
+
+    const prevTimeout = process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS;
+    process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS = '500';
+
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const harness = createMockVscodeHarness(
+        {
+          'lsp.path': flakyBin,
+          'lsp.entryFile': '',
+          'lsp.args': [],
+          'format.amountColumn': 52,
+          'lsp.plugins': 'read',
+        },
+        { neverResolveErrorNotification: true },
+      );
+
+      const ext = loadBundledExtensionWithMockVscode(harness.mockVscode);
+      await ext.activate({ subscriptions: [] });
+
+      // Wait for crash -> auto-restart spawn -> auto-restart timeout notification.
+      await waitFor(
+        () => harness.errorNotifications.some((n) => /restart timed out/.test(n.message) && n.items.includes('Open Settings')),
+        4000,
+      );
+      assert.equal(harness.errorNotifications.length, 1, 'auto-restart timeout should emit strictly one error notification');
+
+      const spawnsBeforeFix = readJsonLines(spawnLogFile);
+      assert.equal(spawnsBeforeFix.length, 2);
+      await waitFor(() => spawnsBeforeFix.every((entry) => !isPidAlive(entry.pid)), 2000);
+
+      // Manual restart to a healthy server must recover immediately.
+      harness.settings['lsp.path'] = healthyBin;
+      const restartHandler = harness.registeredCommands.get('zhang.lsp.restart');
+      await restartHandler();
+      await waitFor(() => readJsonLines(healthyLog).length === 1, 3000);
+
+      await ext.deactivate();
+      const allSpawns = readJsonLines(spawnLogFile);
+      await waitFor(() => allSpawns.every((entry) => !isPidAlive(entry.pid)), 2000);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(unhandled.length, 0, `expected zero unhandled rejections, got: ${String(unhandled[0])}`);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
       if (prevTimeout === undefined) {
         delete process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS;
       } else {

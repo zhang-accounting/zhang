@@ -35,19 +35,45 @@ interface ClientSession {
   processes: Set<ChildProcess>;
   disposed: boolean;
   isStarted: boolean;
+  abortStartup?: () => void;
+  disposeListeners: () => void;
 }
 
 /**
- * Thin `LanguageClient` subclass whose `stop()` is a safe no-op when the client is not
- * currently in `State.Running`, avoiding unhandled rejections from `vscode-languageclient`
- * when a server exits or times out during initialization.
+ * Thin `LanguageClient` subclass that:
+ * - treats `stop()` as a safe no-op when not in `State.Running`,
+ * - attaches a rejection handler to the shared `_onStart` promise for both initial
+ *   startup and internal crash auto-restarts, and
+ * - suppresses duplicate error popups during controlled startup/shutdown while still
+ *   writing full details to the output channel.
  */
 class ZhangLanguageClient extends LanguageClient {
+  private suppressErrorNotifications = true;
+
+  setSuppressErrorNotifications(suppress: boolean): void {
+    this.suppressErrorNotifications = suppress;
+  }
+
+  override start(): Promise<void> {
+    const startPromise = super.start();
+    void startPromise.catch(() => {});
+    try {
+      void super.start().catch(() => {});
+    } catch {
+      // Synchronous precondition failures are already reflected by `startPromise`.
+    }
+    return startPromise;
+  }
+
   override async stop(timeout?: number): Promise<void> {
     if (this.state !== State.Running) {
       return;
     }
     await super.stop(timeout);
+  }
+
+  override error(message: string, data?: unknown, showNotification?: boolean | 'force'): void {
+    super.error(message, data, this.suppressErrorNotifications ? false : showNotification);
   }
 }
 
@@ -84,7 +110,7 @@ function enqueueLifecycle(task: () => Promise<void>): Promise<void> {
 }
 
 function isProcessAlive(child: ChildProcess): boolean {
-  if (child.exitCode !== null || child.signalCode !== null || child.killed) {
+  if (child.exitCode !== null || child.signalCode !== null) {
     return false;
   }
   if (child.pid === undefined) {
@@ -105,13 +131,20 @@ async function terminateProcess(child: ChildProcess): Promise<void> {
 
   await new Promise<void>((resolveExit) => {
     let settled = false;
+    let escalateTimer: ReturnType<typeof setTimeout> | undefined;
+    let finalTimer: ReturnType<typeof setTimeout> | undefined;
+
     const finish = () => {
       if (settled) {
         return;
       }
       settled = true;
-      clearTimeout(escalateTimer);
-      clearTimeout(finalTimer);
+      if (escalateTimer !== undefined) {
+        clearTimeout(escalateTimer);
+      }
+      if (finalTimer !== undefined) {
+        clearTimeout(finalTimer);
+      }
       child.off('exit', finish);
       child.off('close', finish);
       resolveExit();
@@ -127,7 +160,7 @@ async function terminateProcess(child: ChildProcess): Promise<void> {
       return;
     }
 
-    const escalateTimer = setTimeout(() => {
+    escalateTimer = setTimeout(() => {
       if (isProcessAlive(child)) {
         try {
           child.kill('SIGKILL');
@@ -137,7 +170,7 @@ async function terminateProcess(child: ChildProcess): Promise<void> {
       }
     }, KILL_GRACE_MS);
 
-    const finalTimer = setTimeout(finish, KILL_GRACE_MS * 2);
+    finalTimer = setTimeout(finish, KILL_GRACE_MS * 2);
   });
 }
 
@@ -176,6 +209,10 @@ async function waitForClientToLeaveStarting(client: ZhangLanguageClient, timeout
 
 async function stopSession(session: ClientSession, forceImmediate = false): Promise<void> {
   session.disposed = true;
+  session.client.setSuppressErrorNotifications(true);
+  session.disposeListeners();
+  session.abortStartup?.();
+
   if (activeSession === session) {
     activeSession = undefined;
   }
@@ -290,31 +327,24 @@ function spawnServerProcess(
 
 async function startClientWithTimeout(session: ClientSession, timeoutMs: number): Promise<void> {
   const startPromise = session.client.start();
-  // Attach a catch handler to the shared `_onStart` promise inside `vscode-languageclient`
-  // so connection-close during startup cannot leave an orphaned unhandled rejection.
-  void session.client.start().catch(() => {});
-
-  let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+  const raceGuard = new Promise<never>((_resolve, reject) => {
+    session.abortStartup = () => {
+      reject(new Error('Language server startup was aborted.'));
+    };
     timer = setTimeout(() => {
-      timedOut = true;
       reject(new Error(`Language server initialization timed out after ${timeoutMs} ms.`));
     }, timeoutMs);
   });
 
   try {
-    await Promise.race([startPromise, timeoutPromise]);
+    await Promise.race([startPromise, raceGuard]);
     if (!session.client.isRunning()) {
       throw new Error('Language server process exited before initialization completed.');
     }
-  } catch (err) {
-    if (timedOut) {
-      void startPromise.catch(() => {});
-    }
-    throw err;
   } finally {
+    session.abortStartup = undefined;
     if (timer !== undefined) {
       clearTimeout(timer);
     }
@@ -343,12 +373,27 @@ async function startLanguageServer(): Promise<void> {
 
   const watcher = vscode.workspace.createFileSystemWatcher(LEDGER_FILE_WATCH_GLOB);
   const crashTracker = new CrashRestartTracker();
+  let restartTimer: ReturnType<typeof setTimeout> | undefined;
+  let stateListener: vscode.Disposable | undefined;
+
+  const clearRestartTimer = () => {
+    if (restartTimer !== undefined) {
+      clearTimeout(restartTimer);
+      restartTimer = undefined;
+    }
+  };
+
   const session: ClientSession = {
     client: undefined as unknown as ZhangLanguageClient,
     watcher,
     processes: new Set<ChildProcess>(),
     disposed: false,
     isStarted: false,
+    disposeListeners: () => {
+      clearRestartTimer();
+      stateListener?.dispose();
+      stateListener = undefined;
+    },
   };
 
   // Spawning via a ServerOptions factory uses stdio without appending `--stdio`
@@ -360,7 +405,6 @@ async function startLanguageServer(): Promise<void> {
       { scheme: 'file', language: 'zhang' },
       { scheme: 'file', language: 'beancount' },
       { scheme: 'untitled', language: 'zhang' },
-      { scheme: 'untitled', language: 'beancount' },
     ],
     initializationOptions,
     outputChannel,
@@ -377,9 +421,12 @@ async function startLanguageServer(): Promise<void> {
           return { action: CloseAction.DoNotRestart, handled: true };
         }
         if (crashTracker.recordCrash(Date.now())) {
+          session.client.setSuppressErrorNotifications(true);
           return { action: CloseAction.Restart };
         }
         session.disposed = true;
+        session.client.setSuppressErrorNotifications(true);
+        session.disposeListeners();
         if (activeSession === session) {
           activeSession = undefined;
         }
@@ -392,6 +439,35 @@ async function startLanguageServer(): Promise<void> {
 
   const client = new ZhangLanguageClient('zhang', 'Zhang Language Server', serverOptions, clientOptions);
   session.client = client;
+  stateListener = client.onDidChangeState((event) => {
+    if (event.newState === State.Starting && session.isStarted && !session.disposed && !isDeactivating) {
+      clearRestartTimer();
+      const timeoutMs = resolveStartupTimeoutMs();
+      restartTimer = setTimeout(() => {
+        restartTimer = undefined;
+        if (session.disposed || activeSession !== session || isDeactivating) {
+          return;
+        }
+        if (session.client.state === State.Starting) {
+          const timeoutErr = new Error(`Language server restart timed out after ${timeoutMs} ms.`);
+          void enqueueLifecycle(async () => {
+            if (session.disposed || activeSession !== session || isDeactivating) {
+              return;
+            }
+            await stopSession(session, true);
+            notifyStartupFailure(config.lspPath, timeoutErr);
+          });
+        }
+      }, timeoutMs);
+    } else if (event.newState === State.Running) {
+      clearRestartTimer();
+      if (!session.disposed && activeSession === session && !isDeactivating) {
+        client.setSuppressErrorNotifications(false);
+      }
+    } else if (event.newState === State.Stopped) {
+      clearRestartTimer();
+    }
+  });
   activeSession = session;
 
   try {
@@ -402,9 +478,11 @@ async function startLanguageServer(): Promise<void> {
       return;
     }
     session.isStarted = true;
+    client.setSuppressErrorNotifications(false);
   } catch (err) {
+    const wasAborted = session.disposed || activeSession !== session || isDeactivating;
     await stopSession(session, true);
-    if (!isDeactivating) {
+    if (!wasAborted) {
       notifyStartupFailure(config.lspPath, err);
     }
   }
@@ -415,18 +493,31 @@ async function restartLanguageServer(): Promise<void> {
   await startLanguageServer();
 }
 
+function abortActiveStartupIfPending(): void {
+  const session = activeSession;
+  if (!session || session.isStarted) {
+    return;
+  }
+  session.disposed = true;
+  session.client.setSuppressErrorNotifications(true);
+  session.disposeListeners();
+  session.abortStartup?.();
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   isDeactivating = false;
   outputChannel = vscode.window.createOutputChannel('Zhang Language Server');
   context.subscriptions.push(outputChannel);
 
-  const restartCommand = vscode.commands.registerCommand(RESTART_COMMAND_ID, () =>
-    enqueueLifecycle(() => restartLanguageServer()),
-  );
+  const restartCommand = vscode.commands.registerCommand(RESTART_COMMAND_ID, () => {
+    abortActiveStartupIfPending();
+    return enqueueLifecycle(() => restartLanguageServer());
+  });
   context.subscriptions.push(restartCommand);
 
   const configWatcher = vscode.workspace.onDidChangeConfiguration((event) => {
     if (isRelevantConfigChange((section) => event.affectsConfiguration(section))) {
+      abortActiveStartupIfPending();
       void enqueueLifecycle(() => restartLanguageServer());
     }
   });
@@ -437,5 +528,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 export async function deactivate(): Promise<void> {
   isDeactivating = true;
+  abortActiveStartupIfPending();
   await enqueueLifecycle(() => stopActiveClient());
 }
