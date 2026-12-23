@@ -650,3 +650,38 @@ fn stdio_framer_rejects_truncated_headers_and_allows_clean_eof() {
     assert!(matches!(rx.recv(), Ok(FrameEvent::Message(_))));
     assert!(matches!(rx.recv(), Ok(FrameEvent::ProtocolError(_))));
 }
+
+#[test]
+fn stdio_e2e_runaway_lua_plugin_exits_promptly_on_shutdown() {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("spin.lua"), "while true do end\n").expect("write spin.lua");
+    let main_path = dir.path().join("main.zhang");
+    let main_text = concat!(
+        "option \"features.plugin\" \"true\"\n",
+        "plugin \"spin.lua\"\n",
+        "1970-01-01 open Assets:Cash CNY\n",
+    );
+    std::fs::write(&main_path, main_text).expect("write main");
+    let main_uri = file_uri(&main_path);
+
+    let mut lsp = StdioLspHarness::spawn(&["--root", dir.path().to_str().expect("utf8"), "--plugins", "read"], &[]);
+    let _ = lsp.request("initialize", json!({ "processId": null, "capabilities": full_capabilities() }));
+    lsp.notify("initialized", json!({}));
+    lsp.notify(
+        "textDocument/didOpen",
+        json!({ "textDocument": { "uri": main_uri, "languageId": "zhang", "version": 1, "text": main_text } }),
+    );
+    // Let the background loader enter the runaway Lua loop before requesting shutdown.
+    std::thread::sleep(Duration::from_millis(150));
+
+    let started = Instant::now();
+    let _ = lsp.request("shutdown", Value::Null);
+    lsp.notify("exit", Value::Null);
+    let status = lsp.wait_exit_with_timeout(Duration::from_secs(3));
+    assert_eq!(status.code(), Some(0), "shutdown+exit during runaway plugin must exit cleanly with code 0");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "shutdown+exit took {:?} (must not hang waiting for runaway plugin)",
+        started.elapsed()
+    );
+}

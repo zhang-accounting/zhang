@@ -10,19 +10,20 @@ use std::time::{Duration, Instant};
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Exit, Initialized,
-    Notification as LspNotification, PublishDiagnostics,
+    Notification as LspNotification, PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
     Completion, DocumentSymbolRequest, FoldingRangeRequest, Formatting, GotoDefinition, HoverRequest, Initialize, RangeFormatting, Request as LspRequest,
     SemanticTokensFullRequest, Shutdown,
 };
 use lsp_types::{
-    CompletionParams, CompletionResponse, CompletionTextEdit, DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFormattingParams, DocumentRangeFormattingParams, DocumentSymbolParams,
-    DocumentSymbolResponse, FileChangeType, FileEvent, FoldingRangeKind, FoldingRangeParams, FormattingOptions, GotoDefinitionParams, GotoDefinitionResponse,
-    Hover, HoverContents, HoverParams, InitializeResult, InitializedParams, MarkupKind, Position, PositionEncodingKind, PublishDiagnosticsParams, Range,
-    SemanticTokensParams, SemanticTokensResult, TextDocumentContentChangeEvent, TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceFolder,
+    CompletionParams, CompletionResponse, CompletionTextEdit, DiagnosticSeverity, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentFormattingParams, DocumentRangeFormattingParams,
+    DocumentSymbolParams, DocumentSymbolResponse, FileChangeType, FileEvent, FoldingRangeKind, FoldingRangeParams, FormattingOptions, GotoDefinitionParams,
+    GotoDefinitionResponse, Hover, HoverContents, HoverParams, InitializeResult, InitializedParams, MarkupKind, MessageType, NumberOrString, Position,
+    PositionEncodingKind, PublishDiagnosticsParams, Range, SemanticTokensParams, SemanticTokensResult, ShowMessageParams, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit,
+    VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceFolder,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -47,6 +48,7 @@ pub(super) struct MemoryClient {
     conn: Connection,
     next_id: i32,
     pending_diagnostics: VecDeque<PublishDiagnosticsParams>,
+    pending_show_messages: VecDeque<ShowMessageParams>,
     server_handle: Option<JoinHandle<Result<ExitOutcome, LspError>>>,
 }
 
@@ -58,6 +60,7 @@ impl MemoryClient {
             conn: client_conn,
             next_id: 1,
             pending_diagnostics: VecDeque::new(),
+            pending_show_messages: VecDeque::new(),
             server_handle: Some(handle),
         }
     }
@@ -69,6 +72,7 @@ impl MemoryClient {
             conn: client_conn,
             next_id: 1,
             pending_diagnostics: VecDeque::new(),
+            pending_show_messages: VecDeque::new(),
             server_handle: Some(handle),
         }
     }
@@ -140,6 +144,11 @@ impl MemoryClient {
                 Message::Notification(notif) if notif.method == PublishDiagnostics::METHOD => {
                     if let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(notif.params) {
                         self.pending_diagnostics.push_back(params);
+                    }
+                }
+                Message::Notification(notif) if notif.method == ShowMessage::METHOD => {
+                    if let Ok(params) = serde_json::from_value::<ShowMessageParams>(notif.params) {
+                        self.pending_show_messages.push_back(params);
                     }
                 }
                 _ => {}
@@ -219,11 +228,39 @@ impl MemoryClient {
                         return (params, seen);
                     }
                 }
+                Ok(Message::Notification(notif)) if notif.method == ShowMessage::METHOD => {
+                    if let Ok(params) = serde_json::from_value::<ShowMessageParams>(notif.params) {
+                        self.pending_show_messages.push_back(params);
+                    }
+                }
                 Ok(_) => {}
                 Err(_) => break,
             }
         }
         panic!("timed out waiting for matching diagnostics; received: {:?}", seen);
+    }
+
+    fn wait_show_message(&mut self, timeout: Duration) -> ShowMessageParams {
+        if let Some(params) = self.pending_show_messages.pop_front() {
+            return params;
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.conn.receiver.recv_timeout(remaining) {
+                Ok(Message::Notification(notif)) if notif.method == ShowMessage::METHOD => {
+                    return serde_json::from_value(notif.params).expect("decode showMessage");
+                }
+                Ok(Message::Notification(notif)) if notif.method == PublishDiagnostics::METHOD => {
+                    if let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(notif.params) {
+                        self.pending_diagnostics.push_back(params);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        panic!("timed out waiting for window/showMessage notification");
     }
 
     fn finish_without_shutdown(mut self) -> ExitOutcome {
@@ -1609,4 +1646,165 @@ fn long_cjk_line_with_many_tags_semantic_tokens_stay_linear() {
         elapsed_ms,
         limit_ms
     );
+}
+
+struct LoadFailureCase {
+    label: &'static str,
+    extra_file: Option<(&'static str, &'static [u8])>,
+    extra_dir: Option<&'static str>,
+    bad_directive: &'static str,
+    expected_line: u32,
+}
+
+fn assert_load_failure_case(case: LoadFailureCase) {
+    let base_body = concat!(
+        "1970-01-01 open Assets:Cash CNY\n",
+        "1970-01-01 open Expenses:Food\n",
+        "2024-01-01 * \"Shop\"\n  Expenses:Food 10 CNY\n  Assets:Cash -5 CNY\n",
+    );
+    let dir = TempDir::new().expect("tempdir");
+    if let Some((name, bytes)) = case.extra_file {
+        std::fs::write(dir.path().join(name), bytes).expect("write fixture file");
+    }
+    if let Some(sub) = case.extra_dir {
+        std::fs::create_dir_all(dir.path().join(sub)).expect("mkdir subdir");
+    }
+    let main_path = dir.path().join("main.zhang");
+    let broken_text = format!("option \"features.plugin\" \"true\"\n{}{base_body}", case.bad_directive);
+    std::fs::write(&main_path, &broken_text).expect("write main");
+    let main_uri = path_to_uri(&main_path).expect("main uri");
+
+    let mut opts = default_opts(Some(dir.path().to_path_buf()), None);
+    opts.plugins = LspPluginMode::Read;
+    let mut client = MemoryClient::start(opts, Duration::from_millis(20));
+    client.initialize(Some(dir.path()), None);
+
+    // Cold start (before didOpen) must surface the load failure on the entry file instead of silent empty diagnostics.
+    let cold = client.wait_diagnostics(Duration::from_secs(5), |p| {
+        p.uri == main_uri
+            && p.diagnostics
+                .iter()
+                .any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE) && d.severity == Some(DiagnosticSeverity::ERROR))
+    });
+    let cold_err = cold
+        .diagnostics
+        .iter()
+        .find(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE))
+        .expect("cold load error");
+    assert_eq!(
+        cold_err.code,
+        Some(NumberOrString::String("LoadError".to_owned())),
+        "{}: {:?}",
+        case.label,
+        cold_err
+    );
+    assert_eq!(cold_err.range.start.line, case.expected_line, "{} line anchor: {:?}", case.label, cold_err);
+
+    // Opening the file and deleting the broken directive must clear LoadError and restore real accounting errors.
+    client.open_doc(&main_uri, "zhang", 1, &broken_text);
+    let open_err = client.wait_diagnostics(Duration::from_secs(5), |p| {
+        p.uri == main_uri && p.version == Some(1) && p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
+    });
+    assert!(!open_err.diagnostics.is_empty(), "{} open error must not be empty", case.label);
+
+    client.change_range(&main_uri, 2, Range::new(Position::new(1, 0), Position::new(2, 0)), "");
+    let recovered = client.wait_diagnostics(Duration::from_secs(5), |p| {
+        p.uri == main_uri && p.version == Some(2) && p.diagnostics.iter().any(|d| d.message == "Transaction is Unbalanced")
+    });
+    assert!(
+        !recovered
+            .diagnostics
+            .iter()
+            .any(|d| d.code == Some(NumberOrString::String("LoadError".to_owned()))),
+        "{} LoadError must clear after fix: {:?}",
+        case.label,
+        recovered
+    );
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[test]
+fn load_failures_publish_entry_diagnostics_and_recover_on_fix() {
+    let cases = [
+        LoadFailureCase {
+            label: "missing_plugin",
+            extra_file: None,
+            extra_dir: None,
+            bad_directive: "plugin \"missing.lua\"\n",
+            expected_line: 1,
+        },
+        LoadFailureCase {
+            label: "lua_syntax_error",
+            extra_file: Some(("broken.lua", b"function (\n")),
+            extra_dir: None,
+            bad_directive: "plugin \"broken.lua\"\n",
+            expected_line: 1,
+        },
+        LoadFailureCase {
+            label: "corrupt_wasm",
+            extra_file: Some(("corrupt.wasm", b"not-valid-wasm-bytes")),
+            extra_dir: None,
+            bad_directive: "plugin \"corrupt.wasm\"\n",
+            expected_line: 1,
+        },
+        LoadFailureCase {
+            label: "uncached_remote_plugin",
+            extra_file: None,
+            extra_dir: None,
+            bad_directive: "plugin \"https://example.invalid/uncached.wasm\"\n",
+            expected_line: 1,
+        },
+        LoadFailureCase {
+            label: "include_directory",
+            extra_file: None,
+            extra_dir: Some("subdir"),
+            bad_directive: "include \"subdir\"\n",
+            expected_line: 1,
+        },
+    ];
+    for case in cases {
+        assert_load_failure_case(case);
+    }
+}
+
+#[test]
+fn explicit_nonexistent_config_emits_show_message_and_visible_feedback() {
+    let existing = TempDir::new().expect("tempdir");
+    let missing_root = existing.path().join("no_such_root");
+    let sample_file = existing.path().join("sample.zhang");
+    let sample_text = "1970-01-01 open Assets:Cash CNY\n";
+    std::fs::write(&sample_file, sample_text).expect("write sample");
+    let sample_uri = path_to_uri(&sample_file).expect("sample uri");
+
+    // 1. Explicit non-existent --root emits window/showMessage WARNING and surfaces a ConfigError diagnostic on open.
+    let mut client = MemoryClient::start(default_opts(Some(missing_root.clone()), None), Duration::from_millis(20));
+    client.initialize(None, None);
+    let notice = client.wait_show_message(Duration::from_secs(3));
+    assert_eq!(notice.typ, MessageType::WARNING);
+    assert!(notice.message.contains("does not exist"), "unexpected message: {:?}", notice);
+    client.open_doc(&sample_uri, "zhang", 1, sample_text);
+    let diag = client.wait_diagnostics(Duration::from_secs(3), |p| {
+        p.uri == sample_uri && p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("ConfigError".to_owned())))
+    });
+    assert!(!diag.diagnostics.is_empty());
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+
+    // 2. Explicit non-existent --entry under existing --root emits window/showMessage WARNING.
+    let mut client = MemoryClient::start(
+        default_opts(Some(existing.path().to_path_buf()), Some("missing.zhang".to_owned())),
+        Duration::from_millis(20),
+    );
+    client.initialize(None, None);
+    let notice = client.wait_show_message(Duration::from_secs(3));
+    assert_eq!(notice.typ, MessageType::WARNING);
+    assert!(notice.message.contains("missing.zhang"), "unexpected message: {:?}", notice);
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+
+    // 3. Explicit non-existent initializationOptions.entryFile emits window/showMessage WARNING.
+    let mut client = MemoryClient::start(default_opts(None, None), Duration::from_millis(20));
+    client.initialize(Some(existing.path()), Some(json!({ "entryFile": "absent.zhang" })));
+    let notice = client.wait_show_message(Duration::from_secs(3));
+    assert_eq!(notice.typ, MessageType::WARNING);
+    assert!(notice.message.contains("absent.zhang"), "unexpected message: {:?}", notice);
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
 }

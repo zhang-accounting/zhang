@@ -150,7 +150,6 @@ impl Workspace {
     }
 
     /// Explicit configuration failure message, if `--root`/`--entry`/`entryFile` was invalid.
-    #[cfg(test)]
     pub(crate) fn config_error(&self) -> Option<&str> {
         match &self.state {
             WorkspaceState::ExplicitFailed(msg) => Some(msg.as_str()),
@@ -287,6 +286,9 @@ impl Workspace {
             (Some(root), Some(entry)) => resolve_explicit_pair(root, entry),
             (Some(root), None) => {
                 let canonical_root = canonicalize_best_effort(root);
+                if !canonical_root.is_dir() {
+                    return WorkspaceState::ExplicitFailed(format!("explicit root `{}` does not exist or is not a directory", root.display()));
+                }
                 if let Some((entry, dialect)) = probe_main_in_dir(&canonical_root) {
                     WorkspaceState::Configured(LedgerTarget::new(canonical_root, entry, dialect))
                 } else {
@@ -316,6 +318,9 @@ impl Workspace {
                     Ok(dialect) => dialect,
                     Err(err) => return WorkspaceState::ExplicitFailed(err.to_string()),
                 };
+                if !canonical_target.is_file() {
+                    return WorkspaceState::ExplicitFailed(format!("explicit entry `{entry}` does not exist or is not a file"));
+                }
                 WorkspaceState::Configured(LedgerTarget::new(logical_root.to_path_buf(), file_name.to_owned(), dialect))
             }
             (None, None) => WorkspaceState::Unconfigured,
@@ -325,6 +330,9 @@ impl Workspace {
 
 fn resolve_explicit_pair(root: &Path, entry: &str) -> WorkspaceState {
     let canonical_root = canonicalize_best_effort(root);
+    if !canonical_root.is_dir() {
+        return WorkspaceState::ExplicitFailed(format!("explicit root `{}` does not exist or is not a directory", root.display()));
+    }
     let entry_path = Path::new(entry);
     let logical_rel = if entry_path.is_absolute() {
         let Some(rel) = logical_relative_to_root(root, &canonical_root, entry_path) else {
@@ -351,6 +359,12 @@ fn resolve_explicit_pair(root: &Path, entry: &str) -> WorkspaceState {
         Ok(dialect) => dialect,
         Err(err) => return WorkspaceState::ExplicitFailed(err.to_string()),
     };
+    if !canonical_target.is_file() {
+        return WorkspaceState::ExplicitFailed(format!(
+            "explicit entry `{entry}` does not exist or is not a file under `{}`",
+            canonical_root.display()
+        ));
+    }
     WorkspaceState::Configured(LedgerTarget::new(canonical_root, logical_entry, dialect))
 }
 

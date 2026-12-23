@@ -41,6 +41,9 @@ use crate::lsp::LspError;
 /// Default debounce window for background ledger reloads (150–300 ms target).
 pub(crate) const RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 
+/// Maximum time to wait for the background loader thread during server shutdown before detaching.
+const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Structured errors raised during background ledger loading.
 #[derive(Debug, Error)]
 pub(crate) enum LoadError {
@@ -433,9 +436,13 @@ impl LoaderRunner {
             }
         };
 
-        let entity = EditorContextEntity::of(&ledger).map_err(|err| ReloadFailure {
-            error: LoadError::EditorContext(err),
-            diagnostics: HashMap::new(),
+        let entity = EditorContextEntity::of(&ledger).map_err(|err| {
+            let captured = source.captured_texts();
+            let diagnostics = entry_load_error_diagnostics(&target, &captured, &err.to_string());
+            ReloadFailure {
+                error: LoadError::EditorContext(err),
+                diagnostics,
+            }
         })?;
         let context = Arc::new(LedgerContext::from(entity));
 
@@ -497,9 +504,92 @@ fn failure_diagnostics(err: &ZhangError, target: &LedgerTarget, captured: &HashM
                 }],
             );
         }
-        _ => {}
+        _ => {
+            let message = format_load_error_message(err);
+            return entry_load_error_diagnostics(target, captured, &message);
+        }
     }
     out
+}
+
+fn format_load_error_message(err: &ZhangError) -> String {
+    match err {
+        ZhangError::CustomError(msg) => msg.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn entry_load_error_diagnostics(target: &LedgerTarget, captured: &HashMap<String, Arc<str>>, message: &str) -> SemanticFileDiagnostics {
+    let entry_key = target.canonical_entry_key();
+    let range = locate_load_error_range(captured.get(&entry_key), message);
+    let mut out = SemanticFileDiagnostics::new();
+    out.insert(
+        entry_key,
+        vec![Diagnostic {
+            range,
+            severity: Some(DiagnosticSeverity::ERROR),
+            code: Some(lsp_types::NumberOrString::String("LoadError".to_owned())),
+            source: Some(SEMANTIC_SOURCE.to_owned()),
+            message: message.to_owned(),
+            ..Diagnostic::default()
+        }],
+    );
+    out
+}
+
+fn locate_load_error_range(entry_text: Option<&Arc<str>>, message: &str) -> Range {
+    let Some(text) = entry_text else {
+        return Range::new(Position::new(0, 0), Position::new(0, 0));
+    };
+    let normalized = normalize_bare_cr(text);
+    let mut plugin_lines: Vec<(usize, &str)> = Vec::new();
+    let mut include_lines: Vec<(usize, &str)> = Vec::new();
+
+    for (idx, raw_line) in normalized.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start_matches('\u{feff}').trim_start();
+        let is_plugin = is_directive_keyword(trimmed, "plugin");
+        let is_include = is_directive_keyword(trimmed, "include");
+        if !is_plugin && !is_include {
+            continue;
+        }
+        if let Some(arg) = first_quoted_arg(trimmed).filter(|s| !s.is_empty()) {
+            if message.contains(arg) {
+                return line_full_range(idx, line);
+            }
+        }
+        if is_plugin {
+            plugin_lines.push((idx, line));
+        } else {
+            include_lines.push((idx, line));
+        }
+    }
+
+    let lower = message.to_ascii_lowercase();
+    if plugin_lines.len() == 1 && (lower.contains("plugin") || lower.contains("lua") || lower.contains("wasm")) {
+        return line_full_range(plugin_lines[0].0, plugin_lines[0].1);
+    }
+    if include_lines.len() == 1 && (lower.contains("cannot read") || lower.contains("directory") || lower.contains("include")) {
+        return line_full_range(include_lines[0].0, include_lines[0].1);
+    }
+    Range::new(Position::new(0, 0), Position::new(0, 0))
+}
+
+fn is_directive_keyword(trimmed: &str, keyword: &str) -> bool {
+    trimmed.strip_prefix(keyword).is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+fn first_quoted_arg(line: &str) -> Option<&str> {
+    let start = line.find('"')? + 1;
+    let rest = line.get(start..)?;
+    let end = rest.find('"')?;
+    rest.get(..end)
+}
+
+fn line_full_range(line_idx: usize, line: &str) -> Range {
+    let line_u32 = u32::try_from(line_idx).unwrap_or(0);
+    let end_utf16 = u32::try_from(line.encode_utf16().count()).unwrap_or(0);
+    Range::new(Position::new(line_u32, 0), Position::new(line_u32, end_utf16))
 }
 
 fn resolve_error_path(raw: &str, target: &LedgerTarget) -> String {
@@ -515,6 +605,7 @@ pub(crate) struct ReloadWorker {
     pending: Arc<PendingSlot>,
     result_slot: Arc<ResultSlot>,
     wakeup_rx: Receiver<()>,
+    done_rx: Receiver<()>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -534,13 +625,16 @@ impl ReloadWorker {
         let pending = Arc::new(PendingSlot::new());
         let result_slot = Arc::new(ResultSlot::new());
         let (wakeup_tx, wakeup_rx) = crossbeam_channel::bounded::<()>(1);
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
         let handle = std::thread::Builder::new().name("zhang-lsp-loader-test-exit".to_owned()).spawn(move || {
+            let _done = done_tx;
             drop(wakeup_tx);
         })?;
         Ok(Self {
             pending,
             result_slot,
             wakeup_rx,
+            done_rx,
             handle: Some(handle),
         })
     }
@@ -549,6 +643,7 @@ impl ReloadWorker {
         let pending = Arc::new(PendingSlot::new());
         let result_slot = Arc::new(ResultSlot::new());
         let (wakeup_tx, wakeup_rx) = crossbeam_channel::bounded::<()>(1);
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
 
         let runner = LoaderRunner {
             pending: Arc::clone(&pending),
@@ -562,11 +657,15 @@ impl ReloadWorker {
         #[cfg(not(test))]
         let _ = extra_delay;
 
-        let handle = std::thread::Builder::new().name("zhang-lsp-loader".to_owned()).spawn(move || runner.run())?;
+        let handle = std::thread::Builder::new().name("zhang-lsp-loader".to_owned()).spawn(move || {
+            let _done = done_tx;
+            runner.run();
+        })?;
         Ok(Self {
             pending,
             result_slot,
             wakeup_rx,
+            done_rx,
             handle: Some(handle),
         })
     }
@@ -591,15 +690,27 @@ impl ReloadWorker {
         self.pending.close();
     }
 
-    /// Join the worker thread if it has already exited or after closing the slot, propagating any panic.
+    /// Join the worker thread with a bounded shutdown timeout, detaching cleanly if a runaway plugin
+    /// blocks exit while still propagating panics when the thread finishes in time.
     pub(crate) fn join(&mut self) -> Result<(), LspError> {
+        self.join_with_timeout(WORKER_SHUTDOWN_TIMEOUT)
+    }
+
+    fn join_with_timeout(&mut self, timeout: Duration) -> Result<(), LspError> {
         self.pending.close();
-        if let Some(handle) = self.handle.take() {
-            handle
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+        match self.done_rx.recv_timeout(timeout) {
+            Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => handle
                 .join()
-                .map_err(|_| LspError::LoaderDisconnected("background loader thread panicked".to_owned()))?;
+                .map_err(|_| LspError::LoaderDisconnected("background loader thread panicked".to_owned())),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                warn!("background loader did not finish within {:?}; detaching for immediate exit", timeout);
+                drop(handle);
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Number of queued pending jobs (`0` or `1` — guaranteed bounded).
@@ -612,9 +723,6 @@ impl ReloadWorker {
 
 impl Drop for ReloadWorker {
     fn drop(&mut self) {
-        self.pending.close();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        let _ = self.join_with_timeout(WORKER_SHUTDOWN_TIMEOUT);
     }
 }

@@ -15,16 +15,16 @@ use log::{debug, error, info, warn};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Exit, Initialized,
-    Notification as LspNotification, PublishDiagnostics,
+    Notification as LspNotification, PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
     Completion, DocumentSymbolRequest, FoldingRangeRequest, Formatting, GotoDefinition, HoverRequest, Initialize, RangeFormatting, Request as LspRequest,
     SemanticTokensFullRequest, Shutdown,
 };
 use lsp_types::{
-    ClientCapabilities, DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, DocumentSymbolParams, InitializeResult, MarkupKind, Position, PublishDiagnosticsParams, Range, ServerInfo,
-    TextDocumentContentChangeEvent, WorkspaceFolder,
+    ClientCapabilities, DiagnosticSeverity, DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentSymbolParams, InitializeResult, MarkupKind, MessageType, NumberOrString, Position, PublishDiagnosticsParams, Range,
+    ServerInfo, ShowMessageParams, TextDocumentContentChangeEvent, WorkspaceFolder,
 };
 use serde::Deserialize;
 use url::Url;
@@ -32,7 +32,9 @@ use zhang_lsp::LedgerContext;
 use zhang_syntax::FormatOptions;
 
 use crate::lsp::convert::{self, DefinitionRequest, DefinitionTarget, NegotiatedCapabilities};
-use crate::lsp::diagnostics::{adapt_for_client, dedup_diagnostics, merge_and_dedup, remap_related_uris, syntax_diagnostics, SemanticFileDiagnostics};
+use crate::lsp::diagnostics::{
+    adapt_for_client, dedup_diagnostics, merge_and_dedup, remap_related_uris, syntax_diagnostics, SemanticFileDiagnostics, SEMANTIC_SOURCE,
+};
 use crate::lsp::document::OpenDocument;
 use crate::lsp::overlay::{LedgerSnapshot, OverlayEntry, ReloadFailure, ReloadJob, ReloadResult, ReloadWorker, RELOAD_DEBOUNCE};
 use crate::lsp::workspace::{uri_to_path, Workspace};
@@ -280,7 +282,9 @@ impl LspServer {
             is_shutdown_requested: false,
         };
 
-        if server.workspace.target().is_some() {
+        if let Some(reason) = server.workspace.config_error().map(str::to_owned) {
+            server.send_show_message(MessageType::WARNING, format!("zhang-lsp: {reason}"))?;
+        } else if server.workspace.target().is_some() {
             server.schedule_reload(true);
         }
 
@@ -831,7 +835,22 @@ impl LspServer {
             Some(doc) => (syntax_diagnostics(doc), Some(doc.version)),
             None => (Vec::new(), None),
         };
-        let semantic = self.diagnostics.semantic.get(uri).map(Vec::as_slice);
+        let mut extra_semantic = None;
+        if self.documents.contains_key(uri) {
+            if let Some(reason) = self.workspace.config_error() {
+                let mut combined = self.diagnostics.semantic.get(uri).cloned().unwrap_or_default();
+                combined.push(lsp_types::Diagnostic {
+                    range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                    severity: Some(DiagnosticSeverity::WARNING),
+                    code: Some(NumberOrString::String("ConfigError".to_owned())),
+                    source: Some(SEMANTIC_SOURCE.to_owned()),
+                    message: reason.to_owned(),
+                    ..lsp_types::Diagnostic::default()
+                });
+                extra_semantic = Some(combined);
+            }
+        }
+        let semantic = extra_semantic.as_deref().or_else(|| self.diagnostics.semantic.get(uri).map(Vec::as_slice));
         let merged = merge_and_dedup(syntax, semantic);
 
         if merged.is_empty() {
@@ -843,6 +862,11 @@ impl LspServer {
             self.send_diagnostics(uri.clone(), merged, version)?;
         }
         Ok(())
+    }
+
+    fn send_show_message(&self, typ: MessageType, message: String) -> Result<(), LspError> {
+        let notif = Notification::new(ShowMessage::METHOD.to_owned(), ShowMessageParams { typ, message });
+        self.send_message(Message::Notification(notif))
     }
 
     fn send_diagnostics(&self, uri: Url, diagnostics: Vec<lsp_types::Diagnostic>, version: Option<i32>) -> Result<(), LspError> {
