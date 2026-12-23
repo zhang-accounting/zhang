@@ -18,10 +18,11 @@ sidebar:
 | `extensions/beancount/` | `beancount` | Beancount 的解析器和导出器，用于以 `.bean`、`.beancount` 或 `.bc` 结尾的主文件。 |
 | `zhang-query/` | `zhang-query` | 兼容 BQL 的查询引擎，在内存中已加载的账本上执行查询。 |
 | `zhang-server/` | `zhang-server` | HTTP API（axum 和 gotcha，后者也负责生成 OpenAPI 描述）、身份认证（`src/auth/`）、文件监视和重新加载（`src/watch.rs`），以及网页界面：启用 `frontend` feature 时从 `frontend/dist` 嵌入。 |
-| `zhang-cli/` | `zhang` | `zhang` 二进制文件（`src/main.rs`），以及本地文件系统、S3、WebDAV 和 GitHub 的数据源，基于 [Apache OpenDAL](https://opendal.apache.org/)（`src/opendal.rs`）。 |
+| `zhang-cli/` | `zhang` | `zhang` 二进制文件（`src/main.rs`），包含 `zhang serve`、`zhang update`、`zhang plugin`、基于 stdio 的语言服务器子命令 `zhang lsp`（`src/lsp.rs`、`src/lsp/`），以及本地文件系统、S3、WebDAV 和 GitHub 的数据源，基于 [Apache OpenDAL](https://opendal.apache.org/)（`src/opendal.rs`）。 |
 | `zhang-plugin-sdk/` | `zhang-plugin-sdk` | WASM 插件的 Rust SDK，`examples/` 中有两个示例插件。见[编写插件](/zh-cn/developers/writing-plugins/)。 |
 | `bindings/editor-wasm/` | `zhang-editor-wasm` | 供网页版源码编辑器使用的轻量 WebAssembly 绑定（高亮、无损格式化、语法诊断，以及 `zhang-lsp` 的语言功能），通过 `wasm-pack --target web` 构建。 |
 | `bindings/wasm/` | `zhang-wasm` | 用 wasm-pack 编译为 WebAssembly 的解析器，供在线 Playground 使用。 |
+| `editors/vscode/` | | 基于 `zhang lsp` 的薄壳 Visual Studio Code 扩展，支持 `.zhang` 与 Beancount 账本，提供语义高亮映射、轻量 TextMate 回退语法、单元测试与离线 `.vsix` 打包。见[LSP 与编辑器集成](/zh-cn/guides/lsp-and-editors/)。 |
 | `frontend/` | | 网页界面：React、TypeScript、Vite 和 Tailwind CSS。 |
 | `docs/` | | 本站点，用 Astro 和 Starlight 构建。见 `docs/README.md`。 |
 | `integration-tests/` | | 端到端测试用例：每个用例一个文件夹，包含一个账本以及它必须产生的 API 响应。 |
@@ -91,6 +92,7 @@ CI（`.github/workflows/build-latest.yml`）会在每个 pull request 上运行�
 | Lint | `cargo clippy --all-features --all-targets -- -D warnings -D clippy::dbg_macro -A clippy::empty_docs`，以及针对 `--target wasm32-unknown-unknown -p zhang-plugin-sdk -p zhang-plugin-example-guard -p zhang-plugin-example-summary` 的同样检查 |
 | WebAssembly 绑定 | 在 `bindings/wasm` 中运行 `wasm-pack build`，以及运行 `./scripts/build-editor-wasm.sh` 并在 `bindings/editor-wasm` 中运行 `wasm-pack test --node` |
 | 网页界面 | 在 `frontend` 中运行 `pnpm run prettier:check`、`pnpm lint`、`pnpm test` 和 `pnpm build`，并验证 `zhang-server --features frontend` 的 `.wasm` 嵌入与 MIME |
+| VS Code 扩展 | 在 `editors/vscode` 中运行 `pnpm install --frozen-lockfile`、`pnpm run typecheck`、`pnpm run build`、`pnpm test` 与离线 `vsce package` 打包校验 |
 | 拼写 | [typos](https://github.com/crate-ci/typos)，配置在 `_typos.toml` 中 |
 
 Rust 测试包含 `integration-tests/` 中的端到端用例。每个文件夹包含一个 `main.zhang` 或 `main.bean`，以及一个 `validations.json`：一组 API URI，每个 URI 带有若干 JSONPath 表达式及其必须返回的值。网页界面也有单元测试：在 `frontend` 中运行 `pnpm test`。测试如何分层、新测试放在哪里以及它们遵循的约定，见[测试](/zh-cn/developers/testing/)页。

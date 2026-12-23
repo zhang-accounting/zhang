@@ -18,10 +18,11 @@ Zhang is a Rust workspace, a React web UI and this documentation site, all in th
 | `extensions/beancount/` | `beancount` | The beancount parser and exporter, used for main files ending in `.bean`, `.beancount` or `.bc`. |
 | `zhang-query/` | `zhang-query` | The BQL-compatible query engine, which evaluates queries over the ledger loaded in memory. |
 | `zhang-server/` | `zhang-server` | The HTTP API (axum and gotcha, which also generates the OpenAPI description), authentication (`src/auth/`), file watching and reloads (`src/watch.rs`), and the web UI, embedded from `frontend/dist` with the `frontend` feature. |
-| `zhang-cli/` | `zhang` | The `zhang` binary (`src/main.rs`) and the data source for the local file system, S3, WebDAV and GitHub, built on [Apache OpenDAL](https://opendal.apache.org/) (`src/opendal.rs`). |
+| `zhang-cli/` | `zhang` | The `zhang` binary (`src/main.rs`), including `zhang serve`, `zhang update`, `zhang plugin`, the stdio Language Server Protocol subcommand `zhang lsp` (`src/lsp.rs`, `src/lsp/`), and the data source for the local file system, S3, WebDAV and GitHub, built on [Apache OpenDAL](https://opendal.apache.org/) (`src/opendal.rs`). |
 | `zhang-plugin-sdk/` | `zhang-plugin-sdk` | The Rust SDK for WASM plugins, with two example plugins in `examples/`. See [Writing Plugins](/developers/writing-plugins/). |
 | `bindings/editor-wasm/` | `zhang-editor-wasm` | Lightweight WebAssembly binding for the web UI raw editor (highlighting, lossless formatting, syntax diagnostics, and the language features of `zhang-lsp`), built with `wasm-pack --target web`. |
 | `bindings/wasm/` | `zhang-wasm` | The parsers compiled to WebAssembly with wasm-pack, for the online playground. |
+| `editors/vscode/` | | Thin Visual Studio Code extension for `.zhang` and Beancount ledgers powered by `zhang lsp`, with semantic token scopes, a lightweight TextMate fallback grammar, unit tests, and offline `.vsix` packaging. See [LSP and Editors](/guides/lsp-and-editors/). |
 | `frontend/` | | The web UI: React, TypeScript, Vite and Tailwind CSS. |
 | `docs/` | | This site, built with Astro and Starlight. See `docs/README.md`. |
 | `integration-tests/` | | End-to-end test cases: one folder per case, with a ledger and the API responses it must produce. |
@@ -91,6 +92,7 @@ CI (`.github/workflows/build-latest.yml`) runs these on every pull request:
 | Lints | `cargo clippy --all-features --all-targets -- -D warnings -D clippy::dbg_macro -A clippy::empty_docs`, and the same for `--target wasm32-unknown-unknown -p zhang-plugin-sdk -p zhang-plugin-example-guard -p zhang-plugin-example-summary` |
 | WebAssembly bindings | `wasm-pack build` in `bindings/wasm`, and `./scripts/build-editor-wasm.sh` + `wasm-pack test --node` in `bindings/editor-wasm` |
 | Web UI | `pnpm run prettier:check`, `pnpm lint`, `pnpm test`, and `pnpm build` in `frontend`, plus `zhang-server --features frontend` `.wasm` MIME/embed tests |
+| VS Code extension | `pnpm install --frozen-lockfile`, `pnpm run typecheck`, `pnpm run build`, `pnpm test`, and offline `vsce package` verification in `editors/vscode` |
 | Spelling | [typos](https://github.com/crate-ci/typos), configured in `_typos.toml` |
 
 The Rust tests include the end-to-end cases of `integration-tests/`. Each folder holds a `main.zhang` or `main.bean` and a `validations.json`: a list of API URIs, each with JSONPath expressions and the values they must return. The web UI has unit tests too: `pnpm test` in `frontend`. How the tests are layered, where a new one goes and the conventions they follow are on the [Testing](/developers/testing/) page.

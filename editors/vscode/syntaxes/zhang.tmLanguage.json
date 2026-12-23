@@ -1,0 +1,151 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Zhang Accounting",
+  "scopeName": "source.zhang",
+  "fileTypes": ["zhang", "bean", "beancount", "bc"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#dates" },
+    { "include": "#strings" },
+    { "include": "#directives" },
+    { "include": "#accounts" },
+    { "include": "#tags" },
+    { "include": "#links" },
+    { "include": "#meta-keys" },
+    { "include": "#numbers" },
+    { "include": "#commodities" },
+    { "include": "#operators" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.semicolon.zhang",
+          "match": ";.*$"
+        },
+        {
+          "name": "comment.line.double-slash.zhang",
+          "match": "(?:^|\\s)//.*$"
+        },
+        {
+          "name": "comment.line.number-sign.zhang",
+          "match": "^\\s*#.*$"
+        }
+      ]
+    },
+    "dates": {
+      "patterns": [
+        {
+          "name": "constant.numeric.date.zhang",
+          "match": "\\b\\d{4}-\\d{2}-\\d{2}(?:\\s+\\d{2}:\\d{2}(?::\\d{2})?)?\\b"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.zhang",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.zhang",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "directives": {
+      "patterns": [
+        {
+          "match": "(?:^|\\s)(budget-transfer|budget-close|budget-add|commodity|document|balance|pushtag|pushmeta|include|poptag|popmeta|budget|custom|option|plugin|close|event|price|query|note|open|pad)(?=\\s|$)",
+          "captures": {
+            "1": { "name": "keyword.control.directive.zhang" }
+          }
+        },
+        {
+          "match": "(?:^|\\s)(txn)(?=\\s|$)",
+          "captures": {
+            "1": { "name": "constant.language.flag.zhang" }
+          }
+        }
+      ]
+    },
+    "accounts": {
+      "patterns": [
+        {
+          "match": "\\b(Assets|Liabilities|Equity|Income|Expenses)((?::[^\\s:;,(){}\"'@#]+)+)",
+          "captures": {
+            "1": { "name": "entity.name.type.account-root.zhang" },
+            "2": { "name": "variable.other.property.account-segment.zhang" }
+          }
+        }
+      ]
+    },
+    "tags": {
+      "patterns": [
+        {
+          "match": "(?:^|\\s)(#[^\\s#;,(){}\"']+)",
+          "captures": {
+            "1": { "name": "entity.name.tag.zhang" }
+          }
+        }
+      ]
+    },
+    "links": {
+      "patterns": [
+        {
+          "match": "(?:^|\\s)(\\^[^\\s^;,(){}\"']+)",
+          "captures": {
+            "1": { "name": "markup.underline.link.zhang" }
+          }
+        }
+      ]
+    },
+    "meta-keys": {
+      "patterns": [
+        {
+          "match": "^\\s+([A-Za-z_][A-Za-z0-9_-]*)(:)",
+          "captures": {
+            "1": { "name": "support.type.property-name.zhang" },
+            "2": { "name": "punctuation.separator.key-value.zhang" }
+          }
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.zhang",
+          "match": "\\b\\d[\\d,_]*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b"
+        }
+      ]
+    },
+    "commodities": {
+      "patterns": [
+        {
+          "name": "support.type.commodity.zhang",
+          "match": "\\b[A-Z][A-Z0-9._'-]{0,23}\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.zhang",
+          "match": "@@|@|~|[+\\-*/=!]"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.zhang",
+          "match": "\\{\\{|\\}\\}|[{}(),:]"
+        }
+      ]
+    }
+  }
+}
