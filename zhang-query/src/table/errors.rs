@@ -115,9 +115,9 @@ pub(crate) fn message(kind: &ErrorKind) -> &'static str {
     }
 }
 
-/// [`message`] with its `{{meta.<key>}}` placeholders filled from `metas`, the way the UI renders it.
+/// The UI text for an error of `kind` with its `{{meta.<key>}}` placeholders filled from `metas`.
 /// A missing meta renders as an empty string.
-pub(crate) fn render_message(kind: &ErrorKind, metas: &HashMap<String, String>) -> String {
+pub fn render_message(kind: &ErrorKind, metas: &HashMap<String, String>) -> String {
     let template = message(kind);
     let mut rendered = String::with_capacity(template.len());
     let mut rest = template;

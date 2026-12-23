@@ -315,6 +315,41 @@ async fn the_language_features_read_it() {
     assert_eq!((commodity.file.as_str(), commodity.line), ("main.zhang", 6));
 }
 
+/// Converting `EditorContextEntity` directly into `zhang_lsp::LedgerContext` matches the JSON wire format.
+#[test]
+fn direct_conversion_matches_json_snapshot() {
+    use zhang_server::editor_context::EditorContextEntity;
+
+    let loaded = ledger("zhang", "2024-01-01 budget Food CNY\n").ledger().expect("the ledger loads");
+    let entity = EditorContextEntity::of(&loaded).expect("editor context");
+    let json = serde_json::to_string(&entity).expect("serialize editor context");
+    let from_json = LedgerContext::from_json(&json).expect("parse editor context");
+    let direct = LedgerContext::from(entity);
+    assert_eq!(direct, from_json);
+}
+
+/// A span whose line exceeds `u32::MAX` yields no definition on both JSON and direct conversion paths.
+#[test]
+fn out_of_range_definition_line_is_omitted_consistently() {
+    use zhang_server::editor_context::EditorContextEntity;
+
+    let mut loaded = Scratch::zhang("1970-01-01 open Assets:Extreme\n").ledger().expect("the ledger loads");
+    if usize::BITS > 32 {
+        for directive in &mut loaded.directives {
+            if matches!(directive.data, Directive::Open(_)) {
+                directive.span.line = Some((u32::MAX as usize) + 1);
+            }
+        }
+        let entity = EditorContextEntity::of(&loaded).expect("editor context");
+        let json = serde_json::to_string(&entity).expect("serialize");
+        let from_json = LedgerContext::from_json(&json).expect("parse");
+        let direct = LedgerContext::from(entity);
+        assert_eq!(direct, from_json);
+        let account = direct.accounts.iter().find(|it| it.name == "Assets:Extreme").expect("account");
+        assert_eq!(account.definition, None);
+    }
+}
+
 /// `zhang-lsp` lists the options itself, as it cannot depend on `zhang-core`: it has every one the core reads.
 #[test]
 fn every_builtin_option_is_completed() {

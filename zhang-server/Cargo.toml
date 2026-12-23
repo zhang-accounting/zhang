@@ -13,6 +13,7 @@ frontend = ["rust-embed"]
 [dependencies]
 zhang-core = { version = "0.3", path = "../zhang-core", features = ["plugin_runtime", "openapi"] }
 zhang-ast = { version = "0.3", path = "../zhang-ast", features = ["openapi"] }
+zhang-lsp = { version = "0.3", path = "../zhang-lsp" }
 zhang-query = { version = "0.3", path = "../zhang-query" }
 gotcha_core = { workspace = true }
 
@@ -63,8 +64,6 @@ chrono = { version = "0.4" }
 beancount = { version = "0.3", path = "../extensions/beancount" }
 # a paused clock, for the file watcher's debounce
 tokio = { workspace = true, features = ["test-util"] }
-# reads the snapshot of the source editor as the editor does
-zhang-lsp = { version = "0.3", path = "../zhang-lsp" }
 zhang-testkit = { path = "../zhang-testkit", features = ["server"] }
 webauthn-authenticator-rs = { version = "0.5", features = ["softpasskey"] }
 tower = { version = "0.4", features = ["util"] }
