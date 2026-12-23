@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-23
+
+### Added
+
+- **Zero-IO syntax engine (`zhang-syntax`) and lightweight WebAssembly editor binding (`bindings/editor-wasm`)**:
+  introduces a shared `nom` lexical core for `.zhang` and `.bean` dialects with UTF-16 semantic tokenization,
+  lossless CJK-aware block-offset formatting (whole-document and range formatting preserving comments, blank lines,
+  raw numbers, and invalid blocks), line-level error-recovery diagnostics, and a size-gated `editor-wasm` bundle (#936)
+- **Zero-IO language features crate (`zhang-lsp`) and `GET /api/editor/context`**: adds dialect-aware completion,
+  hover, go-to-definition, folding ranges, and document outline analysis for `.zhang` and `.bean` files, exposes a
+  read-only `GET /api/editor/context` server endpoint, and exports the language features through
+  `bindings/editor-wasm` (#940)
+- **Browser editor (`/edit`) WebAssembly highlighting, lossless formatting, and language features**: upgrades the web
+  CodeMirror 6 editor with a lazily loaded Web Worker (zero Wasm/Worker requests on `/`) providing semantic
+  highlighting, lossless formatting (`Shift+Alt+F` and optional format-on-save), merged Wasm syntax and server ledger
+  diagnostics (#939), context-aware completion, light/dark hover cards, code folding, searchable document outline,
+  same-file and cross-file go-to-definition (`/edit?file=...&line=...`), and automatic snapshot refresh on save and
+  SSE reload (#941)
+- **Stdio Language Server Protocol subcommand (`zhang lsp`)**: adds a native `zhang lsp` CLI subcommand reusing
+  `zhang-syntax` and `zhang-lsp` with semantic tokens, whole-document and range formatting, completion, hover,
+  cross-file go-to-definition, folding, document symbols, two-stage syntax and background semantic diagnostics,
+  root-bounded file identity with unsaved-buffer overlay, and zero-disk-write read-only plugin policy (#944)
+- **Thin VS Code extension (`editors/vscode/`) and LSP/editor documentation**: adds a thin VS Code extension backed
+  by `zhang lsp` over stdio (aligned across all 16 semantic token kinds with lightweight TextMate fallback,
+  workspace-aware binary path resolution, bounded crash-restart lifecycle handling, and offline `.vsix` packaging in
+  CI) along with English and Simplified Chinese LSP and editor integration guides (#947)
+
 ## [0.3.3] - 2026-12-22
 
 ### Added
@@ -2162,6 +2189,7 @@ The other commits since 0.2.0 are refactors, tests, CI and dependency updates wi
 - Remove filter condition
 - Remove useless in-memory options and configs store
 
+[0.3.4]: https://github.com/zhang-accounting/zhang/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/zhang-accounting/zhang/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/zhang-accounting/zhang/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/zhang-accounting/zhang/compare/v0.3.0...v0.3.1
