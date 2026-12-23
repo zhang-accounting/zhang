@@ -82,6 +82,14 @@
         "category": "Zhang"
       }
     ],
+    "configurationDefaults": {
+      "[zhang]": {
+        "editor.semanticHighlighting.enabled": true
+      },
+      "[beancount]": {
+        "editor.semanticHighlighting.enabled": true
+      }
+    },
     "configuration": {
       "title": "Zhang Accounting",
       "properties": {
@@ -89,13 +97,13 @@
           "type": "string",
           "default": "zhang",
           "scope": "machine-overridable",
-          "description": "Path to the zhang CLI binary (defaults to \"zhang\" on PATH)."
+          "description": "Path to the zhang CLI binary (defaults to \"zhang\" on PATH). Supports leading \"~\" expansion and paths relative to the first workspace folder."
         },
         "zhang.lsp.entryFile": {
           "type": "string",
           "default": "",
-          "scope": "resource",
-          "description": "Main ledger entry file relative to the workspace root (for example, \"main.zhang\" or \"main.bean\"). Leave empty for automatic discovery."
+          "scope": "window",
+          "description": "Main ledger entry file relative to the workspace root (in multi-root workspaces, resolved against the first workspace folder; for example, \"main.zhang\" or \"main.bean\"). Leave empty for automatic discovery."
         },
         "zhang.lsp.args": {
           "type": "array",
@@ -104,14 +112,14 @@
           },
           "default": [],
           "scope": "machine-overridable",
-          "description": "Additional command-line arguments appended to `zhang lsp` (for example, [\"--root\", \"/path/to/ledger\"])."
+          "description": "Additional command-line arguments appended to `zhang lsp` (for example, [\"--root\", \"/path/to/ledger\"]). Do not repeat `--amount-column`, `--plugins`, or `--entry` when managed by dedicated settings."
         },
         "zhang.format.amountColumn": {
           "type": "integer",
           "default": 52,
           "minimum": 0,
           "maximum": 200,
-          "scope": "resource",
+          "scope": "window",
           "description": "Minimum display column for aligning posting amounts and commodities (0-200; default 52)."
         },
         "zhang.lsp.plugins": {

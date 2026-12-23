@@ -56,7 +56,7 @@ zhang lsp --help
 
 ## Visual Studio Code
 
-仓库在 `editors/vscode/` 提供了薄壳 VS Code 扩展，通过 stdio 启动 `zhang lsp`，将全部 16 类语义 token 映射为标准 TextMate scope（任意主题零配置即可高亮），并内置轻量 TextMate 回退语法与 `language-configuration.json`（支持 `;` 注释切换、引号与括号配对及交易行缩进）。
+仓库在 `editors/vscode/` 提供了薄壳 VS Code 扩展，通过 stdio 启动 `zhang lsp`，默认为 `[zhang]` 与 `[beancount]` 开启 `editor.semanticHighlighting.enabled` 并将全部 16 类语义 token 映射为标准 TextMate scope，同时内置轻量 TextMate 回退语法（在服务器启动前或关闭语义高亮时生效）与 `language-configuration.json`（支持 `;` 注释切换、引号与括号配对及交易行缩进）。
 
 ### 本地构建与离线安装（`.vsix`）
 
@@ -76,13 +76,13 @@ code --install-extension /tmp/zhang-vscode.vsix
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `zhang.lsp.path` | `string` | `"zhang"` | `zhang` CLI 可执行文件路径。 |
-| `zhang.lsp.entryFile` | `string` | `""` | 相对于工作区根目录的主入口文件（例如 `main.zhang` 或 `main.bean`）；留空则自动探测。 |
-| `zhang.lsp.args` | `string[]` | `[]` | 附加到 `zhang lsp` 之后的额外命令行参数（例如 `["--root", "/path/to/ledger"]`）。 |
+| `zhang.lsp.path` | `string` | `"zhang"` | `zhang` CLI 可执行文件路径，支持 `PATH` 查找、前导 `~` 展开以及相对于首个工作区文件夹的相对路径。 |
+| `zhang.lsp.entryFile` | `string` | `""` | 相对于工作区根目录的主入口文件（多根工作区按首个工作区文件夹解析，例如 `main.zhang` 或 `main.bean`）；留空则自动探测。 |
+| `zhang.lsp.args` | `string[]` | `[]` | 附加到 `zhang lsp` 之后的额外命令行参数（例如 `["--root", "/path/to/ledger"]`）。请勿重复传入已由专用配置项管理的 `--amount-column`、`--plugins` 或 `--entry`（当已设置 `zhang.lsp.entryFile` 时），否则 `zhang lsp` 会因参数重复而报错退出。 |
 | `zhang.format.amountColumn` | `integer` | `52` | 记账行金额与币种对齐的最小显示列（`0`–`200`）。 |
 | `zhang.lsp.plugins` | `"off" \| "read" \| "all"` | `"read"` | 传给 `zhang lsp --plugins` 的插件执行策略。 |
 
-修改上述任意配置项都会自动重启语言服务器；你也可以在命令面板中手动运行 **Zhang: Restart Language Server**（`zhang.lsp.restart`）。
+扩展在每个窗口运行单个语言服务器，因此 `zhang.lsp.entryFile` 与 `zhang.format.amountColumn` 为窗口级配置；在多根工作区中，相对路径统一按首个工作区文件夹解析。修改上述任意配置项都会自动重启语言服务器；你也可以在命令面板中手动运行 **Zhang: Restart Language Server**（`zhang.lsp.restart`）。
 
 ## 其他编辑器
 
@@ -141,9 +141,9 @@ roots = ["main.bean", "main.beancount", "main.bc", ".git"]
 language-servers = ["zhang-lsp"]
 ```
 
-### Zed
+### Zed（需配套 Zed 扩展）
 
-在 Zed 的 `settings.json` 中为 `zhang-lsp` 指定二进制路径、参数与可选的 `initialization_options`：
+Zed 的 `settings.json` 中 `lsp` 字段仅用于覆盖已有 Zed 扩展注册的语言服务器，无法仅靠 `settings.json` 注册新语言，本仓库目前暂未提供 Zed 扩展。若你已安装注册了 `zhang` / `beancount` 语言及 `zhang-lsp` 的配套 Zed 扩展，可在 `settings.json` 中按如下方式覆盖二进制路径、参数与 `initialization_options`：
 
 ```json
 {

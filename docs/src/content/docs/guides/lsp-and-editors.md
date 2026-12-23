@@ -56,7 +56,7 @@ All `include`d files share the main entry file's dialect (Zhang or Beancount).
 
 ## Visual Studio Code
 
-The repository includes a thin VS Code extension in `editors/vscode/` that launches `zhang lsp` over stdio, maps all 16 semantic token types to standard TextMate scopes (for zero-config highlighting in any VS Code theme), and ships a lightweight TextMate fallback grammar and `language-configuration.json` for `;` comments, bracket/quote pairing, and transaction indentation.
+The repository includes a thin VS Code extension in `editors/vscode/` that launches `zhang lsp` over stdio, enables `editor.semanticHighlighting.enabled` by default for `[zhang]` and `[beancount]` while mapping all 16 semantic token types to standard TextMate scopes, and ships a lightweight TextMate fallback grammar (used before the server starts or when semantic highlighting is turned off) plus `language-configuration.json` for `;` comments, bracket/quote pairing, and transaction indentation.
 
 ### Build and install offline (`.vsix`)
 
@@ -76,13 +76,13 @@ You can also install `/tmp/zhang-vscode.vsix` from the VS Code Command Palette v
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `zhang.lsp.path` | `string` | `"zhang"` | Path to the `zhang` CLI binary. |
-| `zhang.lsp.entryFile` | `string` | `""` | Main ledger entry file relative to the workspace root (for example, `main.zhang` or `main.bean`). Leave empty for automatic discovery. |
-| `zhang.lsp.args` | `string[]` | `[]` | Extra CLI arguments appended to `zhang lsp` (for example, `["--root", "/path/to/ledger"]`). |
+| `zhang.lsp.path` | `string` | `"zhang"` | Path to the `zhang` CLI binary. Supports `PATH` lookup, leading `~` expansion, and paths relative to the first workspace folder. |
+| `zhang.lsp.entryFile` | `string` | `""` | Main ledger entry file relative to the workspace root (in multi-root workspaces, resolved against the first workspace folder; for example, `main.zhang` or `main.bean`). Leave empty for automatic discovery. |
+| `zhang.lsp.args` | `string[]` | `[]` | Extra CLI arguments appended to `zhang lsp` (for example, `["--root", "/path/to/ledger"]`). Do not repeat `--amount-column`, `--plugins`, or `--entry` (when `zhang.lsp.entryFile` is set), as `zhang lsp` rejects duplicate flags. |
 | `zhang.format.amountColumn` | `integer` | `52` | Minimum display column for aligning posting amounts and commodities (`0`–`200`). |
 | `zhang.lsp.plugins` | `"off" \| "read" \| "all"` | `"read"` | Plugin policy passed to `zhang lsp --plugins`. |
 
-Changing any of these settings restarts the language server automatically. You can also restart it manually from the Command Palette with **Zhang: Restart Language Server** (`zhang.lsp.restart`).
+The extension runs one window-scoped language server, so `zhang.lsp.entryFile` and `zhang.format.amountColumn` are window-scoped settings; in multi-root workspaces, relative paths resolve against the first workspace folder. Changing any of these settings restarts the language server automatically. You can also restart it manually from the Command Palette with **Zhang: Restart Language Server** (`zhang.lsp.restart`).
 
 ## Other Editors
 
@@ -141,9 +141,9 @@ roots = ["main.bean", "main.beancount", "main.bc", ".git"]
 language-servers = ["zhang-lsp"]
 ```
 
-### Zed
+### Zed (requires a Zed extension)
 
-Configure `zhang lsp` as a language server for `zhang` / `beancount` buffers using the stdio binary `zhang` with arguments `["lsp", "--amount-column", "52", "--plugins", "read"]`. In Zed `settings.json`, pass custom options via `lsp`:
+Zed's `settings.json` `lsp` block only configures language servers that are already registered by a Zed extension—Zed does not add new languages or language servers from `settings.json` alone, and this repository does not currently ship a Zed extension. Once you have a Zed extension installed that registers the `zhang` / `beancount` language and a `zhang-lsp` server, you can override its binary path, CLI arguments, and `initialization_options` in Zed `settings.json`:
 
 ```json
 {

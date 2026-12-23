@@ -445,7 +445,10 @@ jobs:
           echo "$entries" | grep -Fxq 'extension/language-configuration.json'
           echo "$entries" | grep -Fxq 'extension/syntaxes/zhang.tmLanguage.json'
           echo "$entries" | grep -Fxq 'extension/readme.md'
-          ! echo "$entries" | grep -E '(^|/)node_modules/|(^|/)src/|(^|/)test/|\.ts$'
+          if echo "$entries" | grep -E '(^|/)node_modules/|(^|/)src/|(^|/)test/|\.ts$'; then
+            echo "Forbidden files found in VSIX archive" >&2
+            exit 1
+          fi
 
   # the single check that branch protection requires: it passes only when every job it needs passed,
   # so adding a job or changing a matrix only needs a change here, not in the repository settings

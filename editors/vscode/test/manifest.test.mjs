@@ -90,6 +90,7 @@ describe('package.json manifest and semantic token alignment', () => {
 
     assert.equal(props['zhang.lsp.entryFile']?.type, 'string');
     assert.equal(props['zhang.lsp.entryFile']?.default, '');
+    assert.equal(props['zhang.lsp.entryFile']?.scope, 'window');
 
     assert.equal(props['zhang.lsp.args']?.type, 'array');
     assert.equal(props['zhang.lsp.args']?.items?.type, 'string');
@@ -99,10 +100,14 @@ describe('package.json manifest and semantic token alignment', () => {
     assert.equal(props['zhang.format.amountColumn']?.default, configMod.DEFAULT_AMOUNT_COLUMN);
     assert.equal(props['zhang.format.amountColumn']?.minimum, configMod.MIN_AMOUNT_COLUMN);
     assert.equal(props['zhang.format.amountColumn']?.maximum, configMod.MAX_AMOUNT_COLUMN);
+    assert.equal(props['zhang.format.amountColumn']?.scope, 'window');
 
     assert.equal(props['zhang.lsp.plugins']?.type, 'string');
     assert.deepEqual(props['zhang.lsp.plugins']?.enum, [...configMod.VALID_PLUGIN_MODES]);
     assert.equal(props['zhang.lsp.plugins']?.default, configMod.DEFAULT_PLUGIN_MODE);
+
+    assert.equal(pkg.contributes?.configurationDefaults?.['[zhang]']?.['editor.semanticHighlighting.enabled'], true);
+    assert.equal(pkg.contributes?.configurationDefaults?.['[beancount]']?.['editor.semanticHighlighting.enabled'], true);
   });
 
   it('configures .vscodeignore to package only runtime files', () => {
