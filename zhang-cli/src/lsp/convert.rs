@@ -20,7 +20,6 @@ use zhang_syntax::keywords::{DatedKeyword, UndatedKeyword};
 use zhang_syntax::{FormatOptions, TokenKind};
 
 use crate::lsp::document::{utf16_len, LineSpan, LspLineMap, OpenDocument};
-use crate::lsp::workspace::Workspace;
 
 /// Trigger characters advertised for `textDocument/completion`.
 pub(crate) const COMPLETION_TRIGGER_CHARACTERS: [&str; 4] = [":", "#", "^", "\""];
@@ -785,14 +784,12 @@ fn normalize_single_line(text: &str) -> String {
     text.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
 
-/// Outcome of looking up a definition target file among currently open buffers.
-pub(crate) enum OpenTarget {
-    /// Target file is open and still contains the requested line.
-    OpenValid(Url, Range),
-    /// Target file is open, but the cached definition line no longer exists in the buffer.
-    OpenStale,
-    /// Target file is not open in the editor; resolve via workspace disk path.
-    NotOpen,
+/// Outcome of resolving a definition target strictly against the last successful snapshot.
+pub(crate) enum DefinitionTarget {
+    /// Target file and line resolved cleanly against the snapshot.
+    Resolved(Url, Range),
+    /// Target could not be verified reliably against the snapshot.
+    Unavailable,
 }
 
 /// Context needed to answer `textDocument/definition` according to negotiated capabilities.
@@ -800,25 +797,19 @@ pub(crate) struct DefinitionRequest<'a> {
     pub(crate) doc: &'a OpenDocument,
     pub(crate) position: Position,
     pub(crate) context: &'a LedgerContext,
-    pub(crate) workspace: &'a Workspace,
     pub(crate) caps: NegotiatedCapabilities,
 }
 
 impl DefinitionRequest<'_> {
     /// Resolve `textDocument/definition` returning `LocationLink` or `Location` based on `linkSupport`.
-    pub(crate) fn resolve(self, lookup_open_target: impl Fn(&str, u32) -> OpenTarget) -> Option<GotoDefinitionResponse> {
+    pub(crate) fn resolve(self, lookup_target: impl Fn(&str, u32) -> DefinitionTarget) -> Option<GotoDefinitionResponse> {
         let offset = self.doc.line_map.position_to_utf16(&self.doc.text, self.position);
         let analysis = self.doc.analysis_text();
         let def = Document::new(&analysis, self.doc.dialect).definition(offset, self.context)?;
         let target_line = def.line.saturating_sub(1);
 
-        let (target_uri, target_range) = match lookup_open_target(&def.file, target_line) {
-            OpenTarget::OpenValid(open_uri, range) => (open_uri, range),
-            OpenTarget::OpenStale => return None,
-            OpenTarget::NotOpen => {
-                let target_uri = self.workspace.resolve_ledger_file_to_uri(&def.file)?;
-                (target_uri, Range::new(Position::new(target_line, 0), Position::new(target_line, 0)))
-            }
+        let DefinitionTarget::Resolved(target_uri, target_range) = lookup_target(&def.file, target_line) else {
+            return None;
         };
 
         if self.caps.has_definition_link_support {

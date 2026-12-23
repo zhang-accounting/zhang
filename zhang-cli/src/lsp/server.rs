@@ -23,15 +23,15 @@ use lsp_types::request::{
 };
 use lsp_types::{
     ClientCapabilities, DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, DocumentSymbolParams, InitializeResult, MarkupKind, PublishDiagnosticsParams, ServerInfo, TextDocumentContentChangeEvent,
-    WorkspaceFolder,
+    DidSaveTextDocumentParams, DocumentSymbolParams, InitializeResult, MarkupKind, Position, PublishDiagnosticsParams, Range, ServerInfo,
+    TextDocumentContentChangeEvent, WorkspaceFolder,
 };
 use serde::Deserialize;
 use url::Url;
 use zhang_lsp::LedgerContext;
 use zhang_syntax::FormatOptions;
 
-use crate::lsp::convert::{self, DefinitionRequest, NegotiatedCapabilities, OpenTarget};
+use crate::lsp::convert::{self, DefinitionRequest, DefinitionTarget, NegotiatedCapabilities};
 use crate::lsp::diagnostics::{adapt_for_client, dedup_diagnostics, merge_and_dedup, remap_related_uris, syntax_diagnostics, SemanticFileDiagnostics};
 use crate::lsp::document::OpenDocument;
 use crate::lsp::overlay::{LedgerSnapshot, OverlayEntry, ReloadFailure, ReloadJob, ReloadResult, ReloadWorker, RELOAD_DEBOUNCE};
@@ -207,6 +207,7 @@ struct ActiveSnapshot {
     context: Arc<LedgerContext>,
     analyzed_overlays: HashMap<String, OverlayEntry>,
     captured_texts: HashMap<String, Arc<str>>,
+    logical_to_canonical: HashMap<String, String>,
 }
 
 /// Stateful Language Server Protocol handler.
@@ -603,65 +604,66 @@ impl LspServer {
                 doc,
                 position: params.text_document_position_params.position,
                 context: &self.snapshot.context,
-                workspace: &self.workspace,
                 caps: self.client_caps,
             };
             def_req.resolve(|rel_file, target_line| self.resolve_definition_target(rel_file, target_line))
         })
     }
 
-    /// Resolve a definition location strictly against the last successful snapshot so failed reloads
-    /// never jump to a diverging buffer's unrelated line.
-    fn resolve_definition_target(&self, rel_file: &str, target_line: u32) -> OpenTarget {
-        let Some(target) = self.workspace.target() else {
-            return OpenTarget::NotOpen;
-        };
-        let Some((canon_key, _)) = target.resolve_within_root(rel_file) else {
-            return OpenTarget::NotOpen;
+    /// Resolve a definition location strictly via the last successful snapshot's
+    /// `logical_to_canonical` map and analyzed file text so repointed symlinks or failed
+    /// reloads never jump to a diverging buffer or newly pointed broken file.
+    fn resolve_definition_target(&self, rel_file: &str, target_line: u32) -> DefinitionTarget {
+        let Some(canon_key) = self.snapshot.logical_to_canonical.get(rel_file) else {
+            return DefinitionTarget::Unavailable;
         };
 
-        if let Some(analyzed) = self.snapshot.analyzed_overlays.get(&canon_key) {
+        if let Some(analyzed) = self.snapshot.analyzed_overlays.get(canon_key) {
             if self.uri_index.key_for(&analyzed.owner_uri) == Some(canon_key.as_str()) {
                 if let Some(doc) = self.documents.get(&analyzed.owner_uri) {
                     if texts_equal(&doc.text, &analyzed.text) {
                         return match doc.line_range(target_line) {
-                            Some(range) => OpenTarget::OpenValid(analyzed.owner_uri.clone(), range),
-                            None => OpenTarget::OpenStale,
+                            Some(range) => DefinitionTarget::Resolved(analyzed.owner_uri.clone(), range),
+                            None => DefinitionTarget::Unavailable,
                         };
                     }
                 }
             }
-            return self.find_matching_open_target(&canon_key, &analyzed.text, target_line);
+            return self.find_matching_open_target(canon_key, &analyzed.text, target_line);
         }
 
-        let open_uris = self.uri_index.uris_for_key(&canon_key);
-        if open_uris.is_empty() {
-            return OpenTarget::NotOpen;
+        let open_uris = self.uri_index.uris_for_key(canon_key);
+        if !open_uris.is_empty() {
+            let Some(captured) = self.snapshot.captured_texts.get(canon_key) else {
+                return DefinitionTarget::Unavailable;
+            };
+            return self.find_matching_open_target(canon_key, captured, target_line);
         }
-        let Some(captured) = self.snapshot.captured_texts.get(&canon_key) else {
-            return OpenTarget::OpenStale;
-        };
-        self.find_matching_open_target(&canon_key, captured, target_line)
+
+        match self.workspace.resolve_ledger_file_to_uri(canon_key) {
+            Some(uri) => DefinitionTarget::Resolved(uri, Range::new(Position::new(target_line, 0), Position::new(target_line, 0))),
+            None => DefinitionTarget::Unavailable,
+        }
     }
 
-    fn find_matching_open_target(&self, canon_key: &str, expected_text: &Arc<str>, target_line: u32) -> OpenTarget {
+    fn find_matching_open_target(&self, canon_key: &str, expected_text: &Arc<str>, target_line: u32) -> DefinitionTarget {
         if let Some(owner) = self.uri_index.owner_for_key(canon_key) {
             if let Some(doc) = self.documents.get(owner).filter(|doc| texts_equal(&doc.text, expected_text)) {
                 return match doc.line_range(target_line) {
-                    Some(range) => OpenTarget::OpenValid(owner.clone(), range),
-                    None => OpenTarget::OpenStale,
+                    Some(range) => DefinitionTarget::Resolved(owner.clone(), range),
+                    None => DefinitionTarget::Unavailable,
                 };
             }
         }
         for open_uri in self.uri_index.uris_for_key(canon_key) {
             if let Some(doc) = self.documents.get(open_uri).filter(|doc| texts_equal(&doc.text, expected_text)) {
                 return match doc.line_range(target_line) {
-                    Some(range) => OpenTarget::OpenValid(open_uri.clone(), range),
-                    None => OpenTarget::OpenStale,
+                    Some(range) => DefinitionTarget::Resolved(open_uri.clone(), range),
+                    None => DefinitionTarget::Unavailable,
                 };
             }
         }
-        OpenTarget::OpenStale
+        DefinitionTarget::Unavailable
     }
 
     fn on_folding_range(&self, req: Request) -> Response {
@@ -753,14 +755,24 @@ impl LspServer {
     }
 
     fn apply_snapshot(&mut self, snapshot: LedgerSnapshot, analyzed: HashMap<String, OverlayEntry>) -> Result<(), LspError> {
-        let diagnostics = snapshot.diagnostics;
+        let LedgerSnapshot {
+            context,
+            diagnostics,
+            captured_texts,
+            logical_to_canonical,
+        } = snapshot;
+        let participating_overlays = analyzed
+            .iter()
+            .filter(|(key, _)| captured_texts.contains_key(*key))
+            .map(|(key, entry)| (key.clone(), entry.clone()))
+            .collect();
         self.snapshot = ActiveSnapshot {
-            context: snapshot.context,
-            analyzed_overlays: analyzed,
-            captured_texts: snapshot.captured_texts,
+            context,
+            analyzed_overlays: participating_overlays,
+            captured_texts,
+            logical_to_canonical,
         };
-        let analyzed_ref = self.snapshot.analyzed_overlays.clone();
-        self.replace_semantic_diagnostics(diagnostics, &analyzed_ref)
+        self.replace_semantic_diagnostics(diagnostics, &analyzed)
     }
 
     fn apply_failure(&mut self, failure: ReloadFailure, analyzed: &HashMap<String, OverlayEntry>) -> Result<(), LspError> {

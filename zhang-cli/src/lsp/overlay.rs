@@ -69,6 +69,7 @@ pub(crate) struct OverlayDataSource {
     data_type: Box<dyn DataType<Carrier = String> + Send + Sync>,
     overlays: HashMap<String, Arc<str>>,
     captured: Mutex<HashMap<String, Arc<str>>>,
+    logical_keys: Mutex<HashMap<String, String>>,
 }
 
 impl OverlayDataSource {
@@ -82,6 +83,7 @@ impl OverlayDataSource {
             data_type,
             overlays,
             captured: Mutex::new(HashMap::new()),
+            logical_keys: Mutex::new(HashMap::new()),
         }
     }
 
@@ -90,11 +92,23 @@ impl OverlayDataSource {
         self.captured.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
+    /// Clone the logical-path -> canonical-key map recorded for files actually loaded in this run.
+    pub(crate) fn loaded_logical_keys(&self) -> HashMap<String, String> {
+        self.logical_keys.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
     fn record_text(&self, key: &str, text: Arc<str>) {
         self.captured
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key.to_owned(), text);
+    }
+
+    fn record_logical_key(&self, logical_path: String, canonical_key: String) {
+        self.logical_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(logical_path, canonical_key);
     }
 
     /// List entries of `rel_dir` (relative to `target.root`), skipping symlinks that escape the root
@@ -161,14 +175,11 @@ impl DataSource for OverlayDataSource {
         };
         if let Some(text) = self.overlays.get(&canon_key) {
             self.record_text(&canon_key, Arc::clone(text));
-            return Ok(normalize_bare_cr(text).as_bytes().to_vec());
+            return Ok(text.as_bytes().to_vec());
         }
         let bytes = std::fs::read(&disk_path).map_err(|err| storage_error(&path, Access::Read, err.kind().into(), err))?;
         if let Ok(text) = std::str::from_utf8(&bytes) {
             self.record_text(&canon_key, Arc::from(text));
-            if let Cow::Owned(normalized) = normalize_bare_cr(text) {
-                return Ok(normalized.into_bytes());
-            }
         }
         Ok(bytes)
     }
@@ -197,12 +208,14 @@ impl DataSource for OverlayDataSource {
                     continue;
                 }
             }
-            let content = self.get(logical_path);
+            let content = self.get(logical_path.clone());
             let is_loaded = content.is_ok();
-            files.read(file, content, &*self.data_type)?;
+            let ledger_content = content.map(normalize_ledger_bytes_bare_cr);
+            files.read(file, ledger_content, &*self.data_type)?;
             if is_loaded {
                 if let Some(key) = canon_key {
-                    seen_canonical.insert(key);
+                    seen_canonical.insert(key.clone());
+                    self.record_logical_key(logical_path, key);
                 }
             }
         }
@@ -212,6 +225,17 @@ impl DataSource for OverlayDataSource {
     fn save(&self, _ledger: &Ledger, _path: String, _content: &[u8]) -> ZhangResult<()> {
         Err(ZhangError::Unsupported("LSP overlay data source is read-only".to_owned()))
     }
+}
+
+/// Normalize bare `\r` to `\n` only on valid UTF-8 ledger text passed into `LedgerFiles::read`,
+/// keeping raw binary reads (such as local `.wasm` plugins) via [`DataSource::get`] untouched.
+fn normalize_ledger_bytes_bare_cr(bytes: Vec<u8>) -> Vec<u8> {
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        if let Cow::Owned(normalized) = normalize_bare_cr(text) {
+            return normalized.into_bytes();
+        }
+    }
+    bytes
 }
 
 /// Active open buffer snapshot chosen deterministically as the owner of one canonical ledger key.
@@ -235,6 +259,7 @@ pub(crate) struct LedgerSnapshot {
     pub(crate) context: Arc<LedgerContext>,
     pub(crate) diagnostics: SemanticFileDiagnostics,
     pub(crate) captured_texts: HashMap<String, Arc<str>>,
+    pub(crate) logical_to_canonical: HashMap<String, String>,
 }
 
 /// Result posted back from the background loader thread.
@@ -408,6 +433,7 @@ impl LoaderRunner {
         let context = Arc::new(LedgerContext::from(entity));
 
         let captured_texts = source.captured_texts();
+        let logical_to_canonical = source.loaded_logical_keys();
         let diagnostics = SemanticCollector::new(&ledger, &target, &captured_texts).collect();
         if !ledger.errors.is_empty() {
             warn!("ledger load generation={} produced {} semantic error(s)", job.generation, ledger.errors.len());
@@ -417,6 +443,7 @@ impl LoaderRunner {
             context,
             diagnostics,
             captured_texts,
+            logical_to_canonical,
         })
     }
 }

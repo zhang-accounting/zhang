@@ -13,6 +13,8 @@ mod workspace;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+mod tests_symlink;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
