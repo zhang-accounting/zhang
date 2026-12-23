@@ -1869,60 +1869,121 @@ fn explicit_failed_recovers_automatically_when_entry_is_created() {
 }
 
 #[test]
+fn explicit_failed_refreshes_changed_error_message_before_full_recovery() {
+    let valid_entry =
+        "1970-01-01 open Assets:Recovered CNY\n1970-01-01 open Expenses:Food\n2024-01-01 * \"Tea\"\n  Expenses:Food 5 CNY\n  Assets:Recovered -5 CNY\n";
+    let base = TempDir::new().expect("tempdir");
+    let late_root = base.path().join("late_root");
+    let late_entry = late_root.join("book.zhang");
+    let note_path = base.path().join("note.zhang");
+    let note_text = "1970-01-01 open Assets:Note CNY\n";
+    std::fs::write(&note_path, note_text).expect("write note");
+    let (note_uri, root_uri, entry_uri) = (
+        path_to_uri(&note_path).expect("note uri"),
+        path_to_uri(&late_root).expect("root uri"),
+        path_to_uri(&late_entry).expect("entry uri"),
+    );
+
+    let mut client = MemoryClient::start(default_opts(Some(late_root.clone()), Some("book.zhang".to_owned())), Duration::from_millis(20));
+    client.initialize(None, None);
+    let _ = client.wait_show_message(Duration::from_secs(3));
+    client.open_doc(&note_uri, "zhang", 1, note_text);
+    let root_err = client.wait_diagnostics(Duration::from_secs(3), |p| {
+        p.uri == note_uri && p.diagnostics.iter().any(|d| d.message.contains("explicit root"))
+    });
+    assert!(root_err.diagnostics.iter().any(|d| d.message.contains("explicit root")));
+
+    // Create --root while --entry is still missing -> ConfigError immediately updates from root error to entry error.
+    std::fs::create_dir_all(&late_root).expect("create late_root");
+    client.notify::<DidChangeWatchedFiles>(DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: root_uri,
+            typ: FileChangeType::CREATED,
+        }],
+    });
+    let entry_err = client.wait_diagnostics(Duration::from_secs(3), |p| {
+        p.uri == note_uri && p.diagnostics.iter().any(|d| d.message.contains("explicit entry `book.zhang`"))
+    });
+    assert!(entry_err.diagnostics.iter().any(|d| d.message.contains("book.zhang")));
+
+    // Now create --entry -> ConfigError clears and the ledger loads cleanly.
+    std::fs::write(&late_entry, valid_entry).expect("create book.zhang");
+    client.notify::<DidChangeWatchedFiles>(DidChangeWatchedFilesParams {
+        changes: vec![FileEvent {
+            uri: entry_uri.clone(),
+            typ: FileChangeType::CREATED,
+        }],
+    });
+    let cleared = client.wait_diagnostics(Duration::from_secs(5), |p| p.uri == note_uri && p.diagnostics.is_empty());
+    assert!(cleared.diagnostics.is_empty());
+    client.open_doc(&entry_uri, "zhang", 1, valid_entry);
+    let _ = client.wait_hover_matching(&entry_uri, Position::new(4, 5), |s| s.contains("Assets:Recovered"));
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
+}
+
+#[test]
 fn load_error_anchoring_matches_exact_path_and_falls_back_to_line_zero() {
     let healthy_lua = "return { name = \"healthy\", version = \"0.1.0\", types = { \"Router\" } }\n";
 
-    // 1. Same file has healthy `plugin "x.lua"` (line 1) and missing `plugin "sub/x.lua"` (line 2):
-    //    must anchor strictly on line 2, never falsely matching substring "x.lua" on line 1.
-    let dir1 = TempDir::new().expect("tempdir");
-    std::fs::write(dir1.path().join("x.lua"), healthy_lua).expect("write x.lua");
-    let main1 = dir1.path().join("main.zhang");
-    let text1 = "option \"features.plugin\" \"true\"\nplugin \"x.lua\"\nplugin \"sub/x.lua\"\n1970-01-01 open Assets:Cash CNY\n";
-    std::fs::write(&main1, text1).expect("write main1");
-    let main1_uri = path_to_uri(&main1).expect("main1 uri");
+    // 1. Same file has healthy `plugin "x.lua"` (line 1) and missing `plugin "sub/x.lua"` or `plugin "my x.lua"` (line 2):
+    //    must anchor strictly on line 2, never falsely matching "x.lua" on line 1.
+    for missing_plugin in ["sub/x.lua", "my x.lua"] {
+        let dir1 = TempDir::new().expect("tempdir");
+        std::fs::write(dir1.path().join("x.lua"), healthy_lua).expect("write x.lua");
+        let main1 = dir1.path().join("main.zhang");
+        let text1 = format!("option \"features.plugin\" \"true\"\nplugin \"x.lua\"\nplugin \"{missing_plugin}\"\n1970-01-01 open Assets:Cash CNY\n");
+        std::fs::write(&main1, &text1).expect("write main1");
+        let main1_uri = path_to_uri(&main1).expect("main1 uri");
 
-    let mut opts1 = default_opts(Some(dir1.path().to_path_buf()), None);
-    opts1.plugins = LspPluginMode::Read;
-    let mut client1 = MemoryClient::start(opts1, Duration::from_millis(20));
-    client1.initialize(Some(dir1.path()), None);
-    let diag1 = client1.wait_diagnostics(Duration::from_secs(5), |p| {
-        p.uri == main1_uri && p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
-    });
-    let err1 = diag1
-        .diagnostics
-        .iter()
-        .find(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
-        .expect("LoadError for sub/x.lua");
-    assert_eq!(err1.range.start.line, 2, "must anchor on `plugin \"sub/x.lua\"` (line 2), got: {:?}", err1);
-    assert_eq!(client1.shutdown(), ExitOutcome::CleanAfterExit);
+        let mut opts1 = default_opts(Some(dir1.path().to_path_buf()), None);
+        opts1.plugins = LspPluginMode::Read;
+        let mut client1 = MemoryClient::start(opts1, Duration::from_millis(20));
+        client1.initialize(Some(dir1.path()), None);
+        let diag1 = client1.wait_diagnostics(Duration::from_secs(5), |p| {
+            p.uri == main1_uri && p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
+        });
+        let err1 = diag1
+            .diagnostics
+            .iter()
+            .find(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
+            .expect("LoadError for missing plugin");
+        assert_eq!(
+            err1.range.start.line, 2,
+            "must anchor on `plugin \"{}\"` (line 2), got: {:?}",
+            missing_plugin, err1
+        );
+        assert_eq!(client1.shutdown(), ExitOutcome::CleanAfterExit);
+    }
 
-    // 2. Entry has healthy `plugin "good.lua"` (line 1) and `include "child.zhang"` (line 2),
-    //    while child.zhang references missing `plugin "missing.lua"`:
-    //    must fall back to entry line 0 instead of blaming healthy `plugin "good.lua"` on line 1.
-    let dir2 = TempDir::new().expect("tempdir");
-    std::fs::write(dir2.path().join("good.lua"), healthy_lua).expect("write good.lua");
-    std::fs::write(dir2.path().join("child.zhang"), "plugin \"missing.lua\"\n").expect("write child");
-    let main2 = dir2.path().join("main.zhang");
-    let text2 = "option \"features.plugin\" \"true\"\nplugin \"good.lua\"\ninclude \"child.zhang\"\n1970-01-01 open Assets:Cash CNY\n";
-    std::fs::write(&main2, text2).expect("write main2");
-    let main2_uri = path_to_uri(&main2).expect("main2 uri");
+    // 2. Entry has healthy `plugin "x.lua"` (line 1) and `include "child.zhang"` (line 2),
+    //    while child.zhang references missing `plugin "missing.lua"` or `plugin "my x.lua"`:
+    //    must fall back to entry line 0 instead of blaming healthy `plugin "x.lua"` on line 1.
+    for child_missing in ["missing.lua", "my x.lua"] {
+        let dir2 = TempDir::new().expect("tempdir");
+        std::fs::write(dir2.path().join("x.lua"), healthy_lua).expect("write x.lua");
+        std::fs::write(dir2.path().join("child.zhang"), format!("plugin \"{child_missing}\"\n")).expect("write child");
+        let main2 = dir2.path().join("main.zhang");
+        let text2 = "option \"features.plugin\" \"true\"\nplugin \"x.lua\"\ninclude \"child.zhang\"\n1970-01-01 open Assets:Cash CNY\n";
+        std::fs::write(&main2, text2).expect("write main2");
+        let main2_uri = path_to_uri(&main2).expect("main2 uri");
 
-    let mut opts2 = default_opts(Some(dir2.path().to_path_buf()), None);
-    opts2.plugins = LspPluginMode::Read;
-    let mut client2 = MemoryClient::start(opts2, Duration::from_millis(20));
-    client2.initialize(Some(dir2.path()), None);
-    let diag2 = client2.wait_diagnostics(Duration::from_secs(5), |p| {
-        p.uri == main2_uri && p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
-    });
-    let err2 = diag2
-        .diagnostics
-        .iter()
-        .find(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
-        .expect("LoadError for child missing plugin");
-    assert_eq!(
-        err2.range.start.line, 0,
-        "must fall back to entry line 0, not blame healthy plugin on line 1: {:?}",
-        err2
-    );
-    assert_eq!(client2.shutdown(), ExitOutcome::CleanAfterExit);
+        let mut opts2 = default_opts(Some(dir2.path().to_path_buf()), None);
+        opts2.plugins = LspPluginMode::Read;
+        let mut client2 = MemoryClient::start(opts2, Duration::from_millis(20));
+        client2.initialize(Some(dir2.path()), None);
+        let diag2 = client2.wait_diagnostics(Duration::from_secs(5), |p| {
+            p.uri == main2_uri && p.diagnostics.iter().any(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
+        });
+        let err2 = diag2
+            .diagnostics
+            .iter()
+            .find(|d| d.code == Some(NumberOrString::String("LoadError".to_owned())))
+            .expect("LoadError for child missing plugin");
+        assert_eq!(
+            err2.range.start.line, 0,
+            "child `{}` must fall back to entry line 0, not blame healthy plugin on line 1: {:?}",
+            child_missing, err2
+        );
+        assert_eq!(client2.shutdown(), ExitOutcome::CleanAfterExit);
+    }
 }

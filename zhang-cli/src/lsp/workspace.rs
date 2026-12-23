@@ -112,6 +112,17 @@ enum WorkspaceState {
     Configured(LedgerTarget),
 }
 
+/// Outcome of re-probing an explicit configuration after filesystem or document events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExplicitRetryOutcome {
+    /// Not in `ExplicitFailed`, or still failing with the exact same error message.
+    Unchanged,
+    /// Still in `ExplicitFailed`, but the error message changed and open diagnostics should refresh.
+    ErrorChanged,
+    /// Transitioned out of `ExplicitFailed` into a valid workspace state.
+    Recovered,
+}
+
 /// Workspace configuration and ledger target discovery state.
 #[derive(Debug, Clone)]
 pub(crate) struct Workspace {
@@ -146,16 +157,23 @@ impl Workspace {
 
     /// Re-probe explicit `--root` / `--entry` / `initializationOptions.entryFile` configuration
     /// when currently in `ExplicitFailed` (e.g. a configured file or directory was just created).
-    ///
-    /// Returns `true` when the workspace transitions out of `ExplicitFailed`.
-    pub(crate) fn retry_explicit_config(&mut self) -> bool {
-        if !matches!(self.state, WorkspaceState::ExplicitFailed(_)) {
-            return false;
-        }
+    pub(crate) fn retry_explicit_config(&mut self) -> ExplicitRetryOutcome {
+        let WorkspaceState::ExplicitFailed(prev_reason) = &self.state else {
+            return ExplicitRetryOutcome::Unchanged;
+        };
         let next = self.discover_initial_state(self.init_entry_file.clone());
-        let recovered = !matches!(next, WorkspaceState::ExplicitFailed(_));
-        self.state = next;
-        recovered
+        match &next {
+            WorkspaceState::ExplicitFailed(next_reason) if next_reason == prev_reason => ExplicitRetryOutcome::Unchanged,
+            WorkspaceState::ExplicitFailed(next_reason) => {
+                warn!("explicit ledger configuration still rejected: {next_reason}");
+                self.state = next;
+                ExplicitRetryOutcome::ErrorChanged
+            }
+            _ => {
+                self.state = next;
+                ExplicitRetryOutcome::Recovered
+            }
+        }
     }
 
     /// Active ledger target, if discovered.

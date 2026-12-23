@@ -541,20 +541,78 @@ fn locate_load_error_range(entry_text: Option<&Arc<str>>, message: &str) -> Rang
     let Some(text) = entry_text else {
         return Range::new(Position::new(0, 0), Position::new(0, 0));
     };
+    let extracted_target = extract_error_target(message);
     let normalized = normalize_bare_cr(text);
+    let mut best_fallback: Option<(usize, Range)> = None;
+
     for (idx, raw_line) in normalized.split('\n').enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim_start_matches('\u{feff}').trim_start();
         if !is_directive_keyword(trimmed, "plugin") && !is_directive_keyword(trimmed, "include") {
             continue;
         }
-        if let Some(arg) = first_quoted_arg(trimmed).filter(|s| !s.is_empty()) {
-            if message_mentions_exact_path(message, arg) {
+        let Some(arg) = first_quoted_arg(trimmed).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(target) = extracted_target {
+            if arg == target {
                 return line_full_range(idx, line);
+            }
+        } else if message_mentions_exact_path(message, arg) {
+            let is_longer = best_fallback.as_ref().is_none_or(|(len, _)| arg.len() > *len);
+            if is_longer {
+                best_fallback = Some((arg.len(), line_full_range(idx, line)));
             }
         }
     }
-    Range::new(Position::new(0, 0), Position::new(0, 0))
+    best_fallback.map_or_else(|| Range::new(Position::new(0, 0), Position::new(0, 0)), |(_, range)| range)
+}
+
+/// Extract the exact failing module/include target from structured `zhang-core` error messages
+/// so spaces or shared suffixes (e.g. `"x.lua"` vs `"my x.lua"` or `"sub/x.lua"`) match verbatim.
+fn extract_error_target(message: &str) -> Option<&str> {
+    if let Some(rest) = message.strip_prefix("plugin module not found: ") {
+        return Some(rest.trim()).filter(|s| !s.is_empty());
+    }
+    if let Some(rest) = message.strip_prefix("plugin module ") {
+        return rest.split(" is ").next().filter(|s| !s.is_empty());
+    }
+    if let Some(rest) = message.strip_prefix("plugin script ") {
+        return split_before_any(rest, &[" cannot be loaded:", " is "]);
+    }
+    if let Some(rest) = message.strip_prefix("plugin ") {
+        return split_before_any(rest, &[" cannot be loaded:", " declares ", " failed ", " timed out", " exceeded"]);
+    }
+    if let Some(rest) = message.strip_prefix("cannot load plugin ") {
+        return rest.split(": ").next().filter(|s| !s.is_empty());
+    }
+    if let Some(rest) = message.strip_prefix("invalid remote plugin URL ") {
+        return rest.split(": ").next().filter(|s| !s.is_empty());
+    }
+    if let Some(rest) = message.strip_prefix("remote plugin ") {
+        if rest.starts_with("host ") || rest.starts_with("redirect hop ") {
+            if let Some(inner) = rest.strip_suffix(')').and_then(|s| s.rsplit_once('(')).map(|(_, u)| u) {
+                return Some(inner).filter(|s| !s.is_empty());
+            }
+        }
+        return rest.split_whitespace().next().filter(|s| !s.is_empty());
+    }
+    if let Some(rest) = message.strip_prefix("cannot read ") {
+        return rest.split(": ").next().filter(|s| !s.is_empty());
+    }
+    if let Some(rest) = message.strip_prefix("the storage refused to read ") {
+        return Some(rest.trim()).filter(|s| !s.is_empty());
+    }
+    None
+}
+
+fn split_before_any<'a>(text: &'a str, delimiters: &[&str]) -> Option<&'a str> {
+    delimiters
+        .iter()
+        .filter_map(|delim| text.find(delim))
+        .min()
+        .and_then(|idx| text.get(..idx))
+        .filter(|s| !s.is_empty())
 }
 
 fn message_mentions_exact_path(message: &str, candidate: &str) -> bool {

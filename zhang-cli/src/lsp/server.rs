@@ -37,7 +37,7 @@ use crate::lsp::diagnostics::{
 };
 use crate::lsp::document::OpenDocument;
 use crate::lsp::overlay::{LedgerSnapshot, OverlayEntry, ReloadFailure, ReloadJob, ReloadResult, ReloadWorker, RELOAD_DEBOUNCE};
-use crate::lsp::workspace::{uri_to_path, Workspace};
+use crate::lsp::workspace::{uri_to_path, ExplicitRetryOutcome, Workspace};
 use crate::lsp::{ExitOutcome, LspError, LspOpts, LspPluginMode};
 
 /// Subset of LSP `InitializeParams` decoded directly to support both `workspaceFolders`
@@ -544,24 +544,33 @@ impl LspServer {
     }
 
     /// Re-probe a failed explicit configuration (e.g. after the configured root/entry is created),
-    /// clearing stale `ConfigError` diagnostics across open documents and rebuilding URI mappings.
+    /// refreshing changed `ConfigError` messages or clearing them and rebuilding URI mappings on recovery.
     fn recover_explicit_config(&mut self) -> Result<bool, LspError> {
-        if !self.workspace.retry_explicit_config() {
-            return Ok(false);
-        }
-        let open_uris: Vec<Url> = self.documents.keys().cloned().collect();
-        if self.workspace.target().is_none() {
-            for uri in &open_uris {
-                if self.workspace.ensure_target_for_uri(uri) {
-                    break;
+        match self.workspace.retry_explicit_config() {
+            ExplicitRetryOutcome::Unchanged => Ok(false),
+            ExplicitRetryOutcome::ErrorChanged => {
+                let open_uris: Vec<Url> = self.documents.keys().cloned().collect();
+                for uri in &open_uris {
+                    self.publish_for_uri(uri)?;
                 }
+                Ok(false)
+            }
+            ExplicitRetryOutcome::Recovered => {
+                let open_uris: Vec<Url> = self.documents.keys().cloned().collect();
+                if self.workspace.target().is_none() {
+                    for uri in &open_uris {
+                        if self.workspace.ensure_target_for_uri(uri) {
+                            break;
+                        }
+                    }
+                }
+                for uri in &open_uris {
+                    let _ = self.refresh_open_uri_mapping(uri);
+                    self.publish_for_uri(uri)?;
+                }
+                Ok(true)
             }
         }
-        for uri in &open_uris {
-            let _ = self.refresh_open_uri_mapping(uri);
-            self.publish_for_uri(uri)?;
-        }
-        Ok(true)
     }
 
     /// Re-resolve every open document's canonical mapping so multi-hop symlink edits or atomic
