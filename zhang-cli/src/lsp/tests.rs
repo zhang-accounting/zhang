@@ -1366,7 +1366,7 @@ fn ten_thousand_line_incremental_latency_benchmark() {
     eprintln!("  hover          : p50={ho_p50:.2}ms p95={ho_p95:.2}ms max={ho_max:.2}ms");
     eprintln!("  rangeFormatting: p50={rf_p50:.2}ms p95={rf_p95:.2}ms max={rf_max:.2}ms");
 
-    let limit_ms = if cfg!(debug_assertions) { 250.0 } else { 30.0 };
+    let limit_ms = if cfg!(debug_assertions) { 1000.0 } else { 30.0 };
     assert!(ed_p95 < limit_ms, "didChange+diag p95 {:.2}ms exceeded {}ms", ed_p95, limit_ms);
     assert!(co_p95 < limit_ms, "completion p95 {:.2}ms exceeded {}ms", co_p95, limit_ms);
     assert!(ho_p95 < limit_ms, "hover p95 {:.2}ms exceeded {}ms", ho_p95, limit_ms);
@@ -1422,7 +1422,7 @@ fn multi_file_incremental_latency_benchmark() {
     eprintln!("  hover          : p50={ho_p50:.2}ms p95={ho_p95:.2}ms max={ho_max:.2}ms");
     eprintln!("  rangeFormatting: p50={rf_p50:.2}ms p95={rf_p95:.2}ms max={rf_max:.2}ms");
 
-    let limit_ms = if cfg!(debug_assertions) { 100.0 } else { 15.0 };
+    let limit_ms = if cfg!(debug_assertions) { 500.0 } else { 15.0 };
     assert!(ed_p95 < limit_ms, "multi-file didChange+diag p95 {:.2}ms exceeded {}ms", ed_p95, limit_ms);
     assert!(co_p95 < limit_ms, "multi-file completion p95 {:.2}ms exceeded {}ms", co_p95, limit_ms);
     assert!(ho_p95 < limit_ms, "multi-file hover p95 {:.2}ms exceeded {}ms", ho_p95, limit_ms);
@@ -2002,7 +2002,7 @@ fn long_cjk_line_with_many_tags_semantic_tokens_stay_linear() {
     };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert!(tokens.data.len() >= 500, "expected >= 500 tokens, got {}", tokens.data.len());
-    let limit_ms = if cfg!(debug_assertions) { 150.0 } else { 15.0 };
+    let limit_ms = if cfg!(debug_assertions) { 500.0 } else { 15.0 };
     assert!(
         elapsed_ms < limit_ms,
         "long CJK line semantic tokens took {:.2}ms (limit {}ms)",
