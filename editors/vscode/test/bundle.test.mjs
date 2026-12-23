@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire, Module } from 'node:module';
@@ -79,6 +80,14 @@ process.stdin.on('data', (chunk) => {
         );
       }
       const idx = spawnIndex();
+      if (opts.initErrorOnRestart && idx > 1) {
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32603, message: 'simulated restart initialize failure' },
+        });
+        return;
+      }
       if (opts.hangInit || (opts.hangOnRestart && idx > 1)) {
         return;
       }
@@ -735,6 +744,115 @@ describe('bundled dist/extension.js module verification', () => {
       } else {
         process.env.ZHANG_LSP_STARTUP_TIMEOUT_MS = prevTimeout;
       }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('surfaces a single startup failure notification and cleans up when crash auto-restart fails initialize', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'zhang-vscode-autorestart-initerr-'));
+    const spawnLogFile = join(tempDir, 'spawn.jsonl');
+    const healthyLog = join(tempDir, 'healthy.jsonl');
+    const flakyBin = join(tempDir, 'flaky-initerr-zhang');
+    const healthyBin = join(tempDir, 'healthy-zhang');
+
+    writeFakeLspBinary(flakyBin, { spawnLogFile, crashAfterInitMs: 25, crashOnlyFirst: true, initErrorOnRestart: true });
+    writeFakeLspBinary(healthyBin, { spawnLogFile, logFile: healthyLog });
+
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const harness = createMockVscodeHarness(
+        {
+          'lsp.path': flakyBin,
+          'lsp.entryFile': '',
+          'lsp.args': [],
+          'format.amountColumn': 52,
+          'lsp.plugins': 'read',
+        },
+        { neverResolveErrorNotification: true },
+      );
+
+      const ext = loadBundledExtensionWithMockVscode(harness.mockVscode);
+      await ext.activate({ subscriptions: [] });
+
+      await waitFor(
+        () =>
+          harness.errorNotifications.some(
+            (n) => /simulated restart initialize failure/.test(n.message) && n.items.includes('Open Settings'),
+          ),
+        4000,
+      );
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(harness.errorNotifications.length, 1, 'auto-restart initialize failure must emit strictly one notification');
+      assert.equal(harness.getWatcherDisposeCount(), 1, 'failed auto-restart must dispose the file watcher');
+
+      const spawnsBeforeFix = readJsonLines(spawnLogFile);
+      assert.equal(spawnsBeforeFix.length, 2);
+      await waitFor(() => spawnsBeforeFix.every((entry) => !isPidAlive(entry.pid)), 2000);
+
+      // Recovery via manual restart still works cleanly with the failed toast open.
+      harness.settings['lsp.path'] = healthyBin;
+      const restartHandler = harness.registeredCommands.get('zhang.lsp.restart');
+      await restartHandler();
+      await waitFor(() => readJsonLines(healthyLog).length === 1, 3000);
+
+      await ext.deactivate();
+      const allSpawns = readJsonLines(spawnLogFile);
+      await waitFor(() => allSpawns.every((entry) => !isPidAlive(entry.pid)), 2000);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(unhandled.length, 0, `expected zero unhandled rejections, got: ${String(unhandled[0])}`);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('surfaces a single missing-binary notification when the executable is removed before crash auto-restart', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'zhang-vscode-autorestart-enoent-'));
+    const spawnLogFile = join(tempDir, 'spawn.jsonl');
+    const removableBin = join(tempDir, 'removable-zhang');
+
+    writeFakeLspBinary(removableBin, { spawnLogFile, crashAfterInitMs: 120, crashOnlyFirst: true });
+
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const harness = createMockVscodeHarness(
+        {
+          'lsp.path': removableBin,
+          'lsp.entryFile': '',
+          'lsp.args': [],
+          'format.amountColumn': 52,
+          'lsp.plugins': 'read',
+        },
+        { neverResolveErrorNotification: true },
+      );
+
+      const ext = loadBundledExtensionWithMockVscode(harness.mockVscode);
+      await ext.activate({ subscriptions: [] });
+
+      // Remove the binary while the server is running so the crash auto-restart hits ENOENT.
+      unlinkSync(removableBin);
+
+      await waitFor(
+        () => harness.errorNotifications.some((n) => /was not found/.test(n.message) && n.items.includes('Open Settings')),
+        4000,
+      );
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(harness.errorNotifications.length, 1, 'auto-restart ENOENT must emit strictly one notification');
+      assert.equal(harness.getWatcherDisposeCount(), 1, 'failed auto-restart must dispose the file watcher');
+
+      await ext.deactivate();
+      const allSpawns = readJsonLines(spawnLogFile);
+      await waitFor(() => allSpawns.every((entry) => !isPidAlive(entry.pid)), 2000);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(unhandled.length, 0, `expected zero unhandled rejections, got: ${String(unhandled[0])}`);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

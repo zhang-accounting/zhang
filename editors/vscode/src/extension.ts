@@ -49,14 +49,23 @@ interface ClientSession {
  */
 class ZhangLanguageClient extends LanguageClient {
   private suppressErrorNotifications = true;
+  private onAutoRestartFailed?: (err: unknown) => void;
 
   setSuppressErrorNotifications(suppress: boolean): void {
     this.suppressErrorNotifications = suppress;
   }
 
+  setOnAutoRestartFailed(handler: ((err: unknown) => void) | undefined): void {
+    this.onAutoRestartFailed = handler;
+  }
+
   override start(): Promise<void> {
     const startPromise = super.start();
-    void startPromise.catch(() => {});
+    void startPromise.catch((err) => {
+      if (this.state === State.Stopped) {
+        this.onAutoRestartFailed?.(err);
+      }
+    });
     try {
       void super.start().catch(() => {});
     } catch {
@@ -210,6 +219,7 @@ async function waitForClientToLeaveStarting(client: ZhangLanguageClient, timeout
 async function stopSession(session: ClientSession, forceImmediate = false): Promise<void> {
   session.disposed = true;
   session.client.setSuppressErrorNotifications(true);
+  session.client.setOnAutoRestartFailed(undefined);
   session.disposeListeners();
   session.abortStartup?.();
 
@@ -426,6 +436,7 @@ async function startLanguageServer(): Promise<void> {
         }
         session.disposed = true;
         session.client.setSuppressErrorNotifications(true);
+        session.client.setOnAutoRestartFailed(undefined);
         session.disposeListeners();
         if (activeSession === session) {
           activeSession = undefined;
@@ -479,6 +490,18 @@ async function startLanguageServer(): Promise<void> {
     }
     session.isStarted = true;
     client.setSuppressErrorNotifications(false);
+    client.setOnAutoRestartFailed((err) => {
+      if (session.disposed || activeSession !== session || isDeactivating) {
+        return;
+      }
+      void enqueueLifecycle(async () => {
+        if (session.disposed || activeSession !== session || isDeactivating) {
+          return;
+        }
+        await stopSession(session, true);
+        notifyStartupFailure(config.lspPath, err);
+      });
+    });
   } catch (err) {
     const wasAborted = session.disposed || activeSession !== session || isDeactivating;
     await stopSession(session, true);
