@@ -30,7 +30,7 @@ docker compose pull
 docker compose up -d
 ```
 
-If you pinned a version, such as `kilerd/zhang:0.2.0`, change the tag to the new version instead. The ledger lives in the mounted folder and is not affected by removing the container.
+If you pinned a version, such as `kilerd/zhang:0.3.4`, change the tag to the new version instead. The ledger lives in the mounted folder and is not affected by removing the container.
 
 ## Release binaries
 

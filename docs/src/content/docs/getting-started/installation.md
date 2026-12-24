@@ -12,7 +12,7 @@ Zhang is a single program, `zhang`. Its `serve` command loads a ledger and serve
 The image is [`kilerd/zhang`](https://hub.docker.com/r/kilerd/zhang/tags) on Docker Hub, for `linux/amd64` and `linux/arm64`:
 
 - `kilerd/zhang:latest`: the latest release.
-- `kilerd/zhang:<version>`, such as `kilerd/zhang:0.2.0`: a specific release.
+- `kilerd/zhang:<version>`, such as `kilerd/zhang:0.3.4`: a specific release.
 
 The image runs `zhang serve /data --port 8000`. Mount the folder that holds your ledger at `/data` and publish port 8000:
 
@@ -91,7 +91,7 @@ The Windows (x86-64) and FreeBSD (x86-64) binaries are built by the same release
 
 ## Building from source
 
-You need a stable Rust toolchain with the `wasm32-unknown-unknown` target, [wasm-pack](https://rustwasm.github.io/wasm-pack/) (for the browser editor's WebAssembly bundle), Node.js with [pnpm](https://pnpm.io/) 9 for the web UI, and a C compiler, `make` and `perl` (OpenSSL is compiled from source).
+You need a stable Rust toolchain with the `wasm32-unknown-unknown` target, [wasm-pack](https://drager.github.io/wasm-pack/) (for the browser editor's WebAssembly bundle), Node.js with [pnpm](https://pnpm.io/) 9 for the web UI, and a C compiler, `make` and `perl` (OpenSSL is compiled from source).
 
 ```shell
 git clone https://github.com/zhang-accounting/zhang.git
@@ -165,7 +165,7 @@ zhang plugin fetch [PATH] [-e <FILE>] [--source <SOURCE>] [--offline | --force]
 | `<PATH>` | | optional | Ledger directory (ignored by `s3`, `web-dav` and `github`, which use their own root settings; pass `.` to edit a remote ledger with `install`). Omitting `<PATH>` on `install` prints the directive snippet to stdout without editing any ledger. |
 | `-e`, `--endpoint <FILE>` | | `main.zhang` | Entry ledger file relative to `<PATH>`. |
 | `--source <SOURCE>` | `ZHANG_DATA_SOURCE` | `fs` | Data source backend: `fs`, `s3`, `web-dav`, or `github`. Uses the same `ZHANG_S3_*`, `ZHANG_WEBDAV_*`, and `ZHANG_GITHUB_*` variables as `zhang serve`. |
-| `--sha256 <HEX>` | | none | Expected 64-character hex SHA-256 digest (`install` only); fails without writing cache or editing the ledger on mismatch. |
+| `--sha256 <HEX>` | | none | Expected 64-character hex SHA-256 digest with an optional `sha256:` prefix (`install` only); fails without writing cache or editing the ledger on mismatch. |
 | `--checksums <HTTPS-URL>` | | none | HTTPS URL of a `SHA256SUMS` file (`install` only), fetched through the same SSRF and `ZHANG_PLUGIN_REMOTE_HOSTS` checks and matched by plugin filename. |
 | `--offline` | | off | (`fetch` only) Do not download remote plugins (remote storage backends still read ledger files), and exit non-zero if any declared remote plugin is missing or corrupted in cache. |
 | `--force` | | off | (`fetch` only) Re-download all declared remote plugins, verify each against its pinned `sha256`, and atomically overwrite the local cache (use to repair a corrupted entry). |

@@ -47,14 +47,14 @@ MCP 端点是 `POST <你的张记账地址>/api/plugins/zhang-mcp/mcp`，例如 
 ```shell
 # 本地账本（省略 /path/to/ledger 时只向标准输出打印可直接粘贴的指令片段）
 zhang plugin install \
-  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua \
-  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/SHA256SUMS \
+  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/zhang-mcp-0.5.0.lua \
+  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/SHA256SUMS \
   /path/to/ledger
 
 # 远端存储账本（S3/R2、WebDAV 或 GitHub），复用与 `zhang serve` 相同的 ZHANG_DATA_SOURCE / ZHANG_* 环境变量
 ZHANG_DATA_SOURCE=s3 zhang plugin install \
-  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua \
-  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/SHA256SUMS \
+  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/zhang-mcp-0.5.0.lua \
+  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/SHA256SUMS \
   .
 ```
 
@@ -63,7 +63,7 @@ ZHANG_DATA_SOURCE=s3 zhang plugin install \
 也可以手动填写指令（同样**不要**与 `plugin "zhang:mcp"` 并存）：
 
 ```zhang
-plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"
+plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/zhang-mcp-0.5.0.lua"
   sha256: "<来自 SHA256SUMS 的 64 位十六进制摘要>"
   timeout: "20s"
 ```
@@ -93,7 +93,7 @@ plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/z
 
 - **本地磁盘（`ZHANG_DATA_SOURCE=fs`）**：备份旧文件（`cp plugins/mcp.lua plugins/mcp.lua.bak`），校验新版 `SHA256SUMS` 后，在账本目录内使用 `mv` 原子覆盖 `plugins/mcp.lua`（不要使用指向账本目录外的软链接）。`zhang serve` 会自动监听变更并热重载脚本，期间无需重编 WebAssembly。
 - **远端存储（`s3`/R2、WebDAV、GitHub）**：本地校验 `SHA256SUMS` 后，上传 `plugins/mcp.lua` 并调用 `POST /api/reload`，或通过 `PUT /api/files/cGx1Z2lucy9tY3AubHVh` 保存并同步重载（若新脚本报错，服务端返回 `409` 并继续服务旧版本，不会中断）。
-- **验收**：请求 `GET /api/plugins/zhang-mcp` 检查 `version`、`minHostVersion`、`apiVersion`（以及宿主上报时的 `hostVersion`），并确认 `/api/errors` 无新增插件错误。
+- **验收**：请求 `GET /api/plugins/zhang-mcp` 检查 `version`、`minHostVersion`、`apiVersion`（以及宿主上报时的 `hostVersion`），并确认总览页面的错误列表或 `POST /api/query/builtins/journals.errors` 无新增插件错误。
 - **回滚**：将 `plugins/mcp.lua.bak` 移回 `plugins/mcp.lua`（或上传旧版后重载），或直接把指令改回 `plugin "zhang:mcp"`。
 
 #### 3. 哪些变更可只升 `.lua`，哪些仍须升张记账宿主

@@ -12,8 +12,10 @@
 [Online Demo](https://zhang-demo.onrender.com/) · [Online Playground](https://zhang-cloud.kilerd.me/playground) · [Documentation](https://zhang-accounting.kilerd.me/) · [Discord](https://discord.gg/EGjwhnV267)
 
 Zhang keeps your books in plain text files that you own, and serves a web UI on top of them: a dashboard,
-journals, accounts, commodities, budgets, documents, reports and a query page. Edit the files in your editor or
-record transactions in the browser: Zhang writes new entries back to your files and reloads when local files change.
+journals, accounts, commodities, budgets, documents, reports, a query page and an in-browser Wasm editor. Edit the
+files in your browser or local editor (with `zhang lsp` and a VS Code extension), record transactions in the web UI,
+or connect an AI assistant over the built-in MCP server: Zhang writes new entries back to your files and reloads when
+local files change.
 
 ## Quick Start
 
@@ -35,14 +37,16 @@ main file.
 
 ### Binary
 
-Download a build for Linux or macOS from the
-[releases page](https://github.com/zhang-accounting/zhang/releases), then run:
+Download a prebuilt binary for Linux or macOS (community-supported Windows and FreeBSD builds are also published) from
+the [releases page](https://github.com/zhang-accounting/zhang/releases), then run:
 
 ```shell
 zhang serve /your/data/path
 ```
 
-`zhang serve --help` lists the options: `--endpoint`, `--port`, `--addr`, `--source`, `--auth` and `--passkey`.
+`zhang serve --help` lists the options: `--endpoint`, `--port`, `--addr`, `--source`, `--auth`, `--passkey`,
+`--plugins` and `--no-report`. Other subcommands include `zhang lsp` (Language Server Protocol), `zhang plugin`
+(SHA-256 pinned remote plugins) and `zhang update`.
 
 ### Already using beancount?
 
@@ -67,9 +71,19 @@ See [Launching with Beancount Data](https://zhang-accounting.kilerd.me/getting-s
   (`SELECT`, `BALANCES`, `JOURNAL`) in the web UI and over the API.
 - **Budgets and documents**: [zero-based budgets](https://zhang-accounting.kilerd.me/reference/directives/budget/) in the
   spirit of YNAB, and receipts or statements attached to transactions and accounts.
-- **Plugins**: opt-in WebAssembly plugins that transform or validate the ledger, or serve their own pages and APIs.
-  Each plugin gets only the capabilities you grant (network hosts, file paths, a time limit), and there is a Rust
-  SDK. See [Writing Plugins](https://zhang-accounting.kilerd.me/developers/writing-plugins/).
+- **In-browser editor, LSP & VS Code**: edit `.zhang` and beancount files in the browser with a WebAssembly syntax
+  and language engine (highlighting, lossless formatting, diagnostics, completion, hover, folding, outline and
+  go-to-definition), or use `zhang lsp` and the
+  [VS Code extension](https://zhang-accounting.kilerd.me/guides/lsp-and-editors/) locally.
+- **Built-in MCP server**: connect MCP-compatible AI assistants through the bundled
+  [`zhang-mcp` plugin](https://zhang-accounting.kilerd.me/guides/mcp/) to inspect balances, spending, journals, BQL
+  queries and errors, with opt-in, preview-checked writes.
+- **Plugins**: opt-in [Lua](https://zhang-accounting.kilerd.me/guides/lua-plugins/) scripts and WebAssembly modules
+  that transform or validate the ledger, or serve their own pages and APIs. Each plugin gets only the capabilities you
+  grant (network hosts, file paths, writes, a time limit); manage SHA-256 pinned remote plugins with `zhang plugin`,
+  or build custom modules with the Rust SDK. See
+  [Plugins](https://zhang-accounting.kilerd.me/guides/plugins/) and
+  [Writing Plugins](https://zhang-accounting.kilerd.me/developers/writing-plugins/).
 - **Your data, anywhere**: local disk, [S3](https://zhang-accounting.kilerd.me/deployment/data-sources/s3/) (including
   Cloudflare R2), [WebDAV](https://zhang-accounting.kilerd.me/deployment/data-sources/webdav/) or a
   [GitHub repository](https://zhang-accounting.kilerd.me/deployment/data-sources/github/) as the data source.
@@ -84,10 +98,15 @@ See [Launching with Beancount Data](https://zhang-accounting.kilerd.me/getting-s
 - [Authentication](https://zhang-accounting.kilerd.me/deployment/authentication/)
 - [Directives](https://zhang-accounting.kilerd.me/reference/directives/options/): options, accounts, commodities, budgets,
   queries and transactions
-- [Query language](https://zhang-accounting.kilerd.me/reference/query-language/) and
+- [Query language](https://zhang-accounting.kilerd.me/reference/query-language/),
+  [built-in queries](https://zhang-accounting.kilerd.me/reference/builtin-queries/) and
   [error codes](https://zhang-accounting.kilerd.me/reference/error-codes/)
-- [Writing plugins](https://zhang-accounting.kilerd.me/developers/writing-plugins/) and
-  [router plugins](https://zhang-accounting.kilerd.me/guides/router-plugins/)
+- [LSP and editors](https://zhang-accounting.kilerd.me/guides/lsp-and-editors/) and
+  [MCP server](https://zhang-accounting.kilerd.me/guides/mcp/)
+- [Plugins](https://zhang-accounting.kilerd.me/guides/plugins/),
+  [Lua plugins](https://zhang-accounting.kilerd.me/guides/lua-plugins/),
+  [router plugins](https://zhang-accounting.kilerd.me/guides/router-plugins/) and
+  [writing plugins](https://zhang-accounting.kilerd.me/developers/writing-plugins/)
 
 ## Community and Support
 

@@ -50,7 +50,7 @@ zhang serve .
 
 - 张记账不会监视服务器。文件在张记账之外发生变化时（例如通过同步客户端），请使用网页界面的重新加载按钮，或者重启张记账。你在网页界面中记录的内容会写入服务器并立即重新加载。
 - 网页界面会把新条目、上传的文档和通行密钥写入服务器，位置与[本地文件系统](/zh-cn/deployment/data-sources/local/#目录结构)相同。
-- 插件模块和网页界面打开过的文档会缓存在运行张记账的机器上、工作目录的 `.cache` 文件夹中，见 [`.cache` 文件夹](/zh-cn/deployment/data-sources/local/#cache-文件夹)。
+- 网页界面打开过的文档会缓存在运行张记账的机器上、工作目录的 `.cache/documents/` 中（插件模块每次加载都从存储读取，不再缓存在 `.cache`），见 [`.cache` 文件夹](/zh-cn/deployment/data-sources/local/#cache-文件夹)。
 
 ## 故障排除
 

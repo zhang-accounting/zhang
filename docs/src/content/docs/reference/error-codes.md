@@ -5,8 +5,9 @@ sidebar:
   order: 15
 ---
 
-When Zhang loads a ledger, it reports the problems it finds as errors. The ledger still loads: the errors page of the
-web UI lists them, with the directive that caused each one, and so do `GET /api/errors` and the
+When Zhang loads a ledger, it reports the problems it finds as errors. The ledger still loads: the errors list on the
+Overview page of the web UI shows them, with the directive that caused each one, and so do the
+[`journals.errors`](/reference/builtin-queries/#journalserrors) built-in query and the
 [`#errors`](/reference/query-language/#errors) query table. They come by file, then by position in the file, and the
 errors page shows where each one is as its file and the byte offsets of the directive. Each error has a code, listed
 below with the message the errors page shows for it. An error may carry metas, such as the `transaction_amount` of a
@@ -477,6 +478,7 @@ A closed budget takes no activity: a `budget-close` with only a date leaves the 
 and one with a time closes it at that time.
 
 ```zhang
+2024-01-01 open Assets:Cash
 2024-01-01 open Expenses:Food
   budget: Food
 2024-01-01 budget Food CNY
@@ -752,7 +754,8 @@ shows it in the web UI until a reload succeeds.
   the first byte that is not UTF-8, such as
   `the file data/2024.zhang is not UTF-8 text: line 3 holds a byte that is not UTF-8. Save the file with the UTF-8 encoding`.
   A file that starts with a byte order mark is UTF-8 text.
-- **An invalid value** for the [`default_rounding`](/reference/directives/options/#default_rounding) or
+- **An invalid value** for the [`default_commodity_precision`](/reference/directives/options/#default_commodity_precision),
+  [`default_rounding`](/reference/directives/options/#default_rounding) or
   [`directive_output_path`](/reference/directives/options/#directive_output_path) option, or for the `rounding`
   metadata of a [commodity](/reference/directives/commodity/#rounding). The message is `option value is invalid`.
 - **A plugin** whose module is missing or cannot be loaded, or whose call fails or runs past its `timeout`, while

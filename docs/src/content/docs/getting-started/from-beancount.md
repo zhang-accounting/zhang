@@ -55,7 +55,7 @@ When Zhang writes a transaction, for example after you edit it in the web UI, it
 
 | Beancount | In Zhang |
 |---|---|
-| `open` | Read, with its commodities and booking method (`open Assets:Broker HOOL "FIFO"`). The commodities must be declared, but postings in other commodities are not reported. |
+| `open` | Read, with its commodities and booking method (`open Assets:Broker HOOL "FIFO"`). The commodities must be declared, and postings or balance assertions in other commodities are reported as [`CommodityNotAllowed`](/reference/error-codes/#commoditynotallowed). |
 | `close` | Read. Closing an account that still holds something is reported as [`CloseNonZeroAccount`](/reference/error-codes/#closenonzeroaccount). |
 | `commodity` | Read, and required: see [Commodities must be declared](#commodities-must-be-declared). |
 | transactions | Read, with the flags `*`, `!` and the other Beancount flags, on the transaction and [on a posting](/reference/directives/transaction/#posting-flags), the `txn` keyword, tags, links, costs (`{}`, `{{}}`, with a date and a label) and prices (`@`, `@@`). |
@@ -150,7 +150,7 @@ Beancount's plugins are Python code, and Zhang does not run them, including the 
 - open every account explicitly, instead of relying on `auto_accounts`;
 - check what other plugins did for you, and do it in the ledger or with a [query](/guides/querying/).
 
-`plugin` lines stay harmless as long as the ledger does not enable Zhang's own plugins: with `option "features.plugin" "true"`, Zhang tries to load every `plugin` as a WASM module, and a Python module name makes the whole ledger fail to load. Zhang's plugins are WASM modules: see [Using Plugins](/guides/plugins/).
+`plugin` lines stay harmless as long as the ledger does not enable Zhang's own plugins: with `option "features.plugin" "true"`, Zhang tries to load every `plugin` as a plugin module (`.wasm`, `.wat` or `.lua`), and a Python module name makes the whole ledger fail to load. Zhang's plugins are WebAssembly modules (`.wasm`/`.wat`) or Lua scripts (`.lua`): see [Using Plugins](/guides/plugins/) and [Lua Plugins](/guides/lua-plugins/).
 
 #### Budgets
 
@@ -162,6 +162,6 @@ These work in Zhang and have no equivalent in beancount:
 
 - [budgets](/guides/budgets/), as above;
 - a time of day on entries, which a beancount ledger carries in `time` metadata, as `HH:MM:SS` or `HH:MM` (a `time` that is no time of day stays plain metadata);
-- Zhang's [WASM plugins](/guides/plugins/) and its [query language](/reference/query-language/) extensions, such as the `#budgets` and `#errors` tables.
+- Zhang's [WebAssembly and Lua plugins](/guides/plugins/) (including the built-in [MCP server](/guides/mcp/)) and its [query language](/reference/query-language/) extensions, such as the `#budgets` and `#errors` tables.
 
 A Zhang ledger (`main.zhang`) has more syntax of its own, such as `balance … with pad` and dates with a time; beancount cannot read it. Zhang has no command to convert between the two syntaxes, so keep your ledger in beancount syntax if you want to keep using beancount tools.

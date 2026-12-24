@@ -9,10 +9,6 @@ sidebar:
 
 查询直接在张记账已加载到内存中的账本上执行。查询是只读的，所有运算都使用精确的十进制数，金额永远不会经过浮点数转换。
 
-:::caution[早期版本]
-本页描述的是 [#434](https://github.com/zhang-accounting/zhang/issues/434) 第三阶段的查询语言：在 `postings` 表、[其他表](#其他表)和[张记账特有的表](#张记账特有的表)上执行的 `SELECT`、`BALANCES` 和 `JOURNAL` 语句，会计期间子句 `OPEN ON`、`CLOSE` 和 `CLEAR`，保存的查询以及 CSV 导出。尚未支持的功能见[与 BQL 和 beanquery 的差异](#与-bql-和-beanquery-的差异)。
-:::
-
 ## 运行查询
 
 ### 在网页界面中
@@ -20,8 +16,8 @@ sidebar:
 打开 `/explore` 的 **查询** 页面（英文界面中为 **Query**）。
 
 - 在编辑器中输入查询。只有点击运行按钮或按下 <kbd>Ctrl</kbd>+<kbd>Enter</kbd>（macOS 上为 <kbd>Cmd</kbd>+<kbd>Enter</kbd>）时才会执行，输入过程中不会自动执行。
-- 结果以表格展示，每个单元格按其[类型](#类型)渲染。库存（inventory）单元格每行显示一个持仓。
-- 由一个标签和一个数值或金额组成的两列结果，还会在表格上方绘制成图表，见[图表](#图表)。
+- 结果以表格展示，每个单元格按其[类型](#类型)渲染。库存（inventory）单元格每行显示一个持仓。结果行数较多时，默认先渲染前 1,000 行，并附带提示和显示全部行的按钮。
+- 由一个标签列和一个或多个数值/金额列组成的结果，可以通过 **表格** 与 **图表** 标签页切换为图表视图，见[图表](#图表)。
 - 查询出错时，编辑器会高亮出错的行和列。
 - **示例** 菜单把现成的查询放进编辑器并执行，其中包括损益表、年末余额和账户流水。
 - **已保存** 菜单列出账本中保存的查询，见[保存的查询](#保存的查询)。
@@ -31,20 +27,22 @@ sidebar:
 
 #### 图表
 
-当结果正好有两列、至少有一行，并且第二列是数值或金额（`int`、`decimal`、`amount`、`position` 或 `inventory`）时，查询页面会把它绘制成图表。图表的种类由第一列决定：
+当结果至少有一行，且第一列是 `date` 或 `str` 标签列、其后紧跟一个或多个数值/金额列（`int`、`decimal`、`amount`、`position` 或 `inventory`）时，查询页面会在 **表格** 旁提供 **图表** 视图。图表的种类由各列决定：
 
-| 第一列 | 图表 |
+| 列结构 | 图表 |
 |--------|------|
-| `date` | 折线图，每个日期一个点，按日期升序排列。 |
-| `str`，且每个标签看起来都是账户名 | 按账户层级绘制的矩形树图。 |
-| 其他 `str` | 柱状图，每个标签一根柱子，按结果中的顺序排列。最多绘制 50 根柱子。 |
+| `date` + 1 个数值列 | 折线图，每个日期一个点，按日期升序排列。 |
+| `str`（且每个标签看起来都是账户名）+ 1 个数值列 | 按账户层级绘制的矩形树图。 |
+| 其他 `str` + 1 个数值列 | 柱状图，每个标签一根柱子，按结果中的顺序排列。最多绘制 50 根柱子。 |
+| `date` + 2 个或更多数值列（如 `PIVOT BY` 结果） | 多折线图，每个数值列一条序列。 |
+| `str` + 2 个或更多数值列（如 `PIVOT BY` 结果） | 分组柱状图，每个数值列一组序列。 |
 
 - 由不含空格、以 `:` 分隔的若干段组成的标签，看起来就是账户名。至少要有一个标签包含 `:`，空标签和 `NULL` 标签不参与判断。
 - 持仓和库存按单位绘制，不计成本。图表每次只显示一种货币。结果中有多种货币时，可以用 **货币** 选择器选择要绘制的货币。默认选中账本的运营货币（`operating_currency` 选项，如果结果中有），否则选中出现在最多行中的货币。
-- 标签相同的行会相加，值为 `NULL` 的行会被跳过。在折线图中，某个序列在所选货币下没有值的日期（`NULL` 单元格，或者只有其他货币的值）在该序列的折线上留空，而不是按零绘制。
+- 标签相同的行会相加；但对于累计余额列（`balance` 或其函数调用，如 `cost(balance)`），同一标签只保留最后一行的值。值为 `NULL` 的行会被跳过。在折线图中，某个序列在所选货币下没有值的日期（`NULL` 单元格，或者只有其他货币的值）在该序列的折线上留空，而不是按零绘制。
 - 在矩形树图中，账户按其各段逐层嵌套，所有账户共有的顶层（例如 `Expenses`）会被省略。矩形的面积表示绝对值，颜色表示值的正负。
 - 数值的相加是精确的，只在绘制时才转换为浮点数。
-- **图表** 开关可以隐藏或显示图表，浏览器会记住这个设置。
+- **表格** 和 **图表** 标签页用于在两种视图之间切换，浏览器会记住上次的选择。
 
 下面的查询把一年的支出绘制成矩形树图：
 
@@ -139,7 +137,7 @@ count       = integer | parameter
 8. `OFFSET` 跳过前面的若干行，`LIMIT` 保留接下来的若干行，丢弃其余的行。
 9. `PIVOT BY` 把剩下的行转换成一张表，某个目标的每个值占一列。
 
-在读取任何分录之前，张记账会先检查并简化查询。只包含常量的部分（例如 `'^Expenses:' + 'Food'`）在这时就计算一次。依赖账本或当前日期的函数（`today`、`convert`、`value`、`getprice`、[指令函数](#账户与商品指令)和元数据函数）不会被提前计算。因此，常量模式中无效的正则表达式会立即报错并给出位置，即使没有任何分录会与它匹配。
+在读取任何分录之前，张记账会先检查并简化查询。只包含常量的部分（例如 `'^Expenses:' + 'Food'`）在这时就计算一次。依赖账本或当前日期与时间的函数（`today`、`now`、`convert`、`value`、`getprice`、[指令函数](#账户与商品指令)和元数据函数）不会被提前计算。因此，常量模式中无效的正则表达式会立即报错并给出位置，即使没有任何分录会与它匹配。
 
 张记账只在第一个读取分录的查询中对账本的分录做一次批次记账，并把结果连同账本的价格一起保留，直到账本重新加载。如果查询没有[会计期间子句](#会计期间)，且其 `FROM` 或 `WHERE` 只可能对某些账户成立，查询就只读取这些账户的分录：`account = 'Assets:Bank'`、`account = :account`、`account IN ('Assets:Bank', 'Assets:Cash')`、`account IN :accounts` 和 [`under(account, 'Assets:Bank')`](#账户函数)（该账户及其子账户，也可以用参数），可以单独使用、用 `OR` 组合，或作为用 `AND` 连接的条件之一。这只会让这类查询更快，结果（包括[累计余额](#累计余额)）完全相同。
 
@@ -735,7 +733,7 @@ ORDER BY currency
 
 - **每个表有自己的列**。一个表只有为它列出的列，没有 `postings` 的列。`year`、`month` 和 `day` 存在于 `postings`、`#entries` 和单一种类指令的表（`#prices`、`#balances`、`#notes`、`#events` 和 `#commodities`）中，其他表请使用 [`year(date)`](#日期函数) 等日期函数。所有函数、聚合函数，以及 `GROUP BY`、`HAVING`、`ORDER BY`、`PIVOT BY`、`DISTINCT` 和 `LIMIT` 都可以用于每个表。
 - **行的顺序**。没有 `ORDER BY` 时，各行按账本顺序排列，也就是 `seq` 编号的[处理顺序](#处理顺序)：先按日期，在张记账账本中再按时刻，在 beancount 账本中按 beancount 对同一天指令的排序。
-- **元数据**。每个指令表都有一列 `meta`，以文本形式给出指令的元数据：按键排序的 `key: "value"` 对，用 `, ` 分隔；没有元数据时为 `''`。`#entries`、`#transactions`、`#prices`、`#balances`、`#notes`、`#events` 和 `#commodities` 还有 `metas` 列，以[结构化的键值对](#结构化元数据)给出同样的元数据。`meta(key)`、`entry_meta(key)` 和 `any_meta(key)` 读取该行指令的某个键（在 `#accounts` 中读取其 `open` 指令），`meta_values(key)` 和 `entry_meta_values(key)` 读取该键的所有值。
+- **元数据**。除 `#accounts` 外，每个指令表都有一列 `meta`，以文本形式给出指令的元数据：按键排序的 `key: "value"` 对，用 `, ` 分隔；没有元数据时为 `''`（`#accounts` 提供 `open.meta` 和 `close.meta`）。`#entries`、`#transactions`、`#prices`、`#balances`、`#notes`、`#events` 和 `#commodities` 还有 `metas` 列，以[结构化的键值对](#结构化元数据)给出同样的元数据。`meta(key)`、`entry_meta(key)` 和 `any_meta(key)` 读取该行指令的某个键（在 `#accounts` 中读取其 `open` 指令），`meta_values(key)` 和 `entry_meta_values(key)` 读取该键的所有值。
 - **余额断言不是交易**。断言不记任何账；它在 `#entries` 中是一条 `balance` 记录，在 `#balances` 中是一行。加载账本时被张记账拒绝的交易也不会出现。`pad` 和 `balance ... with pad` 生成的补齐交易（标记为 `P`）与 beancount 一样算作交易。
 - **张记账扩展**。有些表有 beanquery 没有的列，下文标为*张记账扩展*：`#entries` 的 `seq`、`time`、`timestamp`、`metas` 和 `version`；`#transactions` 的 `id`、`seq`、`time`、`timestamp`、`balanced`、`errors`、`metas` 和 `version`；`#balances` 的 `actual`、`passed` 和 `pad`；`#prices`、`#balances`、`#notes`、`#events` 和 `#commodities` 共有的 [`#entries` 的列](#每条指令都有的列)中除 `date` 和 `meta` 以外的列；`#documents` 的 `source`、`path`、`transaction_id`、`seq`、`time` 和 `timestamp`；以及 `#accounts` 的 `open.time`。它们排在 beanquery 的列之后，不属于 `SELECT *`，因此 `SELECT *` 得到的列与 beanquery 相同。[postings 表](#列)有它自己的扩展列，`#budgets`、`#budget_definitions`、`#budget_events` 和 `#errors` 是张记账自己的表。
 
@@ -1005,29 +1003,29 @@ GROUP BY name
 
 ### 错误表
 
-`#errors` 中每个账本错误对应一行，即网页界面的错误页面列出、`GET /api/errors` 返回的那些问题。
+`#errors` 中每个账本错误对应一行，即网页界面总览页面的错误列表和 [`journals.errors`](/zh-cn/reference/builtin-queries/#journalserrors) 内置查询展示的那些问题。
 
-- `kind` 是错误码，例如 `UnbalancedTransaction`。[错误码](/zh-cn/reference/error-codes/)解释了每个代码及其修复方法。`message` 是错误页面为它显示的那句话（英文界面中的文字）。
+- `kind` 是错误码，例如 `UnbalancedTransaction`。[错误码](/zh-cn/reference/error-codes/)解释了每个代码及其修复方法。`message` 是错误列表为它显示的那句话（英文界面中的文字）。
 - `file` 是引发错误的指令所在的文件，路径相对于账本目录，与网页界面的文件列表一致。`source` 是该指令的文本。`line` 和 `column` 是该指令开始的行号和列号，从 1 起算，列号按字符计；指令不是从文件读取的（例如插件生成的）时，两者为 `NULL`。
 - `date` 是该指令的日期；没有日期的指令（例如 `option`）为 `NULL`。`account` 是错误涉及的账户，只有指明了账户的错误才有，例如 `AccountDoesNotExist`、`AccountClosed` 和 `AccountBalanceCheckError`。
 - `meta(key)` 读取张记账为错误记录的其他信息，`metas` 列出全部信息。交易中的错误，`meta('txn_id')` 是该交易的 `id`，与 postings 表中的一致。分录引用了未定义的预算时，有 `meta('budget_name')`。
-- `id` 是错误在 `GET /api/errors` 中的 id，`span_start` 和 `span_end` 是引发错误的指令在其文件中开始和结束的位置（字节偏移）。任何两个错误的 id 都不相同，同一条指令的两个错误也不例外；同样的文件再次加载时，错误的 id 保持不变。交易中的错误用 `meta('txn_id')` 指明该交易。
+- `id` 是错误的稳定标识，`span_start` 和 `span_end` 是引发错误的指令在其文件中开始和结束的位置（字节偏移）。任何两个错误的 id 都不相同，同一条指令的两个错误也不例外；同样的文件再次加载时，错误的 id 保持不变。交易中的错误用 `meta('txn_id')` 指明该交易。
 - 各行先按文件、再按在文件中的位置排列。`SELECT *` 是 `SELECT file, date, kind, account, message` 的简写。
 
 | 列 | 类型 | 说明 |
 |----|------|------|
-| `kind` | `str` | 错误码，例如 `UnbalancedTransaction`，即 `GET /api/errors` 中的 `error_type`。 |
-| `message` | `str` | 错误页面对该错误的说明。 |
+| `kind` | `str` | 错误码，例如 `UnbalancedTransaction`。 |
+| `message` | `str` | 错误列表对该错误的说明。 |
 | `file` | `str` | 引发错误的指令所在的文件，路径相对于账本目录；文件不在账本目录中时为完整路径。 |
 | `line` | `int` | 引发错误的指令在其文件中开始的行号，从 1 起算；未知时为 `NULL`。 |
 | `column` | `int` | 该指令在行中开始的列号，从 1 起算，按字符计；未知时为 `NULL`。 |
 | `date` | `date` | 指令的日期，没有日期的指令为 `NULL`。 |
 | `account` | `str` | 错误涉及的账户，错误没有指明账户时为 `NULL`。 |
 | `source` | `str` | 引发错误的指令的文本。 |
-| `id` | `str` | 错误的 id，即 `GET /api/errors` 中的 `id`。 |
+| `id` | `str` | 错误的唯一稳定 id。 |
 | `span_start` | `int` | 引发错误的指令在其文件中开始的字节偏移；未知时为 `NULL`。 |
 | `span_end` | `int` | 引发错误的指令在其文件中结束的字节偏移；未知时为 `NULL`。 |
-| `metas` | `metas` | 张记账为该错误记录的信息，例如 `txn_id` 和 `account_name`，按键排序的[结构化键值对](#结构化元数据)：即 `GET /api/errors` 的 `metas`。 |
+| `metas` | `metas` | 张记账为该错误记录的信息，例如 `txn_id` 和 `account_name`，按键排序的[结构化键值对](#结构化元数据)。 |
 
 每种错误各有多少：
 
@@ -1295,9 +1293,18 @@ WHERE icontains(payee, 'coffee') OR icontains(narration, 'coffee') OR any_iconta
 
 | 签名 | 说明 | 示例 |
 |------|------|------|
-| `least(T, T) -> T` | 两个值中较小的一个；相等时取第一个。 | `least(date_add(date, 6), 2024-12-31)` |
-| `greatest(T, T) -> T` | 两个值中较大的一个；相等时取第一个。 | `greatest(date, 2024-01-01)` |
+| `least(bool, bool) -> bool` | 两个布尔值中较小的一个（`FALSE < TRUE`）。 | `least(balanced, TRUE)` |
+| `least(int, int) -> int` | 两个整数中较小的一个。 | `least(year, 2024)` |
+| `least(decimal, decimal) -> decimal` | 两个数值中较小的一个（`int` 与 `decimal` 按数值比较）。 | `least(number, 100.00)` |
+| `least(str, str) -> str` | 两个字符串中较小的一个。 | `least(payee, 'M')` |
+| `least(date, date) -> date` | 两个日期中较早的一个。 | `least(date_add(date, 6), 2024-12-31)` |
+| `greatest(bool, bool) -> bool` | 两个布尔值中较大的一个（`FALSE < TRUE`）。 | `greatest(balanced, FALSE)` |
+| `greatest(int, int) -> int` | 两个整数中较大的一个。 | `greatest(year, 2020)` |
+| `greatest(decimal, decimal) -> decimal` | 两个数值中较大的一个（`int` 与 `decimal` 按数值比较）。 | `greatest(number, 0.00)` |
+| `greatest(str, str) -> str` | 两个字符串中较大的一个。 | `greatest(payee, 'A')` |
+| `greatest(date, date) -> date` | 两个日期中较晚的一个。 | `greatest(date, 2024-01-01)` |
 
+- 两个值相等时，两个函数都返回第一个值。
 - 与其他函数一样，任一参数为 `NULL` 时结果为 `NULL`。PostgreSQL 的 `LEAST` 和 `GREATEST` 则会跳过 `NULL` 参数。
 - 只接受两个参数。需要更多时可以嵌套：`least(a, least(b, c))`。
 - beanquery 没有这两个函数。
@@ -1492,15 +1499,17 @@ Assets:Broker:GLD,,17
         "columns": [{ "name": "date", "type": "date", "description": "Date of the transaction.", "provided_by": null }],
         "provided_by": null
       }
-    ]
+    ],
+    "keywords": ["select", "distinct", "from", "where"]
   }
 }
 ```
 
-- `columns` 每列一项，共 34 项，顺序与[列](#列)表格相同。
-- `tables` 每个表一项，先是 `postings`，然后按[其他表](#其他表)中列出的顺序排列，最后是 `budgets`、`budget_events` 和 `errors`。`name` 不带 `#`。`postings` 一项的列与 `columns` 相同；结构化列的字段以 `open.date` 这样的名字列为单独的列。
+- `columns` 每列一项，共 36 项，顺序与[列](#列)表格相同。
+- `tables` 每个表一项，先是 `postings`，然后按[其他表](#其他表)中列出的顺序排列，接着是 `budgets`、`budget_events`、`budget_definitions`（以及分析器插件提供的表），最后是 `errors`。`name` 不带 `#`。`postings` 一项的列与 `columns` 相同；结构化列的字段以 `open.date` 这样的名字列为单独的列。
 - `provided_by` 是不属于 zhang 核心的表或列的提供者，例如预算表和 `postings` 的 `budgets` 列为 `zhang:budget`；核心的表和列为 `null`。schema 描述的是当前服务的账本：对它的查询能用到的表和列。
-- `functions` 每个重载一项，共 100 项：先是聚合函数，然后是标量函数，其中包括 `account_sortkey` 和 `maxwidth`。`signature` 的写法与本页表格相同；[聚合函数](#聚合函数)的 `aggregate` 为 `true`，其他函数为 `false`。
+- `functions` 每个重载一项，共 109 项：先是聚合函数，然后是标量函数，其中包括 `account_sortkey` 和 `maxwidth`。`signature` 的写法与本页表格相同；[聚合函数](#聚合函数)的 `aggregate` 为 `true`，其他函数为 `false`。
+- `keywords` 列出解析器识别为关键字的所有单词（小写）。
 
 ## 示例
 

@@ -43,7 +43,7 @@ docker run --name zhang -d -p 8000:8000 \
 - 网页界面写入的每个文件都单独提交，提交信息形如 `Write data/2024/02.zhang at … via opendal`。在一个还没有文件的月份记录交易会写入两个文件，因此产生两次提交：新的月份文件，以及添加到主文件中的 `include`。
 - 张记账不会监视仓库。从别处推送修改后，请使用网页界面的重新加载按钮，或者重启张记账。在本地克隆中编辑之前先拉取，因为网页界面可能在此期间已经提交过。
 - 网页界面会把新条目、上传的文档和通行密钥写入仓库，位置与[本地文件系统](/zh-cn/deployment/data-sources/local/#目录结构)相同。
-- 插件模块和网页界面打开过的文档会缓存在运行张记账的机器上、工作目录的 `.cache` 文件夹中，见 [`.cache` 文件夹](/zh-cn/deployment/data-sources/local/#cache-文件夹)。
+- 网页界面打开过的文档会缓存在运行张记账的机器上、工作目录的 `.cache/documents/` 中（插件模块每次加载都从存储读取，不再缓存在 `.cache`），见 [`.cache` 文件夹](/zh-cn/deployment/data-sources/local/#cache-文件夹)。
 
 ## 故障排除
 

@@ -51,14 +51,14 @@ Install and pin a standalone `mcp-v<version>` release directly with `zhang plugi
 ```shell
 # Local ledger (omit /path/to/ledger to print a ready-to-paste directive snippet instead)
 zhang plugin install \
-  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua \
-  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/SHA256SUMS \
+  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/zhang-mcp-0.5.0.lua \
+  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/SHA256SUMS \
   /path/to/ledger
 
 # Remote storage (S3/R2, WebDAV, or GitHub) using the same ZHANG_DATA_SOURCE / ZHANG_* variables as `zhang serve`
 ZHANG_DATA_SOURCE=s3 zhang plugin install \
-  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua \
-  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/SHA256SUMS \
+  https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/zhang-mcp-0.5.0.lua \
+  --checksums https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/SHA256SUMS \
   .
 ```
 
@@ -67,7 +67,7 @@ If your ledger previously declared `plugin "zhang:mcp"`, remove that directive a
 Or write the directive by hand (again, do **not** keep `plugin "zhang:mcp"` alongside it):
 
 ```zhang
-plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"
+plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/zhang-mcp-0.5.0.lua"
   sha256: "<64-hex-sha256-from-SHA256SUMS>"
   timeout: "20s"
 ```
@@ -101,7 +101,7 @@ The MCP endpoint URL stays `POST /api/plugins/zhang-mcp/mcp` — clients do not 
 
 - **Local disk (`ZHANG_DATA_SOURCE=fs`)**: back up the old file (`cp plugins/mcp.lua plugins/mcp.lua.bak`), verify the new `SHA256SUMS`, and atomically replace `plugins/mcp.lua` using `mv` within the ledger directory (avoid symlinks pointing outside the ledger root). `zhang serve` watches the file and hot-reloads the script automatically without recompiling WebAssembly.
 - **Remote storage (`s3`/R2, WebDAV, GitHub)**: verify `SHA256SUMS` locally, then upload `plugins/mcp.lua` and call `POST /api/reload`, or write it via `PUT /api/files/cGx1Z2lucy9tY3AubHVh` (which reloads synchronously; if the new script fails validation, the server returns `409` and keeps serving the previous ledger).
-- **Verify**: call `GET /api/plugins/zhang-mcp` and check `version`, `minHostVersion`, `apiVersion` (and `hostVersion` when reported by the host), and confirm `/api/errors` has no new plugin errors.
+- **Verify**: call `GET /api/plugins/zhang-mcp` and check `version`, `minHostVersion`, `apiVersion` (and `hostVersion` when reported by the host), and confirm there are no new plugin errors on the Overview page or via `POST /api/query/builtins/journals.errors`.
 - **Roll back**: move `plugins/mcp.lua.bak` back over `plugins/mcp.lua` (or upload the previous version and reload), or change the directive back to `plugin "zhang:mcp"`.
 
 #### 3. When can you upgrade `.lua` alone vs. Zhang core?

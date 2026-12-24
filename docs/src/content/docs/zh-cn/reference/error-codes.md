@@ -5,7 +5,7 @@ sidebar:
   order: 15
 ---
 
-张记账加载账本时，会把发现的问题报告为错误。账本仍会加载：网页界面的错误页面列出这些错误，以及引发每个错误的指令；`GET /api/errors` 和 [`#errors`](/zh-cn/reference/query-language/#错误表) 查询表也是如此。错误先按文件、再按在文件中的位置排列，错误页面以文件和指令的字节偏移表示每个错误所在的位置。每个错误都有一个错误码，下面列出每个错误码，以及错误页面在中文界面中为它显示的提示。错误可以带有元数据（meta），例如记账行的 `transaction_amount`；元数据中的数字与 API 的其他部分一样，以普通记法写出，保留全部数字和小数位（`-0.0000001`，而不是 `-1E-7`）。
+张记账加载账本时，会把发现的问题报告为错误。账本仍会加载：网页界面总览页面的错误列表会显示这些错误，以及引发每个错误的指令；[`journals.errors`](/zh-cn/reference/builtin-queries/#journalserrors) 内置查询和 [`#errors`](/zh-cn/reference/query-language/#错误表) 查询表也是如此。错误先按文件、再按在文件中的位置排列，错误列表以文件和指令的字节偏移表示每个错误所在的位置。每个错误都有一个错误码，下面列出每个错误码，以及网页界面在中文界面中为它显示的提示。错误可以带有元数据（meta），例如记账行的 `transaction_amount`；元数据中的数字与 API 的其他部分一样，以普通记法写出，保留全部数字和小数位（`-0.0000001`，而不是 `-1E-7`）。
 
 有些问题会让账本无法加载，它们没有错误码。见[账本无法加载的情况](#账本无法加载的情况)。
 
@@ -380,6 +380,7 @@ include "accounts/2024.zhang"
 记到关联了某个[预算](/zh-cn/reference/directives/budget/)的账户的记账行，在该预算的 `budget-close` 之后。已关闭的预算不再计入支出：只有日期的 `budget-close` 让预算在当天全天仍然有效，带时间的则在该时间关闭预算。
 
 ```zhang
+2024-01-01 open Assets:Cash
 2024-01-01 open Expenses:Food
   budget: Food
 2024-01-01 budget Food CNY
@@ -568,5 +569,5 @@ plugin "plugins/fx-rates.wasm"
 - 文件中的**语法错误**。消息会指出文件、行和列，例如 `failed to parse zhang file: unexpected input at line 4, column 3`。
 - **扩展名无法确定格式的主文件**，例如 `main.txt` 或 `main`。消息会指出主文件以及能确定格式的扩展名：`.zhang`，或者 Beancount 的 `.bean`、`.beancount` 和 `.bc`。
 - **不是 UTF-8 文本的文件**，例如以 Latin-1 或 GBK 保存的文件。消息会指出该文件以及第一个非 UTF-8 字节所在的行，例如 `the file data/2024.zhang is not UTF-8 text: line 3 holds a byte that is not UTF-8. Save the file with the UTF-8 encoding`。以字节顺序标记开头的文件仍是 UTF-8 文本。
-- [`default_rounding`](/zh-cn/reference/directives/options/#default_rounding) 或 [`directive_output_path`](/zh-cn/reference/directives/options/#directive_output_path) 选项的**无效值**，或者[商品](/zh-cn/reference/directives/commodity/#舍入)的 `rounding` 元数据的无效值。消息为 `option value is invalid`。
+- [`default_commodity_precision`](/zh-cn/reference/directives/options/#default_commodity_precision)、[`default_rounding`](/zh-cn/reference/directives/options/#default_rounding) 或 [`directive_output_path`](/zh-cn/reference/directives/options/#directive_output_path) 选项的**无效值**，或者[商品](/zh-cn/reference/directives/commodity/#舍入)的 `rounding` 元数据的无效值。消息为 `option value is invalid`。
 - 启用插件时，**插件**的模块缺失或无法加载，或者插件调用失败或运行超过 `timeout`。见[插件](/zh-cn/reference/directives/plugin/#加载与顺序)。分析器失败是例外：账本照常加载，并带有一个 [`PluginAnalysisFailed`](#pluginanalysisfailed) 错误。
