@@ -101,7 +101,7 @@ The MCP endpoint URL stays `POST /api/plugins/zhang-mcp/mcp` — clients do not 
 
 - **Local disk (`ZHANG_DATA_SOURCE=fs`)**: back up the old file (`cp plugins/mcp.lua plugins/mcp.lua.bak`), verify the new `SHA256SUMS`, and atomically replace `plugins/mcp.lua` using `mv` within the ledger directory (avoid symlinks pointing outside the ledger root). `zhang serve` watches the file and hot-reloads the script automatically without recompiling WebAssembly.
 - **Remote storage (`s3`/R2, WebDAV, GitHub)**: verify `SHA256SUMS` locally, then upload `plugins/mcp.lua` and call `POST /api/reload`, or write it via `PUT /api/files/cGx1Z2lucy9tY3AubHVh` (which reloads synchronously; if the new script fails validation, the server returns `409` and keeps serving the previous ledger).
-- **Verify**: call `GET /api/plugins/zhang-mcp` and check `version`, `minHostVersion`, `apiVersion` (and `hostVersion` when reported by the host), and confirm there are no new plugin errors on the Overview page or via `POST /api/query/builtins/journals.errors`.
+- **Verify**: call `GET /api/plugins/zhang-mcp` and check `version`, `minHostVersion`, `apiVersion` (and `hostVersion` when reported by the host), and confirm there are no new plugin errors on the Overview page or via `POST /api/query/builtins/journals.errors` with body `{"params":{"size":100,"offset":0}}`.
 - **Roll back**: move `plugins/mcp.lua.bak` back over `plugins/mcp.lua` (or upload the previous version and reload), or change the directive back to `plugin "zhang:mcp"`.
 
 #### 3. When can you upgrade `.lua` alone vs. Zhang core?

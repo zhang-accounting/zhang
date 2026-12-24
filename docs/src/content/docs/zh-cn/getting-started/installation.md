@@ -171,8 +171,10 @@ zhang plugin fetch [PATH] [-e <FILE>] [--source <SOURCE>] [--offline | --force]
 
 ## 其他命令
 
+- `zhang lsp` 通过 stdio 运行内置的 Language Server Protocol 语言服务器，支持 Visual Studio Code、Neovim、Helix 和 Zed，见 [LSP 与编辑器集成](/zh-cn/guides/lsp-and-editors/)以及[命令行参考中的 `zhang lsp`](/zh-cn/reference/cli/#zhang-lsp)。
 - `zhang update` 把二进制文件替换为适用于你的平台的最新发布版，见[升级](/zh-cn/deployment/upgrading/#预编译二进制文件)。
-- 没有单独检查账本的命令：要检查账本，请启动 `zhang serve` 并查看网页界面中的错误列表。
+- 全部子命令、参数、优先级规则与环境变量的完整速查表见[命令行参考](/zh-cn/reference/cli/)。
+- 没有单独检查账本的命令：要检查账本，请启动 `zhang serve` 并查看网页界面中的错误列表（或在连接了 `zhang lsp` 的编辑器中打开账本）。
 
 ## 下一步
 

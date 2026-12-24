@@ -26,18 +26,20 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
 
 打开[在线 Demo](https://zhang-demo.onrender.com/)，无需安装即可浏览一套虚构的只读账本：多币种交易、投资批次、预算、保存查询和示例收据。可以浏览、执行查询和导出 CSV；修改和上传无法保存。见[Demo 导览](/zh-cn/getting-started/introduction/#体验在线-demo)。
 
+**v0.3.4 新特性**：内置基于 WebAssembly 的[网页编辑器](/zh-cn/guides/web-editor/)、原生 `zhang lsp` 语言服务器与 [VS Code 扩展](/zh-cn/guides/lsp-and-editors/)，以及 `zhang-mcp` v0.5.0 交易编辑与删除能力——查看[更新日志](/zh-cn/whats-new/)或查阅[命令行参考](/zh-cn/reference/cli/)。
+
 <CardGrid>
 	<Card title="纯文本，归你所有" icon="document">
 		账本就是放在你自己掌控的文件夹里的文本文件：可以用任何编辑器修改，也可以放进 Git。张记账原样读取 Beancount 账本。从[你的第一个账本](/zh-cn/getting-started/first-ledger/)开始，或者[导入 Beancount 账本](/zh-cn/getting-started/from-beancount/)。
 	</Card>
 	<Card title="建在文件之上的网页界面" icon="laptop">
-		总览、流水、报表、资产负债、预算、货币、文档、查询，以及内置的浏览器 Wasm 编辑器，支持语法高亮、无损格式化、补全、悬停、大纲和跳转定义。[浏览网页界面](/zh-cn/getting-started/first-ledger/#网页界面导览)。
+		总览、流水、报表、资产负债、预算、货币、文档、查询，以及内置的[浏览器 Wasm 编辑器](/zh-cn/guides/web-editor/)，支持语法高亮、无损格式化、补全、悬停、大纲和跳转定义。[浏览网页界面](/zh-cn/getting-started/first-ledger/#网页界面导览)。
 	</Card>
 	<Card title="LSP 与编辑器集成" icon="pencil">
 		内置 `zhang lsp` 语言服务器与 Visual Studio Code 扩展，支持 `.zhang` 与 Beancount 账本，与浏览器编辑器共享诊断、格式化、补全、悬停、大纲和跳转定义。见[LSP 与编辑器集成](/zh-cn/guides/lsp-and-editors/)。
 	</Card>
 	<Card title="内置 MCP 服务器" icon="star">
-		通过内置的 `zhang-mcp` 插件连接支持 MCP 的 AI 助手，查询余额、支出、流水、BQL 和错误，并可在显式授权后经预览确认写入条目。见[MCP 服务器](/zh-cn/guides/mcp/)。
+		通过内置的 `zhang-mcp` 插件连接支持 MCP 的 AI 助手，查询余额、支出、流水、BQL 和错误，并支持按需开启的写入能力（新增和编辑交易均先经预览确认）。见[MCP 服务器](/zh-cn/guides/mcp/)。
 	</Card>
 	<Card title="批次与成本" icon="list-format">
 		按成本持有投资，并用 FIFO、LIFO 或 STRICT 记账方法卖出，金额都是精确的十进制数。见[批次与成本](/zh-cn/guides/lots-and-cost-basis/)。
@@ -55,6 +57,6 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
 		按需启用的 [Lua](/zh-cn/guides/lua-plugins/) 脚本和 WebAssembly 模块可以检查或转换账本、提供自定义页面和 API，且只拥有你授予的能力；支持用 `zhang plugin` 管理锁 SHA-256 的远程插件。见[插件](/zh-cn/guides/plugins/)和[编写插件](/zh-cn/developers/writing-plugins/)。
 	</Card>
 	<Card title="随处部署" icon="rocket">
-		提供 Docker 镜像以及 Linux 和 macOS 预编译二进制文件（另提供未经测试的 Windows 与 FreeBSD 构建）。账本可存放在[本地磁盘](/zh-cn/deployment/data-sources/local/)、[S3](/zh-cn/deployment/data-sources/s3/)、[WebDAV](/zh-cn/deployment/data-sources/webdav/) 或 [GitHub](/zh-cn/deployment/data-sources/github/)，并支持[密码或通行密钥](/zh-cn/deployment/authentication/)登录。
+		提供 Docker 镜像以及 Linux 和 macOS 预编译二进制文件（另提供未经测试的 Windows 与 FreeBSD 构建）。账本可存放在[本地磁盘](/zh-cn/deployment/data-sources/local/)、[S3](/zh-cn/deployment/data-sources/s3/)、[WebDAV](/zh-cn/deployment/data-sources/webdav/) 或 [GitHub](/zh-cn/deployment/data-sources/github/)，支持[密码或通行密钥](/zh-cn/deployment/authentication/)登录，全部命令行参数与环境变量见[命令行参考](/zh-cn/reference/cli/)。
 	</Card>
 </CardGrid>

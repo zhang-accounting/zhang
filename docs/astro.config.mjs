@@ -79,6 +79,7 @@ export default defineConfig({
       // groups, and the pages beside them are listed by slug. A new page in `deployment/` or
       // `reference/` (outside the nested directories) must be added here.
       sidebar: [
+        'whats-new',
         {
           label: 'Getting Started',
           translations: { 'zh-CN': '入门' },
@@ -113,6 +114,7 @@ export default defineConfig({
               translations: { 'zh-CN': '指令' },
               items: [{ autogenerate: { directory: 'reference/directives' } }],
             },
+            'reference/cli',
             'reference/query-language',
             'reference/builtin-queries',
             'reference/error-codes',

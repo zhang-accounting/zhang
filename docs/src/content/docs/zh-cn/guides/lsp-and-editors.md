@@ -2,12 +2,12 @@
 title: LSP 与编辑器集成
 description: "使用内置的 zhang lsp 语言服务器连接 Visual Studio Code、Neovim、Helix 和 Zed，获得语义高亮、无损格式化、补全、悬停与实时诊断。"
 sidebar:
-  order: 11
+  order: 12
 ---
 
 张记账内置了符合 Language Server Protocol（LSP）规范的语言服务器 `zhang lsp`，通过标准输入输出（`stdio`）通信，同时支持张记账（`.zhang`）与 Beancount（`.bean`、`.beancount`、`.bc`）账本。
 
-前台交互请求（语义高亮、无损格式化、补全、悬停、跳转到定义、文档大纲和折叠）直接基于与网页编辑器共享的 `zhang-syntax` 与 `zhang-lsp` 核心在内存缓冲区上即时响应；完整的多文件账本分析则在后台去抖线程中叠加未保存缓冲运行，既保证编辑低延迟，又能自动更新记账错误与符号快照。
+前台交互请求（语义高亮、无损格式化、补全、悬停、跳转到定义、文档大纲和折叠）直接基于与[网页编辑器](/zh-cn/guides/web-editor/)共享的 `zhang-syntax` 与 `zhang-lsp` 核心在内存缓冲区上即时响应；完整的多文件账本分析则在后台去抖线程中叠加未保存缓冲运行，既保证编辑低延迟，又能自动更新记账错误与符号快照。
 
 ## 支持的能力
 

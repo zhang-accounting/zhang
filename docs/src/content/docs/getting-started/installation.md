@@ -174,8 +174,10 @@ Both subcommands honor `ZHANG_PLUGIN_CACHE_DIR` and `ZHANG_PLUGIN_REMOTE_HOSTS`.
 
 ## Other commands
 
+- `zhang lsp` runs the built-in Language Server Protocol server over stdio for Visual Studio Code, Neovim, Helix, and Zed, see [LSP and Editors](/guides/lsp-and-editors/) and [`zhang lsp` in the CLI Reference](/reference/cli/#zhang-lsp).
 - `zhang update` replaces the binary with the latest release for your platform, see [Upgrading](/deployment/upgrading/#release-binaries).
-- There is no separate command to check a ledger: start `zhang serve` and look at the error list in the web UI.
+- For every subcommand, flag, precedence rule, and environment variable in one place, see the [CLI Reference](/reference/cli/).
+- There is no separate command to check a ledger: start `zhang serve` and look at the error list in the web UI (or open the ledger in an editor connected to `zhang lsp`).
 
 ## Next steps
 

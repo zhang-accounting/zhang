@@ -34,8 +34,8 @@ When a result has at least one row and starts with a `date` or `str` label colum
 | `date` + 1 value column | A line chart, with one point per date in ascending order. |
 | `str` (every label looks like an account name) + 1 value column | A treemap of the account hierarchy. |
 | any other `str` + 1 value column | A bar chart, with one bar per label in result order. At most 50 bars are drawn. |
-| `date` + 2 or more value columns (such as `PIVOT BY`) | A multi-series line chart, one series per value column. |
-| `str` + 2 or more value columns (such as `PIVOT BY`) | A grouped bar chart, one series per value column. |
+| `date` + 2 or more value columns (such as `PIVOT BY`) | A multi-series line chart, one series per value column (up to 5 series; additional value columns are shown in the table only). |
+| `str` + 2 or more value columns (such as `PIVOT BY`) | A grouped bar chart, one series per value column (up to 5 series; additional value columns are shown in the table only). |
 
 - A label looks like an account name when it is made of `:`-separated parts without spaces. At least one label must contain a `:`, and empty or `NULL` labels are ignored.
 - Positions and inventories are plotted by their units, without their costs. A chart shows one currency at a time. When the result holds several currencies, a **Currency** picker chooses the one to plot. It starts with the ledger's operating currency (the `operating_currency` option) if the result has it, and otherwise with the currency that appears in the most rows.
