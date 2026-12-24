@@ -60,7 +60,7 @@ zhang serve [OPTIONS] <PATH>
 
 ### Lifecycle and exit codes
 
-- **Startup failures** (unparseable main file, port already in use, missing required storage env vars, or invalid plugin policy) print an error message to `stderr` and exit with code `1`. Accounting errors inside a valid ledger (such as unbalanced transactions) do not stop the server; they appear in the error list of the web UI.
+- **Startup failures** (unparsable main file, port already in use, missing required storage env vars, or invalid plugin policy) print an error message to `stderr` and exit with code `1`. Accounting errors inside a valid ledger (such as unbalanced transactions) do not stop the server; they appear in the error list of the web UI.
 - **Graceful shutdown**: on Unix, `SIGINT` (Ctrl+C) and `SIGTERM` (sent by Docker, Kubernetes, and systemd) stop accepting new connections and let in-flight requests finish. Sending a second signal exits immediately (`130` for `SIGINT`, `143` for `SIGTERM`).
 
 ---
