@@ -63,7 +63,8 @@ To upgrade `zhang-mcp` independently (without rebuilding or restarting Zhang) or
    - **Remote storage (`s3`/R2, WebDAV, GitHub)**: upload `plugins/mcp.lua` and call `POST /api/reload`, or save it
      through `PUT /api/files/...` (which reloads synchronously).
    - **Verify & roll back**: check `GET /api/plugins/zhang-mcp` for `version`, `minHostVersion`, `apiVersion` (and
-     `hostVersion` when reported by the host) and confirm `/api/errors` reports no plugin errors. To roll back, restore
+     `hostVersion` when reported by the host) and confirm there are no new plugin errors on the Overview page or via
+     `POST /api/query/builtins/journals.errors`. To roll back, restore
      the previous `plugins/mcp.lua` or switch the directive back to `plugin "zhang:mcp"`.
 
 ### Compatibility Boundary

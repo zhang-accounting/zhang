@@ -12,7 +12,7 @@ sidebar:
 镜像是 Docker Hub 上的 [`kilerd/zhang`](https://hub.docker.com/r/kilerd/zhang/tags)，支持 `linux/amd64` 和 `linux/arm64`：
 
 - `kilerd/zhang:latest`：最新发布版。
-- `kilerd/zhang:<version>`，例如 `kilerd/zhang:0.2.0`：指定的发布版。
+- `kilerd/zhang:<version>`，例如 `kilerd/zhang:0.3.4`：指定的发布版。
 
 镜像运行的是 `zhang serve /data --port 8000`。把存放账本的文件夹挂载到 `/data`，并发布 8000 端口：
 
@@ -88,7 +88,7 @@ Windows（x86-64）和 FreeBSD（x86-64）的二进制文件与其他平台的�
 
 ## 从源码构建
 
-你需要稳定版 Rust 工具链（含 `wasm32-unknown-unknown` target）、[wasm-pack](https://rustwasm.github.io/wasm-pack/)（用于构建网页编辑器的 WebAssembly 模块）、用于构建网页界面的 Node.js 和 [pnpm](https://pnpm.io/) 9，以及 C 编译器、`make` 和 `perl`（OpenSSL 需要从源码编译）。
+你需要稳定版 Rust 工具链（含 `wasm32-unknown-unknown` target）、[wasm-pack](https://drager.github.io/wasm-pack/)（用于构建网页编辑器的 WebAssembly 模块）、用于构建网页界面的 Node.js 和 [pnpm](https://pnpm.io/) 9，以及 C 编译器、`make` 和 `perl`（OpenSSL 需要从源码编译）。
 
 ```shell
 git clone https://github.com/zhang-accounting/zhang.git
@@ -162,7 +162,7 @@ zhang plugin fetch [PATH] [-e <FILE>] [--source <SOURCE>] [--offline | --force]
 | `<PATH>` | | 可选 | 账本目录（`s3`、`web-dav`、`github` 数据源会使用各自的根目录配置；向远端存储写入时传 `.` 即可）。`install` 省略 `<PATH>` 时只向 stdout 输出指令片段，不修改任何账本。 |
 | `-e`, `--endpoint <FILE>` | | `main.zhang` | 入口账本文件，相对于 `<PATH>`。 |
 | `--source <SOURCE>` | `ZHANG_DATA_SOURCE` | `fs` | 数据源类型：`fs`、`s3`、`web-dav` 或 `github`，与 `zhang serve` 共用 `ZHANG_S3_*`、`ZHANG_WEBDAV_*` 和 `ZHANG_GITHUB_*` 环境变量。 |
-| `--sha256 <HEX>` | | 无 | （仅 `install`）期望的 64 位十六进制 SHA-256 摘要；不匹配时直接报错，不写缓存也不改账本。 |
+| `--sha256 <HEX>` | | 无 | （仅 `install`）期望的 64 位十六进制 SHA-256 摘要（可带可选的 `sha256:` 前缀）；不匹配时直接报错，不写缓存也不改账本。 |
 | `--checksums <HTTPS-URL>` | | 无 | （仅 `install`）标准 `SHA256SUMS` 文件的 HTTPS URL，复用同一套防 SSRF 与 `ZHANG_PLUGIN_REMOTE_HOSTS` 策略下载并按文件名核验。 |
 | `--offline` | | 关闭 | （仅 `fetch`）不联网下载远程插件（远端存储数据源仍需读取账本文件），严格核验账本声明的全部远程插件均已在本地缓存且哈希完整，任意缺失或损坏返回非零退出码。 |
 | `--force` | | 关闭 | （仅 `fetch`）强制重新安全下载并按账本锁定的 `sha256` 校验后原子覆盖缓存（用于修复损坏缓存）。 |

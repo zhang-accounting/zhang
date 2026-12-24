@@ -50,7 +50,7 @@ zhang serve .
 
 - Zhang does not watch the server. When the files change outside Zhang, for example through a sync client, use the reload button of the web UI, or restart Zhang. What you record in the web UI is written to the server and reloaded right away.
 - The web UI writes new entries, uploaded documents and passkeys to the server, in the same places as on the [local file system](/deployment/data-sources/local/#layout).
-- Plugin modules and the documents the web UI has opened are cached in the `.cache` folder of the working directory, on the machine that runs Zhang, see [The `.cache` folder](/deployment/data-sources/local/#the-cache-folder).
+- Documents the web UI has opened are cached in `.cache/documents/` in the working directory on the machine that runs Zhang (plugin modules are read from storage on every load and are no longer cached in `.cache`), see [The `.cache` folder](/deployment/data-sources/local/#the-cache-folder).
 
 ## Troubleshooting
 

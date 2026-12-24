@@ -9,10 +9,6 @@ Zhang can answer ad-hoc questions about your ledger with a small query language.
 
 Queries run directly against the ledger that Zhang has already loaded into memory. They are read-only, and all arithmetic uses exact decimals, so amounts never pass through floating point.
 
-:::caution[Early version]
-This page covers the query language as of Phase 3 of [#434](https://github.com/zhang-accounting/zhang/issues/434): `SELECT`, `BALANCES` and `JOURNAL` over the `postings` table, the [other tables](#other-tables) and the [Zhang-specific tables](#zhang-specific-tables), the accounting-period clauses `OPEN ON`, `CLOSE` and `CLEAR`, saved queries and CSV export. [Differences from BQL and beanquery](#differences-from-bql-and-beanquery) lists what is not available yet.
-:::
-
 ## Running a query
 
 ### In the web UI
@@ -20,8 +16,8 @@ This page covers the query language as of Phase 3 of [#434](https://github.com/z
 Open the **Query** page (**查询** in the Chinese interface) at `/explore`.
 
 - Type a query in the editor. It runs only when you click the run button or press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> (<kbd>Cmd</kbd>+<kbd>Enter</kbd> on macOS), never while you are typing.
-- Results are shown as a table, and each cell is rendered according to its [type](#types). An inventory cell shows one position per line.
-- A result with two columns, a label and a number or amount, is also drawn as a chart above the table. See [Charts](#charts).
+- Results are shown as a table, and each cell is rendered according to its [type](#types). An inventory cell shows one position per line. Large results render the first 1,000 rows with a notice and a button to show all rows.
+- A result with a label column followed by one or more numeric or amount columns can also be viewed as a chart with the **Table** and **Chart** tabs. See [Charts](#charts).
 - If the query has an error, the editor highlights the line and column where it was found.
 - The **Examples** menu puts a ready-made query in the editor and runs it. Among them are an income statement, the balances at the end of a year and the journal of an account.
 - The **Saved** menu lists the queries saved in your ledger. See [Saved queries](#saved-queries).
@@ -31,20 +27,22 @@ Open the **Query** page (**查询** in the Chinese interface) at `/explore`.
 
 #### Charts
 
-When a result has exactly two columns and at least one row, and its second column holds numbers or amounts (`int`, `decimal`, `amount`, `position` or `inventory`), the Explore page draws it as a chart. The first column decides the kind of chart:
+When a result has at least one row and starts with a `date` or `str` label column followed by one or more value columns (`int`, `decimal`, `amount`, `position` or `inventory`), the Query page offers a **Chart** view alongside **Table**. The columns decide the kind of chart:
 
-| First column | Chart |
-|--------------|-------|
-| `date` | A line chart, with one point per date in ascending order. |
-| `str`, where every label looks like an account name | A treemap of the account hierarchy. |
-| any other `str` | A bar chart, with one bar per label in result order. At most 50 bars are drawn. |
+| Columns | Chart |
+|---------|-------|
+| `date` + 1 value column | A line chart, with one point per date in ascending order. |
+| `str` (every label looks like an account name) + 1 value column | A treemap of the account hierarchy. |
+| any other `str` + 1 value column | A bar chart, with one bar per label in result order. At most 50 bars are drawn. |
+| `date` + 2 or more value columns (such as `PIVOT BY`) | A multi-series line chart, one series per value column. |
+| `str` + 2 or more value columns (such as `PIVOT BY`) | A grouped bar chart, one series per value column. |
 
 - A label looks like an account name when it is made of `:`-separated parts without spaces. At least one label must contain a `:`, and empty or `NULL` labels are ignored.
 - Positions and inventories are plotted by their units, without their costs. A chart shows one currency at a time. When the result holds several currencies, a **Currency** picker chooses the one to plot. It starts with the ledger's operating currency (the `operating_currency` option) if the result has it, and otherwise with the currency that appears in the most rows.
-- Rows with the same label are added together, and rows whose value is `NULL` are skipped. In a line chart, a date where a series has no value in the chosen currency (a `NULL` cell, or a value in another currency only) is a gap in that series' line, not a zero.
+- Rows with the same label are added together, except for a running balance column (`balance`, or a function of it such as `cost(balance)`), where the last row for that label is kept. Rows whose value is `NULL` are skipped. In a line chart, a date where a series has no value in the chosen currency (a `NULL` cell, or a value in another currency only) is a gap in that series' line, not a zero.
 - In a treemap, accounts are nested by their parts, and a top level shared by every account, such as `Expenses`, is skipped. The area of a cell is the absolute value, and its colour shows whether the value is positive or negative.
 - Values are added exactly, and are only converted to floating point to be drawn.
-- The **Chart** switch hides or shows the chart. The browser remembers the setting.
+- The **Table** and **Chart** tabs switch between the table and chart views. The browser remembers the choice.
 
 This query draws a treemap of a year's expenses:
 
@@ -139,7 +137,7 @@ count       = integer | parameter
 8. `OFFSET` skips the first rows, and `LIMIT` keeps the next ones and drops the rest.
 9. `PIVOT BY` turns the remaining rows into a table with one column per value of a target.
 
-Before any posting is read, Zhang checks the query and simplifies it. Parts that involve only constants, such as `'^Expenses:' + 'Food'`, are computed once at that point. Functions that depend on the ledger or on the current date (`today`, `convert`, `value`, `getprice`, the [directive functions](#account-and-commodity-directives) and the metadata functions) are not. As a result, an invalid regular expression in a constant pattern is reported immediately, with its position, even if no posting would ever be matched against it.
+Before any posting is read, Zhang checks the query and simplifies it. Parts that involve only constants, such as `'^Expenses:' + 'Food'`, are computed once at that point. Functions that depend on the ledger or on the current date and time (`today`, `now`, `convert`, `value`, `getprice`, the [directive functions](#account-and-commodity-directives) and the metadata functions) are not. As a result, an invalid regular expression in a constant pattern is reported immediately, with its position, even if no posting would ever be matched against it.
 
 Zhang books the postings of a ledger once, for the first query that reads them, and keeps them, together with the ledger's prices, until the ledger is reloaded. A query without [period clauses](#accounting-periods) whose `FROM` or `WHERE` can only hold for some accounts reads only the postings of those accounts: `account = 'Assets:Bank'`, `account = :account`, `account IN ('Assets:Bank', 'Assets:Cash')`, `account IN :accounts` and [`under(account, 'Assets:Bank')`](#account-functions) (the account and its sub-accounts, also with a parameter), alone, combined with `OR`, or as one of the conditions joined by `AND`. This only makes such queries faster: the results, including the [running balance](#the-running-balance), are the same.
 
@@ -735,7 +733,7 @@ ORDER BY currency
 
 - **Columns are per table.** A table has only the columns listed for it, and none of the `postings` columns. `year`, `month` and `day` exist on `postings`, `#entries` and the tables of one kind of directive (`#prices`, `#balances`, `#notes`, `#events` and `#commodities`); elsewhere use [`year(date)`](#date-functions) and the other date functions. All functions, aggregates, `GROUP BY`, `HAVING`, `ORDER BY`, `PIVOT BY`, `DISTINCT` and `LIMIT` work on every table.
 - **Row order.** Without `ORDER BY`, rows come in ledger order, the [processing order](#processing-order) that `seq` numbers: by date, then by time in a zhang ledger, as beancount orders a day in a beancount ledger.
-- **Metadata.** Every directive table has a `meta` column, the directive's metadata as text: `key: "value"` pairs sorted by key and separated by `, `, or `''` without metadata. `#entries`, `#transactions`, `#prices`, `#balances`, `#notes`, `#events` and `#commodities` also have `metas`, the same metadata as [structured pairs](#structured-metadata). `meta(key)`, `entry_meta(key)` and `any_meta(key)` read one key of the row's directive (in `#accounts`, of its `open` directive), and `meta_values(key)` and `entry_meta_values(key)` every value of it.
+- **Metadata.** Every directive table except `#accounts` has a `meta` column, the directive's metadata as text: `key: "value"` pairs sorted by key and separated by `, `, or `''` without metadata (`#accounts` exposes `open.meta` and `close.meta` instead). `#entries`, `#transactions`, `#prices`, `#balances`, `#notes`, `#events` and `#commodities` also have `metas`, the same metadata as [structured pairs](#structured-metadata). `meta(key)`, `entry_meta(key)` and `any_meta(key)` read one key of the row's directive (in `#accounts`, of its `open` directive), and `meta_values(key)` and `entry_meta_values(key)` every value of it.
 - **Balance assertions are not transactions.** An assertion books nothing; it is a `balance` entry in `#entries` and a row of `#balances`. Transactions that Zhang rejected while loading the ledger are not rows either. The padding transactions of `pad` and `balance ... with pad` (flag `P`) are transactions, as in beancount.
 - **Zhang extensions.** Some tables have columns that beanquery does not have, marked *Zhang extension* below: `seq`, `time`, `timestamp`, `metas` and `version` on `#entries`; `id`, `seq`, `time`, `timestamp`, `balanced`, `errors`, `metas` and `version` on `#transactions`; `actual`, `passed` and `pad` on `#balances`; the [columns of `#entries`](#columns-of-every-directive) that `#prices`, `#balances`, `#notes`, `#events` and `#commodities` share, other than `date` and `meta`; `source`, `path`, `transaction_id`, `seq`, `time` and `timestamp` on `#documents`; and `open.time` on `#accounts`. They come after beanquery's columns and are not part of `SELECT *`, so `SELECT *` gives the same columns as in beanquery. The [postings table](#columns) has extensions of its own, and `#budgets`, `#budget_definitions`, `#budget_events` and `#errors` are Zhang's own tables.
 
@@ -1005,29 +1003,29 @@ GROUP BY name
 
 ### Errors
 
-`#errors` has one row per ledger error: the problems the errors page of the web UI lists and `GET /api/errors` returns.
+`#errors` has one row per ledger error: the problems the Overview page's error list and the [`journals.errors`](/reference/builtin-queries/#journalserrors) built-in query show.
 
-- `kind` is the error code, such as `UnbalancedTransaction`. [Error Codes](/reference/error-codes/) explains each code and how to fix it. `message` is the sentence the errors page shows for it.
+- `kind` is the error code, such as `UnbalancedTransaction`. [Error Codes](/reference/error-codes/) explains each code and how to fix it. `message` is the sentence the error list shows for it.
 - `file` is the file of the directive that caused the error, relative to the ledger's directory, as in the web UI's file list. `source` is the text of that directive. `line` and `column` are where the directive starts, 1-based; the column counts characters. Both are `NULL` for a directive that was not read from a file, such as one a plugin made up.
 - `date` is the date of the directive, or `NULL` for an undated one such as an `option`. `account` is the account the error is about, for errors that name one, such as `AccountDoesNotExist`, `AccountClosed` and `AccountBalanceCheckError`.
 - `meta(key)` reads the other details Zhang records about an error, and `metas` lists them all. For an error in a transaction, `meta('txn_id')` is the transaction's `id` in the postings table. Undefined budgets referenced by a posting have `meta('budget_name')`.
-- `id` is the id of the error in `GET /api/errors`, and `span_start` and `span_end` are where the directive that caused it starts and ends in its file, as byte offsets. No two errors share an id, two errors of one directive included, and an error keeps its id from one load of the same files to the next. An error in a transaction names it in `meta('txn_id')`.
+- `id` is the stable identifier of the error, and `span_start` and `span_end` are where the directive that caused it starts and ends in its file, as byte offsets. No two errors share an id, two errors of one directive included, and an error keeps its id from one load of the same files to the next. An error in a transaction names it in `meta('txn_id')`.
 - Rows are ordered by file, then by position in the file. `SELECT *` is short for `SELECT file, date, kind, account, message`.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `kind` | `str` | Error code, such as `UnbalancedTransaction`. It is the `error_type` of `GET /api/errors`. |
-| `message` | `str` | What the errors page says about the error. |
+| `kind` | `str` | Error code, such as `UnbalancedTransaction`. |
+| `message` | `str` | What the error list says about the error. |
 | `file` | `str` | File of the directive that caused the error, relative to the ledger's directory, or its full path if it is outside the directory. |
 | `line` | `int` | Line in its file where the directive that caused the error starts, 1-based, or `NULL` if unknown. |
 | `column` | `int` | Column in its line where the directive starts, 1-based and counting characters, or `NULL` if unknown. |
 | `date` | `date` | Date of the directive, or `NULL` for an undated directive. |
 | `account` | `str` | Account the error is about, or `NULL` if the error does not name one. |
 | `source` | `str` | Text of the directive that caused the error. |
-| `id` | `str` | Id of the error, the `id` of `GET /api/errors`. |
+| `id` | `str` | Unique, stable id of the error. |
 | `span_start` | `int` | Byte offset in its file where the directive that caused the error starts, or `NULL` if unknown. |
 | `span_end` | `int` | Byte offset in its file where the directive that caused the error ends, or `NULL` if unknown. |
-| `metas` | `metas` | The details Zhang records about the error, such as `txn_id` and `account_name`, as [structured pairs](#structured-metadata) sorted by key: the `metas` of `GET /api/errors`. |
+| `metas` | `metas` | The details Zhang records about the error, such as `txn_id` and `account_name`, as [structured pairs](#structured-metadata) sorted by key. |
 
 How many errors of each kind there are:
 
@@ -1295,9 +1293,18 @@ Zhang extensions that pick one of two values of the same type. The arguments can
 
 | Signature | Description | Example |
 |-----------|-------------|---------|
-| `least(T, T) -> T` | The smaller of the two values, the first one when they are equal. | `least(date_add(date, 6), 2024-12-31)` |
-| `greatest(T, T) -> T` | The larger of the two values, the first one when they are equal. | `greatest(date, 2024-01-01)` |
+| `least(bool, bool) -> bool` | The smaller of two booleans (`FALSE < TRUE`). | `least(balanced, TRUE)` |
+| `least(int, int) -> int` | The smaller of two integers. | `least(year, 2024)` |
+| `least(decimal, decimal) -> decimal` | The smaller of two numbers (`int` and `decimal` compare as numbers). | `least(number, 100.00)` |
+| `least(str, str) -> str` | The smaller of two strings. | `least(payee, 'M')` |
+| `least(date, date) -> date` | The earlier of two dates. | `least(date_add(date, 6), 2024-12-31)` |
+| `greatest(bool, bool) -> bool` | The larger of two booleans (`FALSE < TRUE`). | `greatest(balanced, FALSE)` |
+| `greatest(int, int) -> int` | The larger of two integers. | `greatest(year, 2020)` |
+| `greatest(decimal, decimal) -> decimal` | The larger of two numbers (`int` and `decimal` compare as numbers). | `greatest(number, 0.00)` |
+| `greatest(str, str) -> str` | The larger of two strings. | `greatest(payee, 'A')` |
+| `greatest(date, date) -> date` | The later of two dates. | `greatest(date, 2024-01-01)` |
 
+- When the two values are equal, both functions return the first one.
 - As every other function, they are `NULL` when an argument is `NULL`. PostgreSQL's `LEAST` and `GREATEST` skip `NULL` arguments instead.
 - They take exactly two arguments. Nest them for more: `least(a, least(b, c))`.
 - beanquery has neither.
@@ -1492,15 +1499,17 @@ Text is written as it is, without any protection against formulas, as in beanque
         "columns": [{ "name": "date", "type": "date", "description": "Date of the transaction.", "provided_by": null }],
         "provided_by": null
       }
-    ]
+    ],
+    "keywords": ["select", "distinct", "from", "where"]
   }
 }
 ```
 
-- `columns` has one entry per column, 34 in all, in the order of the [column table](#columns).
-- `tables` has one entry per table, `postings` first, then the [other tables](#other-tables) in the order listed there, then `budgets`, `budget_events` and `errors`. `name` has no `#`. The `postings` entry has the same columns as `columns`, and the attributes of a structured column are listed as columns named like `open.date`.
+- `columns` has one entry per column, 36 in all, in the order of the [column table](#columns).
+- `tables` has one entry per table, `postings` first, then the [other tables](#other-tables) in the order listed there, then `budgets`, `budget_events`, `budget_definitions` (plus any analyzer tables) and `errors`. `name` has no `#`. The `postings` entry has the same columns as `columns`, and the attributes of a structured column are listed as columns named like `open.date`.
 - `provided_by` names the provider of a table or column that is not zhang's core, such as `zhang:budget` for the budget tables and the `budgets` column of `postings`; it is `null` for the core's. The schema is that of the served ledger: the tables and columns a query on it can use.
-- `functions` has one entry per overload, 100 in all: first the aggregate functions, then the scalar functions, including `account_sortkey` and `maxwidth`. `signature` uses the same form as the tables on this page, and `aggregate` is `true` for the [aggregate functions](#aggregate-functions) and `false` for all others.
+- `functions` has one entry per overload, 109 in all: first the aggregate functions, then the scalar functions, including `account_sortkey` and `maxwidth`. `signature` uses the same form as the tables on this page, and `aggregate` is `true` for the [aggregate functions](#aggregate-functions) and `false` for all others.
+- `keywords` lists every word the parser recognizes as a keyword, in lowercase.
 
 ## Examples
 

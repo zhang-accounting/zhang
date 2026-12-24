@@ -43,7 +43,7 @@ docker run --name zhang -d -p 8000:8000 \
 - Every file the web UI writes is committed separately, with a message such as `Write data/2024/02.zhang at … via opendal`. Recording a transaction in a month that has no file yet writes two files, and so makes two commits: the new month file and the `include` added to the main file.
 - Zhang does not watch the repository. After you push changes from elsewhere, use the reload button of the web UI, or restart Zhang. Pull before you edit a local clone, as the web UI may have committed in the meantime.
 - The web UI writes new entries, uploaded documents and passkeys to the repository, in the same places as on the [local file system](/deployment/data-sources/local/#layout).
-- Plugin modules and the documents the web UI has opened are cached in the `.cache` folder of the working directory, on the machine that runs Zhang, see [The `.cache` folder](/deployment/data-sources/local/#the-cache-folder).
+- Documents the web UI has opened are cached in `.cache/documents/` in the working directory on the machine that runs Zhang (plugin modules are read from storage on every load and are no longer cached in `.cache`), see [The `.cache` folder](/deployment/data-sources/local/#the-cache-folder).
 
 ## Troubleshooting
 

@@ -70,7 +70,7 @@ plugin "zhang:mcp"
 模块写成 `https://` URL 时，张记账会通过 HTTPS 下载 `.lua` 脚本（最大 1 MiB、UTF-8）或 `.wasm` 模块（最大 16 MiB），校验其 SHA-256 摘要，并持久化缓存到本地磁盘：
 
 ```zhang
-plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"
+plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/zhang-mcp-0.5.0.lua"
   sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   timeout: "20s"
 ```

@@ -89,8 +89,8 @@ up.
   precision and rounding of [`default_commodity_precision`](/reference/directives/options/#default_commodity_precision)
   and [`default_rounding`](/reference/directives/options/#default_rounding). A `commodity` directive for it replaces
   that definition, for example to give it a prefix.
-- A second `commodity` directive for the same name replaces the first one entirely: metadata it leaves out goes back
-  to the default.
+- A second `commodity` directive for the same name replaces the first one: metadata it leaves out goes back to the
+  default, except `group`, which keeps the previous directive's value when omitted.
 - The commodities page of the web UI lists every commodity by group, with the total held in `Assets` and
   `Liabilities` accounts and its latest price in the operating currency.
 

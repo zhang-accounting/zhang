@@ -1125,6 +1125,71 @@ impl SavedQueryEntity {
     }
 }
 
+#[derive(Serialize, Schematic)]
+pub struct AuthMethodsEntity {
+    /// username and password, `ZHANG_AUTH`
+    pub password: bool,
+    /// passkeys, `ZHANG_PASSKEY`
+    pub passkey: bool,
+}
+
+#[derive(Serialize, Schematic)]
+pub struct AuthStatusEntity {
+    /// whether any authentication method is enabled
+    pub enabled: bool,
+    /// whether the caller can use the API (always true when authentication is disabled)
+    pub authenticated: bool,
+    pub methods: AuthMethodsEntity,
+    /// whether at least one passkey is registered
+    pub passkey_registered: bool,
+    /// who the caller is signed in as
+    pub user: Option<String>,
+    /// title of ledger
+    pub title: Option<String>,
+    /// whether the server supports the login handoff of the mobile app (`POST /api/auth/app/code` and
+    /// `POST /api/auth/app/exchange`)
+    pub app_login: bool,
+    /// whether the app login handoff supports PKCE (RFC 7636, `S256`) and `state`: the login page passes
+    /// `code_challenge`, `code_challenge_method` and `state` on to `POST /api/auth/app/code`, the redirect
+    /// echoes `state`, and `POST /api/auth/app/exchange` checks `code_verifier`
+    pub app_login_pkce: bool,
+    /// the url schemes the app login handoff may return to: `zhang-app` and those of `ZHANG_APP_RETURN_SCHEMES`
+    pub app_return_schemes: Vec<String>,
+}
+
+#[derive(Serialize, Schematic)]
+pub struct AppCodeEntity {
+    /// the one-time code, valid for 60 seconds
+    pub code: String,
+    /// the app url with the code appended to its query
+    pub redirect: String,
+}
+
+#[derive(Serialize, Schematic)]
+pub struct AppTokenEntity {
+    /// the session token, to send as `Authorization: Bearer <token>`
+    pub token: String,
+    /// when the session ends
+    pub expires_at: DateTime<Utc>,
+    /// who the session belongs to
+    pub user: String,
+}
+
+#[derive(Serialize, Schematic)]
+pub struct PasskeyChallengeEntity {
+    /// identifies the ceremony when finishing it
+    pub state_id: String,
+    /// the options to pass to `navigator.credentials.create` / `navigator.credentials.get`
+    pub options: serde_json::Value,
+}
+
+#[derive(Serialize, Schematic)]
+pub struct PasskeyEntity {
+    pub id: String,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+}
+
 #[cfg(test)]
 mod query_test {
     use std::str::FromStr;
@@ -1218,69 +1283,4 @@ mod query_test {
             })
         );
     }
-}
-
-#[derive(Serialize, Schematic)]
-pub struct AuthMethodsEntity {
-    /// username and password, `ZHANG_AUTH`
-    pub password: bool,
-    /// passkeys, `ZHANG_PASSKEY`
-    pub passkey: bool,
-}
-
-#[derive(Serialize, Schematic)]
-pub struct AuthStatusEntity {
-    /// whether any authentication method is enabled
-    pub enabled: bool,
-    /// whether the caller can use the API (always true when authentication is disabled)
-    pub authenticated: bool,
-    pub methods: AuthMethodsEntity,
-    /// whether at least one passkey is registered
-    pub passkey_registered: bool,
-    /// who the caller is signed in as
-    pub user: Option<String>,
-    /// title of ledger
-    pub title: Option<String>,
-    /// whether the server supports the login handoff of the mobile app (`POST /api/auth/app/code` and
-    /// `POST /api/auth/app/exchange`)
-    pub app_login: bool,
-    /// whether the app login handoff supports PKCE (RFC 7636, `S256`) and `state`: the login page passes
-    /// `code_challenge`, `code_challenge_method` and `state` on to `POST /api/auth/app/code`, the redirect
-    /// echoes `state`, and `POST /api/auth/app/exchange` checks `code_verifier`
-    pub app_login_pkce: bool,
-    /// the url schemes the app login handoff may return to: `zhang-app` and those of `ZHANG_APP_RETURN_SCHEMES`
-    pub app_return_schemes: Vec<String>,
-}
-
-#[derive(Serialize, Schematic)]
-pub struct AppCodeEntity {
-    /// the one-time code, valid for 60 seconds
-    pub code: String,
-    /// the app url with the code appended to its query
-    pub redirect: String,
-}
-
-#[derive(Serialize, Schematic)]
-pub struct AppTokenEntity {
-    /// the session token, to send as `Authorization: Bearer <token>`
-    pub token: String,
-    /// when the session ends
-    pub expires_at: DateTime<Utc>,
-    /// who the session belongs to
-    pub user: String,
-}
-
-#[derive(Serialize, Schematic)]
-pub struct PasskeyChallengeEntity {
-    /// identifies the ceremony when finishing it
-    pub state_id: String,
-    /// the options to pass to `navigator.credentials.create` / `navigator.credentials.get`
-    pub options: serde_json::Value,
-}
-
-#[derive(Serialize, Schematic)]
-pub struct PasskeyEntity {
-    pub id: String,
-    pub name: String,
-    pub created_at: DateTime<Utc>,
 }

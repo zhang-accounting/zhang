@@ -33,7 +33,13 @@ CSV; changes and uploads cannot be saved. See the [demo tour](/getting-started/i
 		Your books are text files in a folder you control: edit them in any editor and keep them in Git. Zhang reads beancount ledgers as they are. Start with [your first ledger](/getting-started/first-ledger/) or [bring a beancount ledger](/getting-started/from-beancount/).
 	</Card>
 	<Card title="A web UI on your files" icon="laptop">
-		Overview, journals, reports, balance sheet, budgets, commodities, documents and queries. What you record in the browser is written back to your files. [Take the tour](/getting-started/first-ledger/#a-tour-of-the-web-ui).
+		Overview, journals, reports, balance sheet, budgets, commodities, documents, queries and an in-browser Wasm editor with syntax highlighting, lossless formatting, completion, hover, outline and go-to-definition. [Take the tour](/getting-started/first-ledger/#a-tour-of-the-web-ui).
+	</Card>
+	<Card title="LSP & editor tooling" icon="pencil">
+		Built-in `zhang lsp` language server and a Visual Studio Code extension for `.zhang` and beancount files, sharing the same diagnostics, formatting, completion, hover, outline and go-to-definition as the browser editor. See [LSP and editors](/guides/lsp-and-editors/).
+	</Card>
+	<Card title="Built-in MCP server" icon="star">
+		Connect MCP-compatible AI assistants to read balances, spending, journals, BQL queries and errors through the bundled `zhang-mcp` plugin, with opt-in, preview-checked writes. See [MCP server](/guides/mcp/).
 	</Card>
 	<Card title="Lots and cost basis" icon="list-format">
 		Hold investments at cost and sell them with FIFO, LIFO or STRICT booking, with exact decimal amounts. See [lots and cost basis](/guides/lots-and-cost-basis/).
@@ -45,12 +51,12 @@ CSV; changes and uploads cannot be saved. See the [demo tour](/getting-started/i
 		Attach receipts and statements to accounts and transactions, from your files or by uploading them in the web UI. See [documents](/guides/documents/).
 	</Card>
 	<Card title="Queries" icon="magnifier">
-		A BQL-compatible query language with `SELECT`, `BALANCES` and `JOURNAL`, in the web UI and over the API, with CSV export. See [querying](/guides/querying/).
+		A BQL-compatible query language with `SELECT`, `BALANCES` and `JOURNAL`, charts and CSV export in the web UI, plus an HTTP API and [built-in queries](/reference/builtin-queries/). See [querying](/guides/querying/).
 	</Card>
-	<Card title="Plugins" icon="puzzle">
-		Opt-in WebAssembly plugins check or transform the ledger, or serve their own pages and APIs, with only the capabilities you grant. See [plugins](/guides/plugins/) and [writing plugins](/developers/writing-plugins/).
+	<Card title="Lua & WebAssembly plugins" icon="puzzle">
+		Opt-in [Lua](/guides/lua-plugins/) scripts and WebAssembly modules check or transform the ledger, or serve their own pages and APIs, with only the capabilities you grant. Manage SHA-256 pinned remote plugins with `zhang plugin`. See [plugins](/guides/plugins/) and [writing plugins](/developers/writing-plugins/).
 	</Card>
 	<Card title="Deploy anywhere" icon="rocket">
-		A Docker image and binaries for Linux and macOS. Keep the ledger on [local disk](/deployment/data-sources/local/), [S3](/deployment/data-sources/s3/), [WebDAV](/deployment/data-sources/webdav/) or [GitHub](/deployment/data-sources/github/), and sign in with a [password or passkeys](/deployment/authentication/).
+		A Docker image and binaries for Linux and macOS (plus untested Windows and FreeBSD builds). Keep the ledger on [local disk](/deployment/data-sources/local/), [S3](/deployment/data-sources/s3/), [WebDAV](/deployment/data-sources/webdav/) or [GitHub](/deployment/data-sources/github/), and sign in with a [password or passkeys](/deployment/authentication/).
 	</Card>
 </CardGrid>

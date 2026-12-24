@@ -57,16 +57,7 @@ export default defineConfig({
         src: './src/assets/logo.png',
       },
       favicon: '/favicon.ico',
-      head: [
-        {
-          tag: 'script',
-          attrs: {
-            src: 'https://analytics.kilerd.me/script.js',
-            'data-website-id': '3648c073-f066-4ddd-b07f-a1e208505a42',
-            defer: true,
-          },
-        },
-      ],
+      lastUpdated: true,
       social: [
         { icon: 'github', label: 'GitHub', href: 'https://github.com/zhang-accounting/zhang' },
         { icon: 'discord', label: 'Discord', href: 'https://discord.gg/EGjwhnV267' },

@@ -85,7 +85,7 @@ A module written as an `https://` URL downloads a `.lua` script (at most 1 MiB, 
 16 MiB) over HTTPS, verifies its SHA-256 checksum, and caches it locally on disk:
 
 ```zhang
-plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.4.0/zhang-mcp-0.4.0.lua"
+plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/zhang-mcp-0.5.0.lua"
   sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   timeout: "20s"
 ```

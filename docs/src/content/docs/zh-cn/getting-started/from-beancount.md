@@ -55,7 +55,7 @@ docker run --name zhang -v "/path/to/ledger:/data" -p "8000:8000" kilerd/zhang:l
 
 | Beancount | 在张记账中 |
 |---|---|
-| `open` | 读取，包括其商品和记账方法（`open Assets:Broker HOOL "FIFO"`）。这些商品必须已声明，但使用其他商品的记账行不会被报告。 |
+| `open` | 读取，包括其商品和记账方法（`open Assets:Broker HOOL "FIFO"`）。这些商品必须已声明，使用其他商品的记账行或余额断言会被报告为 [`CommodityNotAllowed`](/zh-cn/reference/error-codes/#commoditynotallowed)。 |
 | `close` | 读取。关闭仍有余额的账户会被报告为 [`CloseNonZeroAccount`](/zh-cn/reference/error-codes/#closenonzeroaccount)。 |
 | `commodity` | 读取，并且是必需的：见[商品必须声明](#商品必须声明)。 |
 | 交易 | 读取，支持标记 `*`、`!` 和其他 Beancount 标记（在交易上和[记账行上](/zh-cn/reference/directives/transaction/#记账行标记)）、`txn` 关键字、标签、链接、成本（`{}`、`{{}}`，可带日期和批次标签）以及价格（`@`、`@@`）。 |
@@ -150,7 +150,7 @@ Beancount 的插件是 Python 代码，张记账不运行它们，包括 Beancou
 - 显式开设每个账户，而不是依赖 `auto_accounts`；
 - 检查其他插件替你做了什么，然后在账本中或用[查询](/zh-cn/guides/querying/)完成这些工作。
 
-只要账本没有启用张记账自己的插件，`plugin` 行就不会造成影响：使用 `option "features.plugin" "true"` 时，张记账会尝试把每个 `plugin` 都作为 WASM 模块加载，Python 模块名会让整个账本无法加载。张记账的插件是 WASM 模块：见[插件](/zh-cn/guides/plugins/)。
+只要账本没有启用张记账自己的插件，`plugin` 行就不会造成影响：使用 `option "features.plugin" "true"` 时，张记账会尝试把每个 `plugin` 作为插件模块（`.wasm`、`.wat` 或 `.lua`）加载，Python 模块名会让整个账本无法加载。张记账的插件支持 WebAssembly 模块（`.wasm`/`.wat`）和 Lua 脚本（`.lua`）：见[插件](/zh-cn/guides/plugins/)与 [Lua 插件](/zh-cn/guides/lua-plugins/)。
 
 #### 预算
 
@@ -162,6 +162,6 @@ Beancount 的插件是 Python 代码，张记账不运行它们，包括 Beancou
 
 - [预算](/zh-cn/guides/budgets/)，如上所述；
 - 条目上的时间，Beancount 账本把它记在 `time` 元数据中，写作 `HH:MM:SS` 或 `HH:MM`（不是时刻的 `time` 仍是普通元数据）；
-- 张记账的 [WASM 插件](/zh-cn/guides/plugins/)及其[查询语言](/zh-cn/reference/query-language/)扩展，例如 `#budgets` 和 `#errors` 表。
+- 张记账的 [WebAssembly 与 Lua 插件](/zh-cn/guides/plugins/)（含内置 [MCP 服务器](/zh-cn/guides/mcp/)）及其[查询语言](/zh-cn/reference/query-language/)扩展，例如 `#budgets` 和 `#errors` 表。
 
 张记账账本（`main.zhang`）还有更多自己的语法，例如 `balance … with pad` 和带时间的日期；Beancount 无法读取它。张记账没有在两种语法之间转换的命令，所以如果你想继续使用 Beancount 的工具，请让账本保持 Beancount 语法。
