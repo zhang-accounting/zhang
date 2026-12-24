@@ -34,6 +34,99 @@ impl BroadcastEvent {
     }
 }
 
+/// the room a client's buffer keeps for a reload event: a ping is sent only while the buffer has room for the ping and
+/// for it
+const PING_ROOM: usize = 2;
+
+pub struct Broadcaster {
+    inner: Mutex<BroadcasterInner>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BroadcasterInner {
+    clients: Vec<Sender<Event>>,
+    /// the server stops ([`Broadcaster::close`]): no client is kept any more
+    closed: bool,
+}
+
+impl Broadcaster {
+    /// Constructs new broadcaster and spawns ping loop.
+    pub fn create() -> Arc<Self> {
+        let this = Arc::new(Broadcaster {
+            inner: Mutex::new(BroadcasterInner::default()),
+        });
+
+        Broadcaster::spawn_ping(Arc::clone(&this));
+
+        this
+    }
+
+    /// Pings clients every 10 seconds to see if they are alive and remove them from the broadcast
+    /// list if not.
+    fn spawn_ping(this: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut interval = interval(Duration::from_secs(10));
+
+            loop {
+                interval.tick().await;
+                this.remove_stale_clients().await;
+            }
+        });
+    }
+
+    /// Removes the clients that are gone from the broadcast list. A client that does not read is pinged only while
+    /// its buffer has room for the ping and for the next reload event ([`PING_ROOM`]), and the ping never waits for it
+    async fn remove_stale_clients(&self) {
+        let mut inner = self.inner.lock().await;
+        inner
+            .clients
+            .retain(|client| client.capacity() < PING_ROOM || !matches!(client.try_send(Event::default().comment("ping")), Err(TrySendError::Closed(_))));
+    }
+
+    /// Registers client with broadcaster, returning an SSE response body. Once the broadcaster is closed, the client
+    /// gets `Connected` and its stream ends.
+    pub async fn new_client(&self) -> Receiver<Event> {
+        let (tx, rx) = tokio::sync::mpsc::channel(10);
+
+        tx.send(BroadcastEvent::Connected.to_data()).await.unwrap();
+
+        let mut inner = self.inner.lock().await;
+        if !inner.closed {
+            inner.clients.push(tx);
+        }
+
+        rx
+    }
+
+    /// Lets every client go, and each that comes after, as the server stops: their streams end once they read what
+    /// their buffer holds, so that the connections close and the stop does not wait for them
+    pub async fn close(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.closed = true;
+        inner.clients.clear();
+    }
+
+    /// Broadcasts `msg` to all clients, without waiting for any: a client that does not read (a suspended phone, a
+    /// connection whose window is shut), whose buffer is full, misses it, rather than hold up the reload that tells
+    /// it, and every writer and reader after it. A client that would miss a reload event is let go instead: its
+    /// stream ends once it read what its buffer holds ([`crate::routes::common::sse`]), so it connects again and
+    /// fetches what it shows anew, rather than show a ledger it was never told changed. Disconnected clients are let
+    /// go too
+    pub async fn broadcast(&self, msg: BroadcastEvent) {
+        let must_reach = msg.must_reach();
+        let mut inner = self.inner.lock().await;
+        inner.clients.retain(|client| match client.try_send(msg.to_data()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => !must_reach,
+            Err(TrySendError::Closed(_)) => false,
+        });
+    }
+
+    pub async fn client_number(&self) -> usize {
+        self.inner.lock().await.clients.len()
+    }
+}
+
 #[cfg(test)]
 mod test {
     use serde_json::json;
@@ -131,98 +224,5 @@ mod test {
             serde_json::to_value(&event).unwrap(),
             json!({"type": "ReloadFailed", "file": "main.zhang", "message": "cannot parse main.zhang: unexpected input at line 3, column 1"})
         );
-    }
-}
-
-/// the room a client's buffer keeps for a reload event: a ping is sent only while the buffer has room for the ping and
-/// for it
-const PING_ROOM: usize = 2;
-
-pub struct Broadcaster {
-    inner: Mutex<BroadcasterInner>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct BroadcasterInner {
-    clients: Vec<Sender<Event>>,
-    /// the server stops ([`Broadcaster::close`]): no client is kept any more
-    closed: bool,
-}
-
-impl Broadcaster {
-    /// Constructs new broadcaster and spawns ping loop.
-    pub fn create() -> Arc<Self> {
-        let this = Arc::new(Broadcaster {
-            inner: Mutex::new(BroadcasterInner::default()),
-        });
-
-        Broadcaster::spawn_ping(Arc::clone(&this));
-
-        this
-    }
-
-    /// Pings clients every 10 seconds to see if they are alive and remove them from the broadcast
-    /// list if not.
-    fn spawn_ping(this: Arc<Self>) {
-        tokio::spawn(async move {
-            let mut interval = interval(Duration::from_secs(10));
-
-            loop {
-                interval.tick().await;
-                this.remove_stale_clients().await;
-            }
-        });
-    }
-
-    /// Removes the clients that are gone from the broadcast list. A client that does not read is pinged only while
-    /// its buffer has room for the ping and for the next reload event ([`PING_ROOM`]), and the ping never waits for it
-    async fn remove_stale_clients(&self) {
-        let mut inner = self.inner.lock().await;
-        inner
-            .clients
-            .retain(|client| client.capacity() < PING_ROOM || !matches!(client.try_send(Event::default().comment("ping")), Err(TrySendError::Closed(_))));
-    }
-
-    /// Registers client with broadcaster, returning an SSE response body. Once the broadcaster is closed, the client
-    /// gets `Connected` and its stream ends.
-    pub async fn new_client(&self) -> Receiver<Event> {
-        let (tx, rx) = tokio::sync::mpsc::channel(10);
-
-        tx.send(BroadcastEvent::Connected.to_data()).await.unwrap();
-
-        let mut inner = self.inner.lock().await;
-        if !inner.closed {
-            inner.clients.push(tx);
-        }
-
-        rx
-    }
-
-    /// Lets every client go, and each that comes after, as the server stops: their streams end once they read what
-    /// their buffer holds, so that the connections close and the stop does not wait for them
-    pub async fn close(&self) {
-        let mut inner = self.inner.lock().await;
-        inner.closed = true;
-        inner.clients.clear();
-    }
-
-    /// Broadcasts `msg` to all clients, without waiting for any: a client that does not read (a suspended phone, a
-    /// connection whose window is shut), whose buffer is full, misses it, rather than hold up the reload that tells
-    /// it, and every writer and reader after it. A client that would miss a reload event is let go instead: its
-    /// stream ends once it read what its buffer holds ([`crate::routes::common::sse`]), so it connects again and
-    /// fetches what it shows anew, rather than show a ledger it was never told changed. Disconnected clients are let
-    /// go too
-    pub async fn broadcast(&self, msg: BroadcastEvent) {
-        let must_reach = msg.must_reach();
-        let mut inner = self.inner.lock().await;
-        inner.clients.retain(|client| match client.try_send(msg.to_data()) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => !must_reach,
-            Err(TrySendError::Closed(_)) => false,
-        });
-    }
-
-    pub async fn client_number(&self) -> usize {
-        self.inner.lock().await.clients.len()
     }
 }
