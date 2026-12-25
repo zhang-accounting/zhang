@@ -172,7 +172,7 @@ docker run --name zhang \
 
 ## 反向代理
 
-在反向代理之后，张记账从 `X-Forwarded-For`、`X-Forwarded-Host` 和 `X-Forwarded-Proto` 请求头的最右一项获取浏览器的地址，以及它所打开的主机和协议：最右一项是代理追加的，之前的各项则是浏览器自己发送的任意内容。这在单层代理之后是正确的，例如 Railway 的边缘节点，所以在那里不需要任何配置。在多层代理之后，或者通行密钥看到的主机或协议不正确时，请设置 `ZHANG_PASSKEY_ORIGIN`（以及 `ZHANG_PASSKEY_RP_ID`），见[域名与反向代理](#域名与反向代理)。
+在反向代理之后，张记账从 `X-Forwarded-For`、`X-Forwarded-Host` 和 `X-Forwarded-Proto` 请求头的最右一项获取浏览器的地址，以及它所打开的主机和协议：最右一项是代理追加的，之前的各项则是浏览器自己发送的任意内容。这在单层代理之后是正确的，例如 Railway 的边缘节点，所以在那里不需要任何配置。在多层代理之后，或者通行密钥看到的主机或协议不正确时，请设置 `ZHANG_PASSKEY_ORIGIN`（以及 `ZHANG_PASSKEY_RP_ID`），见[域名与反向代理](#域名与反向代理)。完整的 Nginx、Caddy 与 Traefik 配置示例（含 SSE 实时重载通道）见[生产部署指南](/zh-cn/deployment/production/#反向代理与-https)。
 
 ## 故障排除
 

@@ -107,7 +107,7 @@ CI (`.github/workflows/build-latest.yml`) runs these on every pull request:
 
 The Rust tests include the end-to-end cases of `integration-tests/`. Each folder holds a `main.zhang` or `main.bean` and a `validations.json`: a list of API URIs, each with JSONPath expressions and the values they must return. The web UI has unit tests too: `pnpm test` in `frontend`. How the tests are layered, where a new one goes and the conventions they follow are on the [Testing](/developers/testing/) page.
 
-The `docs` job builds the documentation on every pull request so broken pages or links fail CI before merge; Cloudflare Pages deployment runs only on pushes to `main` and `develop`. See `docs/README.md` to preview locally.
+The `docs` job runs `astro check && astro build` on every pull request so type errors and page build failures fail CI before merge (it does not run an internal link checker); Cloudflare Pages deployment runs only on pushes to `main` and `develop`. See `docs/README.md` to preview locally.
 
 ## Where to start
 

@@ -172,7 +172,7 @@ The address is the one the [reverse proxy](#reverse-proxies) reports in `X-Forwa
 
 ## Reverse proxies
 
-Behind a reverse proxy, Zhang Accounting takes the address of the browser, and the host and scheme it opened, from the rightmost entry of the `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` headers: the entry the proxy appended, while the ones before it are whatever the browser sent. This is correct behind a single proxy, such as the edge of Railway, so there is nothing to configure there. Behind several proxies, or when the host or scheme passkeys see is wrong, set `ZHANG_PASSKEY_ORIGIN` (and `ZHANG_PASSKEY_RP_ID`), see [Domain name and reverse proxies](#domain-name-and-reverse-proxies).
+Behind a reverse proxy, Zhang Accounting takes the address of the browser, and the host and scheme it opened, from the rightmost entry of the `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` headers: the entry the proxy appended, while the ones before it are whatever the browser sent. This is correct behind a single proxy, such as the edge of Railway, so there is nothing to configure there. Behind several proxies, or when the host or scheme passkeys see is wrong, set `ZHANG_PASSKEY_ORIGIN` (and `ZHANG_PASSKEY_RP_ID`), see [Domain name and reverse proxies](#domain-name-and-reverse-proxies). For ready-to-use Nginx, Caddy, and Traefik configurations (including SSE live-reload streaming), see [Production Deployment](/deployment/production/#reverse-proxy-and-https).
 
 ## Troubleshooting
 

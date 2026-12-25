@@ -55,7 +55,7 @@ description: 张记账 HTTP API 概览——OpenAPI 交互式文档入口、认�
 - **分页规则**：分页接口接受 `page`（从 1 开始，默认 `1`）与 `size`（`1`–`1000`，默认 `100`）；越界返回 HTTP `400`。
   - `GET /api/journals` 返回 `{"data": {"total_count", "total_page", "page_size", "current_page", "records"}}`。
   - `GET /api/accounts/{account_name}/journals` 在 `data` 中直接返回行数组；传入 `page` 或 `size` 时在响应头附带 `X-Total-Count`（均省略时返回该账户全部流水，超出查询上限时返回 `400` 提示分页）。
-- **统一错误体**：所有 API 错误——包括请求提取器拒绝、不支持的 HTTP 方法（`405`）以及未知 `/api/*` 路径（`404`，绝不返回前端 HTML 页面）——均返回 JSON：
+- **统一错误体**：除一个例外外，所有 API 错误——包括请求提取器拒绝、不支持的 HTTP 方法（`405`）以及未知 `/api/*` 路径（`404`，绝不返回前端 HTML 页面）——均返回 JSON；唯一例外是常规接口请求体超过外层 `RequestBodyLimitLayer` 的 **250 MiB** 上限时，服务端返回纯文本格式的 HTTP `413` 而非 JSON：
 
 ```json
 { "message": "there is no file foo.zhang in the ledger's directory" }
@@ -78,7 +78,7 @@ BQL 查询错误（`POST /api/query`、`POST /api/query/csv` 及内置查询接�
 | `405` | 该路径仅支持其他 HTTP 方法（例如对已退役的只读 `GET` 路径发请求，但同路径上的 `POST` 仍存在）。 |
 | `409` | 冲突：文件打开后被并发修改（`expected_sha256` 不匹配）、磁盘上的账本无法加载，或重载失败。 |
 | `412` | `If-Match` 中的版本与交易当前版本不匹配，或命中了近期已删除/替换的版本墓碑。 |
-| `413` | Router 插件请求体超出 `ZHANG_PLUGIN_MAX_BODY` 上限。 |
+| `413` | 常规接口请求体超过 **250 MiB** 上限（由外层 `RequestBodyLimitLayer` 返回纯文本而非 JSON），或 Router 插件请求体超过 `ZHANG_PLUGIN_MAX_BODY` 上限（返回 JSON）。 |
 | `415` | 目标文件不是合法的 UTF-8 文本。 |
 | `428` | 缺少必填的 `If-Match` 请求头（`DELETE /api/transactions/{transaction_id}`）。 |
 | `429` | 登录失败次数过多触发限流（附带 `Retry-After` 响应头）。 |
@@ -108,9 +108,9 @@ curl -s http://localhost:8000/api/info
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /api/journals` | 按时间倒序分页返回交易与余额断言。查询参数：`page`、`size`、`keyword`、`tags`、`links`。每笔交易包含 `id` 与 `version`（源码文本的 SHA-256 十六进制值；插件生成的交易为 `null`）。 |
-| `POST /api/transactions` | 按 `directive_output_path` 追加一笔新交易，返回 `{"data": {"id", "version"}}`。支持可选 `Idempotency-Key` 幂等头（见下）。 |
+| `POST /api/transactions` | 按 `directive_output_path` 追加一笔新交易，返回 `{"data": {"id", "version"}}`。若写盘成功但随后重载失败，或该交易在加载时被拒绝（例如省略金额无法推断），`id` 和 `version` 均可能为 `null`；客户端应先检查 `GET /api/info` 中的 `reload_failure`，切勿盲目重试。支持可选 `Idempotency-Key` 幂等头（见下）。 |
 | `POST /api/transactions/preview` | 在不写盘的情况下校验并预览新建交易：返回导出文本 `text`、`field_errors`、`unbalanced` 差额与账本 `errors`。 |
-| `PUT /api/transactions/{transaction_id}` | 原地替换既有交易并返回 `{"data": {"id", "version"}}`。支持可选 `If-Match` 乐观锁（见下）。 |
+| `PUT /api/transactions/{transaction_id}` | 原地替换既有交易并返回 `{"data": {"id", "version"}}`（若写盘成功但随后重载失败或该交易被加载拒绝，两者均可能为 `null`）。支持可选 `If-Match` 乐观锁（见下）。 |
 | `DELETE /api/transactions/{transaction_id}` | 从源文件移除交易（关联的附件文件保留在目录中）。**必须**在 `If-Match` 中传入交易的 `version`（缺失返回 `428`）。 |
 | `POST /api/transactions/{transaction_id}/preview` | 原地预览修改结果而不写盘（若携带 `If-Match` 会一并校验）。 |
 | `POST /api/transactions/{transaction_id}/documents` | 通过 `multipart/form-data` 上传附件并在该交易下写入 `document` 元数据。 |

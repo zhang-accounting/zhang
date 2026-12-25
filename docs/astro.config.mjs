@@ -100,6 +100,7 @@ export default defineConfig({
               items: [{ autogenerate: { directory: 'deployment/data-sources' } }],
             },
             'deployment/authentication',
+            'deployment/production',
             'deployment/render-demo',
             'deployment/upgrading',
             'deployment/upgrading-to-0-3',
