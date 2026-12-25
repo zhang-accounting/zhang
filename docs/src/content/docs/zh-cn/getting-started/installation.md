@@ -181,3 +181,4 @@ zhang plugin fetch [PATH] [-e <FILE>] [--source <SOURCE>] [--offline | --force]
 - [你的第一个账本](/zh-cn/getting-started/first-ledger/)编写一个小账本，并带你浏览网页界面。
 - [从 Beancount 迁移](/zh-cn/getting-started/from-beancount/)介绍如何为现有的 Beancount 账本提供服务。
 - [身份认证](/zh-cn/deployment/authentication/)保护其他人也能访问到的实例。
+- [生产部署指南](/zh-cn/deployment/production/)涵盖 Docker Compose、systemd、HTTPS 反向代理（Nginx、Caddy、Traefik）、健康检查与备份策略。

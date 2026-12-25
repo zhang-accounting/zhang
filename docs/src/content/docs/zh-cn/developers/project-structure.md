@@ -107,7 +107,7 @@ CI（`.github/workflows/build-latest.yml`）会在每个 pull request 上运行�
 
 Rust 测试包含 `integration-tests/` 中的端到端用例。每个文件夹包含一个 `main.zhang` 或 `main.bean`，以及一个 `validations.json`：一组 API URI，每个 URI 带有若干 JSONPath 表达式及其必须返回的值。网页界面也有单元测试：在 `frontend` 中运行 `pnpm test`。测试如何分层、新测试放在哪里以及它们遵循的约定，见[测试](/zh-cn/developers/testing/)页。
 
-`docs` 任务会在每个 pull request 上构建文档站点，以便在合入前拦截页面或链接错误；部署到 Cloudflare Pages 仅在推送到 `main` 和 `develop` 时触发。本地预览方式见 `docs/README.md`。
+`docs` 任务会在每个 pull request 上运行 `astro check && astro build`，在合入前校验类型与页面构建（不包含站内死链检查）；部署到 Cloudflare Pages 仅在推送到 `main` 和 `develop` 时触发。本地预览方式见 `docs/README.md`。
 
 ## 从哪里入手
 

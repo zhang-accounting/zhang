@@ -50,7 +50,7 @@ Dates use Gregorian calendar validation (including leap years). The year must be
 | Date and time | `2026-01-15 09:30:45` | Yes | No (use `time` metadata) |
 
 - In `.zhang` files, date-time forms are accepted on directives, transactions, and lot cost specs (`{150 USD, 2026-01-15 09:30}`).
-- In Beancount files, directive dates and lot cost dates are date-only. Time of day can be stored in `time: "09:30:00"` metadata, which Zhang lifts onto the directive (note that Beancount `balance` assertions are still evaluated at the start of their date regardless of `time`; see [Balance and Pad](/reference/directives/balance/)).
+- In Beancount files, directive dates and lot cost dates are date-only. Time of day can be stored in `time: "09:30:00"` metadata, which Zhang lifts onto the directive—except on `balance`, `pad`, and `close`, where `time` stays plain metadata (for example, Beancount `balance` assertions are always evaluated at the start of their date; see [Balance and Pad](/reference/directives/balance/)).
 - Timestamps are interpreted in the ledger's timezone: [`option "timezone"`](/reference/directives/options/#timezone) → `TZ` environment variable → system timezone → `UTC`.
 
 ## Strings and escaping
@@ -65,7 +65,7 @@ Strings are enclosed in double quotes (`"..."`). Both dialects share the same st
 
 ### Bare (unquoted) values
 
-Unquoted values are accepted in metadata lines—for example bare words (`USD`, `TRUE`, `2026-01-15`), account names (`Assets:Bank`), amounts (`10 USD`), and numeric expressions (`1,000`, `(1 + 2) * 3`)—provided the value ends at whitespace, a `;` comment, or end of line. Bare words stop at whitespace or any of `" : ( ) ,`. While the parser also accepts unquoted single-word strings in a few directive slots (such as `option` or `document`), double-quoting strings is recommended for readability and Beancount compatibility.
+Unquoted values are accepted in metadata lines—for example bare words (`USD`, `TRUE`, `2026-01-15`), account names (`Assets:Bank`), amounts (`10 USD`), and numeric expressions (`1,000`, `(1 + 2) * 3`). Bare words and account names stop at whitespace or any of `" : ( ) ,`; because `;` is part of their character set, always leave whitespace before a trailing `;` comment (writing `currency: USD; note` parses the value as `USD;`, whereas only numbers and amounts stop directly before `;`). While the parser also accepts unquoted single-word strings in a few directive slots (such as `option` or `document`), double-quoting strings is recommended for readability and Beancount compatibility.
 
 ## Numbers and arithmetic expressions
 
@@ -101,8 +101,8 @@ Indented `key: value` lines attach metadata to a directive:
 - **Order and duplicates**: metadata preserves insertion order and allows repeated keys (such as multiple `document:` or `budget:` entries).
 - **Non-transaction directives**: any dated directive (`open`, `close`, `balance`, `pad`, `commodity`, `price`, `note`, `document`, `event`, `query`, `custom`, `budget*`) and `plugin` may be followed by indented metadata lines.
 - **Inside a transaction**:
-  - A metadata line belongs to the **preceding posting** only if its indentation width is **strictly greater** than that posting's indentation width.
-  - Otherwise—before the first posting, or at the same or smaller indentation as a posting—it belongs to the **transaction**.
+  - In `.zhang` files, a metadata line belongs to the **preceding posting** only if its indentation width is **strictly greater** than that posting's indentation width; otherwise—before the first posting, or at the same or smaller indentation as a posting—it belongs to the **transaction**.
+  - In Beancount files (`.bean`, `.beancount`, `.bc`), metadata before the first posting belongs to the transaction, and every metadata line after a posting belongs to that preceding posting regardless of indentation (except a valid `time` entry lifted onto the directive). See [Which lines belong to a posting](/reference/directives/transaction/#which-lines-belong-to-a-posting).
 
 ```zhang
 2026-01-15 * "Coffee Shop" "Morning latte" #travel ^trip-2026

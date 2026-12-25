@@ -55,7 +55,7 @@ Repeated failed sign-in attempts return HTTP `429` with a `Retry-After` header. 
 - **Pagination**: Paged endpoints accept `page` (1-based, default `1`) and `size` (`1`–`1000`, default `100`). Any value outside this range returns HTTP `400`.
   - `GET /api/journals` returns `{"data": {"total_count", "total_page", "page_size", "current_page", "records"}}`.
   - `GET /api/accounts/{account_name}/journals` returns the rows array in `data` and sets the `X-Total-Count` response header when `page` or `size` is provided (without them, it returns the entire account journal unless it exceeds the query result limit).
-- **Error body**: Every API error—including extractor rejections, unsupported methods (`405`), and unknown `/api/*` paths (`404`, never the web UI HTML)—returns JSON:
+- **Error body**: Every API error—including extractor rejections, unsupported methods (`405`), and unknown `/api/*` paths (`404`, never the web UI HTML)—returns JSON, with one exception: requests exceeding the outer **250 MiB** `RequestBodyLimitLayer` return HTTP `413` as plain text rather than JSON:
 
 ```json
 { "message": "there is no file foo.zhang in the ledger's directory" }
@@ -78,7 +78,7 @@ BQL query errors (`POST /api/query`, `POST /api/query/csv`, and built-in query r
 | `405` | Path exists for other HTTP methods (for example `GET` on a retired read path whose `POST` still exists). |
 | `409` | Conflict: file changed since it was opened (`expected_sha256` mismatch), ledger files on disk cannot be loaded, or reload failed. |
 | `412` | `If-Match` version does not match the transaction's current version, or matches a recently deleted/replaced version tombstone. |
-| `413` | Request body exceeded `ZHANG_PLUGIN_MAX_BODY` on a router plugin route. |
+| `413` | Request body exceeded the **250 MiB** limit on standard API routes (returned as plain text by the outer `RequestBodyLimitLayer`, not JSON), or exceeded `ZHANG_PLUGIN_MAX_BODY` on a router plugin route (returned as JSON). |
 | `415` | Target file is not valid UTF-8 text. |
 | `428` | Required `If-Match` header was omitted (on `DELETE /api/transactions/{transaction_id}`). |
 | `429` | Sign-in rate limit exceeded (`Retry-After` header included). |
@@ -108,9 +108,9 @@ All transaction write endpoints reload the ledger synchronously before respondin
 | Method & path | Description |
 | --- | --- |
 | `GET /api/journals` | Paginated journal of transactions and balance assertions, newest first. Query params: `page`, `size`, `keyword`, `tags`, `links`. Each transaction carries its `id` and `version` (SHA-256 hex of its source text, or `null` if plugin-generated). |
-| `POST /api/transactions` | Append a new transaction to the file chosen by `directive_output_path` and return `{"data": {"id", "version"}}`. Supports optional `Idempotency-Key` header (see below). |
+| `POST /api/transactions` | Append a new transaction to the file chosen by `directive_output_path` and return `{"data": {"id", "version"}}`. Both fields may be `null` if the write succeeded on disk but the reload failed or the load rejected the transaction (for example, an uninferable missing amount); check `reload_failure` in `GET /api/info` before retrying. Supports optional `Idempotency-Key` header (see below). |
 | `POST /api/transactions/preview` | Validate and preview a new transaction without writing: returns rendered `text`, `field_errors`, `unbalanced` amounts, and ledger `errors`. |
-| `PUT /api/transactions/{transaction_id}` | Replace an existing transaction in place and return `{"data": {"id", "version"}}`. Supports optional `If-Match` optimistic locking (see below). |
+| `PUT /api/transactions/{transaction_id}` | Replace an existing transaction in place and return `{"data": {"id", "version"}}` (both may be `null` if the file write succeeded but the reload failed or the load rejected the transaction). Supports optional `If-Match` optimistic locking (see below). |
 | `DELETE /api/transactions/{transaction_id}` | Delete a transaction from its source file (linked attachment files remain on disk). **Requires** `If-Match` with the transaction's `version` (`428` if missing). |
 | `POST /api/transactions/{transaction_id}/preview` | Preview an edit in place without writing (checks `If-Match` if supplied). |
 | `POST /api/transactions/{transaction_id}/documents` | Upload `multipart/form-data` attachment files and append `document` metadata lines to the transaction. |

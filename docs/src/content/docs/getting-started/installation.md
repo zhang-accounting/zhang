@@ -184,3 +184,4 @@ Both subcommands honor `ZHANG_PLUGIN_CACHE_DIR` and `ZHANG_PLUGIN_REMOTE_HOSTS`.
 - [Your First Ledger](/getting-started/first-ledger/) writes a small ledger and tours the web UI.
 - [Coming from Beancount](/getting-started/from-beancount/) explains how to serve an existing beancount ledger.
 - [Authentication](/deployment/authentication/) protects an instance that others can reach.
+- [Production Deployment](/deployment/production/) covers Docker Compose, systemd, HTTPS reverse proxies (Nginx, Caddy, Traefik), health checks, and backups.
