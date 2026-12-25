@@ -11,13 +11,13 @@ For initial installation options and every `zhang serve` flag, see [Installation
 
 The official image [`kilerd/zhang`](https://hub.docker.com/r/kilerd/zhang/tags) publishes multi-architecture manifests for `linux/amd64` and `linux/arm64`. In production, pin a version tag such as `kilerd/zhang:0.3.4` rather than `latest` so upgrades happen only when you choose.
 
-Create a `.env` file beside `compose.yaml` with restricted permissions (`chmod 600 .env`) to keep secrets out of version control and shell history:
+Create a `.env` file beside `compose.yaml` with restricted permissions (`chmod 600 .env`) to keep secrets out of version control and shell history. Wrap values containing `$` (or a space followed by `#`) in single quotes—Docker Compose performs variable interpolation on unquoted and double-quoted `.env` values, which can silently alter a password or expand a `$`-prefixed password to an empty string:
 
 ```dotenv
 # .env (chmod 600 .env)
-ZHANG_AUTH=admin:replace-with-a-strong-password
+ZHANG_AUTH='admin:replace-with-a-strong-password'
 # Optional: enable WebAuthn passkeys alongside or instead of a password
-# ZHANG_PASSKEY=replace-with-a-long-random-registration-secret
+# ZHANG_PASSKEY='replace-with-a-long-random-registration-secret'
 # Generate once with: openssl rand -hex 32
 ZHANG_SESSION_SECRET=replace-with-64-hex-chars
 TZ=UTC
@@ -62,7 +62,7 @@ Key container details to know:
 
 - **No container-internal `curl` or `wget` health check**: `kilerd/zhang` is built on `gcr.io/distroless/cc-debian12`, which contains no shell, `curl`, or `wget`. Do **not** configure a Compose `healthcheck` running `curl` or `wget` inside the container—it will always fail. Probe Zhang from the host, reverse proxy, or an external monitor instead (see [Health checks](#health-checks)).
 - **Graceful shutdown**: `zhang serve` handles `SIGTERM` and `SIGINT` directly as PID 1—it stops accepting new connections, closes active SSE streams immediately, waits up to 5 seconds for in-flight HTTP requests to finish, and waits up to 2 seconds for background work (reloads, queries, or plugin calls) to exit. Sending a second signal exits immediately (`143` for `SIGTERM`).
-- **Plugin cache volume**: the container runs as `root` with `HOME=/root`, so Wasmtime compiled plugin code (`zhang-wasmtime-cache`) and downloaded remote plugins (`remote/`) live under `/root/.cache/zhang`. Mounting a dedicated named volume (`zhang-cache`) keeps startups fast across container recreations while satisfying Zhang's ownership and `0700` permission check.
+- **Plugin cache volume**: the container runs as `root` with `HOME=/root`, so Wasmtime compiled plugin code (`zhang-wasmtime-cache`) and downloaded remote plugins (`remote/`) live under `/root/.cache/zhang`. Mounting a dedicated named volume (`zhang-cache`) keeps startups fast across container recreations while satisfying Zhang's cache security check (the directory must be owned by the running user and not writable by group or others—no `0o022` write bits; `0700` is the default mode Zhang uses when creating it).
 - **File ownership on the host**: because the image runs as `root`, files and folders created inside `/data` (such as `data/YYYY/MM.zhang`, `attachments/`, and `.zhang/passkeys.json`) belong to `root` on the host. See [Local File System — File permissions](/deployment/data-sources/local/#file-permissions).
 
 ## Linux systemd service
@@ -167,7 +167,9 @@ Three reverse-proxy details matter specifically for Zhang:
 
 ```nginx
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    # Nginx 1.25.1+; on older versions use `listen 443 ssl http2;` instead
+    http2 on;
     server_name ledger.example.com;
 
     ssl_certificate     /etc/letsencrypt/live/ledger.example.com/fullchain.pem;
@@ -187,7 +189,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Host $host;
+        # $http_host preserves non-standard ports (e.g. :8443) for passkey origins
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 
@@ -201,22 +204,26 @@ server {
         proxy_pass http://127.0.0.1:8000;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 }
 ```
 
+If you serve Nginx on a non-standard port (such as `:8443`), `$http_host` forwards that port in `X-Forwarded-Host` so WebAuthn passkey origins match; you can also set `ZHANG_PASSKEY_ORIGIN` explicitly.
+
 ### Caddy
 
-Caddy provisions TLS certificates automatically and forwards `Host`, `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` by default. Set `flush_interval -1` on `/api/sse` so events stream immediately:
+Caddy provisions TLS certificates automatically and forwards `Host`, `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` by default. Set `flush_interval -1` on `/api/sse` so events stream immediately, and wrap optional blocks in a sibling `handle` so Caddy evaluates them ahead of the fallback `handle`:
 
 ```text
 ledger.example.com {
     # Optional: block unauthenticated OpenAPI schema UIs on public instances
     @openapi path /openapi.json /scalar /redoc
-    respond @openapi 404
+    handle @openapi {
+        respond 404
+    }
 
     handle /api/sse {
         reverse_proxy 127.0.0.1:8000 {
@@ -232,7 +239,7 @@ ledger.example.com {
 
 ### Traefik
 
-With Traefik (Docker provider), Traefik handles automatic TLS and sets `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-For`. Attach the container to Traefik's shared network (removing the host `ports:` mapping so Zhang is not exposed directly) and add router labels:
+With Traefik (Docker provider), Traefik handles automatic TLS and sets `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-For`. Attach the container to Traefik's shared external network (replacing `proxy` below with your Traefik network name, and removing the host `ports:` mapping so Zhang is not exposed directly) and add router labels:
 
 ```yaml
 services:
@@ -260,9 +267,16 @@ services:
       - "traefik.http.routers.zhang-block-docs.tls.certresolver=letsencrypt"
       - "traefik.http.routers.zhang-block-docs.middlewares=zhang-deny-docs"
       - "traefik.http.middlewares.zhang-deny-docs.ipallowlist.sourcerange=127.0.0.1/32"
+
+networks:
+  proxy:
+    external: true
+
+volumes:
+  zhang-cache:
 ```
 
-Traefik streams `text/event-stream` responses immediately by default; avoid attaching response-buffering or compression middleware to `/api/sse`. If you configure custom `serversTransport.forwardingTimeouts`, ensure `responseHeaderTimeout` leaves enough room for slow reloads, and keep `idleConnTimeout` compatible with Zhang's 10-second SSE `: ping` heartbeats.
+Traefik streams `text/event-stream` responses immediately by default; avoid attaching response-buffering or compression middleware to `/api/sse`. If you upload large attachments over slow connections, raise your entryPoint's `respondingTimeouts.readTimeout` (default `60s`, which covers reading the entire request body); if you customize `serversTransport.forwardingTimeouts`, ensure `responseHeaderTimeout` leaves enough room for slow ledger reloads.
 
 ## Health checks, logging, and telemetry
 
@@ -319,7 +333,7 @@ Zhang stores no proprietary database: your plain-text ledger files, uploaded att
 - **Exclude from backups**:
   - `.cache/documents/` (created under the server's working directory to cache documents fetched from remote data sources; see [The `.cache` folder](/deployment/data-sources/local/#the-cache-folder)).
   - Stray atomic-write temporary files (`.*.tmp`) if a crash interrupted a write.
-  - The plugin disk cache directory (`ZHANG_PLUGIN_CACHE_DIR` / `/root/.cache/zhang`), which Zhang rebuilds automatically.
+  - The plugin disk cache directory (`ZHANG_PLUGIN_CACHE_DIR` / `/root/.cache/zhang`), which Zhang rebuilds automatically—except when running with `ZHANG_PLUGIN_REMOTE_HOSTS=none` (offline cache-only mode), where pinned remote plugins will not be re-downloaded on restore; in that setup, either back up the cache's `remote/` subdirectory as well or temporarily allow download hosts during recovery and re-run `zhang plugin fetch`.
 - **Recommended patterns**: commit the ledger directory to a private Git repository on a schedule (with `.cache/` and `.*.tmp` in `.gitignore`), or run encrypted snapshots (such as `restic` or `borg`) to off-site storage.
 
 ### Remote data sources

@@ -11,13 +11,13 @@ description: 使用 Docker Compose 或 Linux systemd 在 Nginx、Caddy、Traefik
 
 官方镜像 [`kilerd/zhang`](https://hub.docker.com/r/kilerd/zhang/tags) 同时提供 `linux/amd64` 与 `linux/arm64` 多架构构建。生产环境建议锁定具体版本标签（例如 `kilerd/zhang:0.3.4`）而非 `latest`，确保升级完全可控。
 
-先在 `compose.yaml` 同级目录创建 `.env` 文件并收紧权限（`chmod 600 .env`），避免密钥进入版本库或 Shell 历史记录：
+先在 `compose.yaml` 同级目录创建 `.env` 文件并收紧权限（`chmod 600 .env`），避免密钥进入版本库或 Shell 历史记录。若值中包含 `$`（或空格加 `#`），务必用单引号包裹——Docker Compose 会对不加引号和双引号的 `.env` 值执行变量替换，可能导致密码被静默改写，甚至在 `$` 开头的密码下展开为空密码：
 
 ```dotenv
 # .env（chmod 600 .env）
-ZHANG_AUTH=admin:replace-with-a-strong-password
+ZHANG_AUTH='admin:replace-with-a-strong-password'
 # 可选：启用 WebAuthn 通行密钥（可单独使用或与密码并存）
-# ZHANG_PASSKEY=replace-with-a-long-random-registration-secret
+# ZHANG_PASSKEY='replace-with-a-long-random-registration-secret'
 # 使用 openssl rand -hex 32 生成一次并持久化保存
 ZHANG_SESSION_SECRET=replace-with-64-hex-chars
 TZ=Asia/Shanghai
@@ -62,7 +62,7 @@ docker compose up -d
 
 - **切勿在容器内配置 `curl` 或 `wget` 健康检查**：`kilerd/zhang` 基于 `gcr.io/distroless/cc-debian12` 构建，镜像内**不含** Shell、`curl` 或 `wget`。如果在 Compose 中写容器内 `curl`/`wget` 的 `healthcheck`，探针必然一直失败；请改为从宿主机、反向代理或外部监控系统探测（见[健康检查](#健康检查)）。
 - **优雅停机**：`zhang serve` 作为 PID 1 直接捕获 `SIGTERM` 与 `SIGINT`——收到首次信号后会停止接收新连接、立即关闭活跃 SSE 流、等待最多 5 秒让在途 HTTP 请求完成（避免写盘中断），再等待最多 2 秒让后台阻塞任务（重载、查询或插件调用）退出；收到第二次信号时立即退出（`SIGTERM` 退出码 `143`）。
-- **插件缓存卷**：容器默认以 `root` 运行（`HOME=/root`），Wasmtime 编译产物（`zhang-wasmtime-cache`）与远程插件缓存（`remote/`）默认保存在 `/root/.cache/zhang`。挂载独立命名卷（`zhang-cache`）既能避免重建容器后重复编译插件，又天然满足属主与 `0700` 权限校验。
+- **插件缓存卷**：容器默认以 `root` 运行（`HOME=/root`），Wasmtime 编译产物（`zhang-wasmtime-cache`）与远程插件缓存（`remote/`）默认保存在 `/root/.cache/zhang`。挂载独立命名卷（`zhang-cache`）既能避免重建容器后重复编译插件，又天然满足张记账的缓存安全校验（目录属主必须为运行用户，且组和其他用户不可写，即无 `0o022` 写权限；`0700` 是张记账自动创建该目录时的默认权限）。
 - **宿主机文件属主**：由于镜像以 `root` 运行，容器在 `/data` 中新创建的文件与目录（如 `data/YYYY/MM.zhang`、`attachments/` 与 `.zhang/passkeys.json`）在宿主机上归属 `root`。详见[本地文件系统 — 文件权限](/zh-cn/deployment/data-sources/local/#文件权限)。
 
 ## Linux systemd 服务
@@ -166,7 +166,9 @@ journalctl -u zhang -f
 
 ```nginx
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    # Nginx 1.25.1+ 推荐写法；旧版本请改用 `listen 443 ssl http2;`
+    http2 on;
     server_name ledger.example.com;
 
     ssl_certificate     /etc/letsencrypt/live/ledger.example.com/fullchain.pem;
@@ -186,7 +188,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Host $host;
+        # 使用 $http_host 保留非标准端口（如 :8443），确保通行密钥 origin 一致
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 
@@ -200,22 +203,26 @@ server {
         proxy_pass http://127.0.0.1:8000;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Host $http_host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 }
 ```
 
+若 Nginx 监听在非标准端口（如 `:8443`），`$http_host` 会在 `X-Forwarded-Host` 中保留端口号以匹配 WebAuthn 通行密钥 origin；也可以显式设置 `ZHANG_PASSKEY_ORIGIN`。
+
 ### Caddy
 
-Caddy 会自动申请与续期 TLS 证书，并默认传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto` 与 `X-Forwarded-Host`。只需为 `/api/sse` 设置 `flush_interval -1` 即可保证事件即时推送：
+Caddy 会自动申请与续期 TLS 证书，并默认传递 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto` 与 `X-Forwarded-Host`。为 `/api/sse` 设置 `flush_interval -1` 即可保证事件即时推送；可选的屏蔽规则需写在同级 `handle` 块中，才能在兜底 `handle` 之前生效：
 
 ```text
 ledger.example.com {
     # 可选：公网实例屏蔽未鉴权的 OpenAPI 文档入口
     @openapi path /openapi.json /scalar /redoc
-    respond @openapi 404
+    handle @openapi {
+        respond 404
+    }
 
     handle /api/sse {
         reverse_proxy 127.0.0.1:8000 {
@@ -231,7 +238,7 @@ ledger.example.com {
 
 ### Traefik
 
-在 Docker 环境下使用 Traefik 时，Traefik 可自动签发证书并设置 `X-Forwarded-Proto`、`X-Forwarded-Host` 与 `X-Forwarded-For`。将容器接入 Traefik 所在的共享网络（并移除宿主机 `ports:` 映射以避免绕过代理），通过标签声明路由即可：
+在 Docker 环境下使用 Traefik 时，Traefik 可自动签发证书并设置 `X-Forwarded-Proto`、`X-Forwarded-Host` 与 `X-Forwarded-For`。将容器接入 Traefik 所在的共享外部网络（将下方的 `proxy` 替换为你的 Traefik 实际网络名，并移除宿主机 `ports:` 映射以避免绕过代理），通过标签声明路由即可：
 
 ```yaml
 services:
@@ -259,9 +266,16 @@ services:
       - "traefik.http.routers.zhang-block-docs.tls.certresolver=letsencrypt"
       - "traefik.http.routers.zhang-block-docs.middlewares=zhang-deny-docs"
       - "traefik.http.middlewares.zhang-deny-docs.ipallowlist.sourcerange=127.0.0.1/32"
+
+networks:
+  proxy:
+    external: true
+
+volumes:
+  zhang-cache:
 ```
 
-Traefik 默认对 `text/event-stream` 响应即时刷出数据，不要为 `/api/sse` 挂载响应缓冲或压缩中间件。如果自定义了 `serversTransport.forwardingTimeouts`，请确保 `responseHeaderTimeout` 留足账本重载时间，且 `idleConnTimeout` 与张记账每 10 秒一次的 SSE `: ping` 心跳兼容。
+Traefik 默认对 `text/event-stream` 响应即时刷出数据，不要为 `/api/sse` 挂载响应缓冲或压缩中间件。如果在慢速网络下上传大附件，请适当调高入口（entryPoint）的 `respondingTimeouts.readTimeout`（默认 `60s`，覆盖整个请求体读取时间）；如果自定义了 `serversTransport.forwardingTimeouts`，请确保 `responseHeaderTimeout` 为较慢的账本重载留足余量。
 
 ## 健康检查、日志与遥测控制
 
@@ -318,7 +332,7 @@ curl -sf -u admin:your-password http://127.0.0.1:8000/api/info
 - **可排除备份**：
   - `.cache/documents/`（位于服务端工作目录下，用于缓存从远程数据源打开过的文档，见[`.cache` 文件夹](/zh-cn/deployment/data-sources/local/#cache-文件夹)）。
   - 写入中途异常中断残留的原子写入临时文件（`.*.tmp`）。
-  - 插件磁盘缓存目录（`ZHANG_PLUGIN_CACHE_DIR` / `/root/.cache/zhang`），重启时会自动重建。
+  - 插件磁盘缓存目录（`ZHANG_PLUGIN_CACHE_DIR` / `/root/.cache/zhang`），重启时会自动重建——但若启用了 `ZHANG_PLUGIN_REMOTE_HOSTS=none`（纯离线仅用缓存模式），恢复备份时远程插件不会自动重新下载；此时需一并备份缓存目录下的 `remote/` 子目录，或在恢复期间临时放开下载主机限制后重跑 `zhang plugin fetch`。
 - **推荐做法**：将账本目录托管在私有 Git 仓库中并定时提交推送（在 `.gitignore` 中忽略 `.cache/` 与 `.*.tmp`），或配合 `restic` / `borg` 做加密异地快照。
 
 ### 远程数据源
