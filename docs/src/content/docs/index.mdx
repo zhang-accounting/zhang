@@ -22,22 +22,41 @@ hero:
       variant: minimal
 ---
 
-import { Card, CardGrid } from '@astrojs/starlight/components';
+import { Card, CardGrid, TabItem, Tabs } from '@astrojs/starlight/components';
 
 Explore the [online demo](https://zhang-demo.onrender.com/) with a fictional, read-only ledger: multi-currency
 transactions, investment lots, budgets, saved queries and sample receipts. You can browse, run queries and export
-CSV; changes and uploads cannot be saved. See the [demo tour](/getting-started/introduction/#try-the-online-demo).
+CSV; changes and uploads cannot be saved. See the [demo tour](/getting-started/introduction/#try-the-online-demo) or
+browse the illustrated [Web UI Tour](/guides/web-ui/).
 
 **New in v0.3.4**: an in-browser WebAssembly [web editor](/guides/web-editor/), the built-in `zhang lsp` server and
 [VS Code extension](/guides/lsp-and-editors/), plus `zhang-mcp` v0.5.0 transaction editing and deletion — see
 [What's New](/whats-new/) or jump to the [CLI Reference](/reference/cli/).
+
+<Tabs>
+	<TabItem label="Overview (Light)">
+
+![Zhang Overview dashboard in light theme](../../assets/screenshots/overview-light.png)
+
+	</TabItem>
+	<TabItem label="Overview (Dark)">
+
+![Zhang Overview dashboard in dark theme](../../assets/screenshots/overview-dark.png)
+
+	</TabItem>
+	<TabItem label="Web Editor">
+
+![Zhang Web Editor with semantic highlighting and outline](../../assets/screenshots/web-editor-light.png)
+
+	</TabItem>
+</Tabs>
 
 <CardGrid>
 	<Card title="Plain text you own" icon="document">
 		Your books are text files in a folder you control: edit them in any editor and keep them in Git. Zhang reads beancount ledgers as they are. Start with [your first ledger](/getting-started/first-ledger/) or [bring a beancount ledger](/getting-started/from-beancount/).
 	</Card>
 	<Card title="A web UI on your files" icon="laptop">
-		Overview, journals, reports, balance sheet, budgets, commodities, documents, queries and an [in-browser Wasm editor](/guides/web-editor/) with syntax highlighting, lossless formatting, completion, hover, outline and go-to-definition. [Take the tour](/getting-started/first-ledger/#a-tour-of-the-web-ui).
+		Overview, journals, reports, balance sheet, budgets, commodities, documents, queries and an [in-browser Wasm editor](/guides/web-editor/) with syntax highlighting, lossless formatting, completion, hover, outline and go-to-definition. [Take the Web UI tour](/guides/web-ui/).
 	</Card>
 	<Card title="LSP & editor tooling" icon="pencil">
 		Built-in `zhang lsp` language server and a Visual Studio Code extension for `.zhang` and beancount files, sharing the same diagnostics, formatting, completion, hover, outline and go-to-definition as the browser editor. See [LSP and editors](/guides/lsp-and-editors/).

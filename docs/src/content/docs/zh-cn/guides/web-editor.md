@@ -7,6 +7,8 @@ sidebar:
 
 张记账的网页界面内置了源码编辑器，位于侧边栏的**编辑**页面（`/edit`）。它在按需加载的 Web Worker 中运行轻量级 WebAssembly 语法与语言引擎（`zhang-editor-wasm`，与 `zhang lsp` 共享 `zhang-syntax` 和 `zhang-lsp` 核心），无需在本地安装任何编辑器插件，即可为 `.zhang` 与 Beancount（`.bean`、`.beancount`、`.bc`）账本提供接近 IDE 的编辑体验。
 
+![张记账网页编辑器（浅色主题），展示语义高亮、文档大纲与格式化工具栏](../../../../assets/screenshots/web-editor-light.png)
+
 ## 打开与切换文件
 
 - 从导航栏进入**编辑**（或直接访问 `/edit`）。桌面端左侧展示账本的完整文件树；移动端在编辑器顶部提供浮动文件切换器。
@@ -21,6 +23,8 @@ Web Worker 与 `.wasm` 模块仅在你访问 `/edit` 时才会懒加载。浏览
 ## 语义语法高亮
 
 编辑器支持全部 16 类语义 token（`comment`、`date`、`directive`、`flag`、`payee`、`narration`、`string`、`accountRoot`、`accountSegment`、`number`、`operator`、`commodity`、`tag`、`link`、`metaKey`、`punctuation`），采用高对比度配色并自动适配网页界面的浅色与深色主题。语法分析经过 40 ms 去抖，在中文等输入法组合（IME）期间暂停异步更新，并通过单调递增的文档版本号丢弃过期 Worker 响应，保证大文件输入流畅不闪烁。
+
+![张记账网页编辑器（深色主题），展示语义高亮与大纲浮层](../../../../assets/screenshots/web-editor-dark.png)
 
 ## 无损格式化与保存时格式化
 
@@ -123,6 +127,7 @@ Web Worker 与 `.wasm` 模块仅在你访问 `/edit` 时才会懒加载。浏览
 
 ## 相关页面
 
+- [网页界面导览](/zh-cn/guides/web-ui/)：带图完整浏览网页界面的全部功能区。
 - [LSP 与编辑器集成](/zh-cn/guides/lsp-and-editors/)：在 Visual Studio Code、Neovim、Helix 或 Zed 中配置 `zhang lsp`。
-- [你的第一个账本](/zh-cn/getting-started/first-ledger/#网页界面导览)：浏览网页界面的全部功能页面。
+- [你的第一个账本](/zh-cn/getting-started/first-ledger/#网页界面导览)：快速上手并在网页界面中记录第一笔交易。
 - [错误码](/zh-cn/reference/error-codes/)：了解各项账本诊断的触发原因与修复方式。
