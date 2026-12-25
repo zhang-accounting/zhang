@@ -17,6 +17,8 @@ files in your browser or local editor (with `zhang lsp` and a VS Code extension)
 or connect an AI assistant over the built-in MCP server: Zhang writes new entries back to your files and reloads when
 local files change.
 
+![Zhang Accounting Web UI](assets/screenshot.png)
+
 ## Quick Start
 
 ### Online demo
@@ -93,7 +95,8 @@ See [Launching with Beancount Data](https://zhang-accounting.kilerd.me/getting-s
 
 ## Documentation
 
-- [Installation](https://zhang-accounting.kilerd.me/getting-started/installation/) and
+- [Installation](https://zhang-accounting.kilerd.me/getting-started/installation/),
+  [Web UI tour](https://zhang-accounting.kilerd.me/guides/web-ui/) and
   [upgrading](https://zhang-accounting.kilerd.me/deployment/upgrading/)
 - [Authentication](https://zhang-accounting.kilerd.me/deployment/authentication/)
 - [Directives](https://zhang-accounting.kilerd.me/reference/directives/options/): options, accounts, commodities, budgets,

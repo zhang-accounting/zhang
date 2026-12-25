@@ -69,7 +69,7 @@ Open `http://localhost:8000` in a browser. If the command stops right away, the 
 
 ## A tour of the web UI
 
-The web UI has these pages:
+The web UI has these pages (see the illustrated [Web UI Tour](/guides/web-ui/) for screenshots and a detailed walkthrough of every view):
 
 - **Overview**: a summary of the last 30 days, the net worth and cash flow charts, and the health of the ledger (the errors found while loading it).
 - **Journals**: the transactions and balance checks of the ledger, newest first, with a search and filters by tag and link. Select an entry to see its postings, metadata and documents, or to edit a transaction.

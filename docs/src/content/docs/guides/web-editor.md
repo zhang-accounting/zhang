@@ -7,6 +7,8 @@ sidebar:
 
 Zhang's web UI includes a built-in source editor at **Raw Editing** (`/edit`). It runs a lightweight WebAssembly syntax and language engine (`zhang-editor-wasm`, sharing the `zhang-syntax` and `zhang-lsp` cores with `zhang lsp`) inside a lazily loaded Web Worker, giving you IDE-grade editing for both `.zhang` and Beancount (`.bean`, `.beancount`, `.bc`) ledgers with zero local setup.
 
+![Zhang Web Editor in light theme showing semantic highlighting, document outline, and format toolbar](../../../assets/screenshots/web-editor-light.png)
+
 ## Opening and navigating files
 
 - Open **Raw Editing** from the sidebar (or navigate to `/edit`). On desktop, the left panel lists every file in your ledger as a folder tree; on mobile, a file switcher appears at the top of the editor.
@@ -21,6 +23,8 @@ The Web Worker and `.wasm` bundle load lazily only when you visit `/edit`. Brows
 ## Semantic syntax highlighting
 
 The editor highlights all 16 semantic token kinds (`comment`, `date`, `directive`, `flag`, `payee`, `narration`, `string`, `accountRoot`, `accountSegment`, `number`, `operator`, `commodity`, `tag`, `link`, `metaKey`, `punctuation`) using a high-contrast palette that automatically follows the web UI's light and dark themes. Analysis is debounced (40 ms), pauses while an IME composition session is active, and discards stale Worker responses so typing stays responsive even in large files.
+
+![Zhang Web Editor in dark theme with semantic highlighting and outline popover](../../../assets/screenshots/web-editor-dark.png)
 
 ## Lossless formatting and format on save
 
@@ -123,6 +127,7 @@ Both the web editor and [`zhang lsp`](/guides/lsp-and-editors/) share the same `
 
 ## Related pages
 
+- [Web UI Tour](/guides/web-ui/): full illustrated walkthrough of every page in the web interface.
 - [LSP and Editors](/guides/lsp-and-editors/): set up `zhang lsp` in Visual Studio Code, Neovim, Helix, or Zed.
-- [Your First Ledger](/getting-started/first-ledger/#a-tour-of-the-web-ui): overview of every page in the web UI.
+- [Your First Ledger](/getting-started/first-ledger/#a-tour-of-the-web-ui): quick start and first transaction in the web UI.
 - [Error Codes](/reference/error-codes/): explanations and fixes for Ledger diagnostics.
