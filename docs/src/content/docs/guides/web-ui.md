@@ -15,7 +15,7 @@ The interface adapts automatically between desktop and mobile viewports:
 
 - **Desktop sidebar**: displays your ledger's title, Zhang version, live connection status (`Connected`, `Server offline`, or `No network`), a **Reload ledger** button, and the **+ New transaction** button. Below that are five primary pages (**Overview**, **Journals**, **Report**, **Balance sheet**, **Budget**), a collapsible **More** group (**Commodities**, **Documents**, **Raw Editing**, **Query** — opens automatically when one of its routes is active), a searchable **Accounts** quick tree (All accounts, Assets, and Liabilities with current balances), and a footer containing **Tools**, **Settings**, quick theme and language switches, a sign-out button (when authentication is enabled), and a collapse toggle (<kbd>Cmd</kbd>/<kbd>Ctrl</kbd>+<kbd>B</kbd>).
 - **Mobile navigation**: uses a compact top bar (ledger title or back link on detail pages, plus a `+` button for new transactions) and a fixed bottom tab bar with **Overview**, **Journals**, **Accounts**, **Report**, and a **More** sheet containing the remaining seven pages alongside theme, language, reload, and sign-out controls.
-- **Live reloads and failure banner**: whenever a file changes or is saved, Zhang reloads the ledger and refreshes open views automatically. If a syntax error prevents a reload, Zhang keeps serving the last valid version and displays a top banner with the reason and a direct link to **Raw Editing**.
+- **Live reloads and failure banner**: edits saved in the web UI reload the ledger and refresh open views automatically over SSE. Automatic watching for external file edits applies only to [local file system ledgers](/deployment/data-sources/local/#when-zhang-reloads); ledgers stored on S3, WebDAV, or GitHub do not reload automatically after external changes and require clicking **Reload ledger** (or restarting the server). If a syntax error prevents a reload, Zhang keeps serving the last valid version and displays a top banner with the reason and a direct link to **Raw Editing**.
 
 :::tip
 Look for the magnifying-glass **Open query** button on cards and page headers across Overview, Journals, Report, Budgets, Commodities, and Documents. Clicking it opens the exact BQL query behind that view in the **Query** page so you can inspect, tweak, or export the underlying data as CSV.
@@ -54,7 +54,7 @@ See [Recording Transactions](/guides/recording-transactions/) for details on rec
 
 ![Zhang Report page with net worth, cash flow, and account breakdowns](../../../assets/screenshots/report-light.png)
 
-- **Date range picker**: defaults to the month of your latest activity. Pick a preset (**This month**, **Last month**, **Last 3 months**, **Last 12 months**, **This year**, **Last year**, or **Latest activity** when no entries exist in the current month) or select any custom start and end date.
+- **Date range picker**: defaults to the current month; only when the latest entry is more than 30 days old does it switch to that entry's month and add a **Latest activity** preset. Pick a preset (**This month**, **Last month**, **Last 3 months**, **Last 12 months**, **This year**, **Last year**, or **Latest activity** when shown) or select any custom start and end date.
 - **Summary metrics**: displays **Asset Balance** at the end of the period, period **Income**, period **Expenses**, and **Transactions** count with the **Net** cash flow (`income − expenses`).
 - **Adaptive charts**: **Net worth** and **Income & expenses** charts automatically switch between **Daily**, **Weekly**, and **Monthly** intervals depending on the length of the chosen date range.
 - **Account breakdowns and rankings**: horizontal bar charts break down **Expenses by account** and **Income by account** from largest to smallest with amounts and percentage shares, followed by **Top 10 expenses** and **Top 10 incomes** tables.
@@ -84,7 +84,7 @@ See [Balances and Padding](/guides/balances/) for workflows around assertions an
 ![Zhang Budget page showing monthly envelopes and progress](../../../assets/screenshots/budgets-light.png)
 
 - **Month navigation**: use the month switcher arrows (or **This month**) to move between months. The selected month is preserved in the URL (`?year=...&month=...`).
-- **Monthly totals**: top summary cards aggregate **Assigned**, **Activity**, **Available**, and overall **Used** percentage across all open budgets for that month, even when **Hide budgets with nothing assigned** is switched on.
+- **Monthly totals**: top summary cards aggregate **Assigned**, **Activity**, **Available**, and overall **Used** percentage across all open budgets for that month, even when **Hide budgets with nothing assigned** is switched on. When open budgets span multiple commodities, **Assigned**, **Activity**, and **Available** list each commodity separately while **Used** is calculated from the first commodity.
 - **Categorized envelopes**: budgets are grouped by their `category` metadata (budgets without one appear under **Uncategorized**), with per-category totals and individual progress cards.
 - **Budget detail view (`/budgets/:budgetName`)**: open any budget card to see its linked expense accounts and every event for the month — assigned amounts (`budget-add`), transfers (`budget-transfer`), and contributing postings.
 
@@ -142,7 +142,7 @@ See [Querying](/guides/querying/) and the [Query Language Reference](/reference/
 
 **Tools** provides maintenance utilities for keeping your ledger reconciled:
 
-- **Batch balance (`/tools/batch-balance`)**: reconcile many accounts in one pass. Filter the account list, type the actual balance for each account you want to check (empty rows are skipped), and optionally pick a **Pad from** account to insert a `balance … with pad` directive instead of a strict assertion.
+- **Batch balance (`/tools/batch-balance`)**: reconcile many accounts in one pass. Filter the account list, type the actual balance for each account you want to check (empty rows are skipped), and optionally pick a **Pad from** account — in a Zhang ledger this writes `balance … with pad`, while in a Beancount ledger it writes a padding transaction for the difference together with a `balance` assertion (see [Assert balances in the web UI](/guides/balances/#assert-balances-in-the-web-ui)).
   - **Mask current balance**: hides current ledger balances while you enter real statement amounts so you are not biased during reconciliation.
   - **Highlight mismatches**: flags rows where the typed balance differs from the current ledger balance and summarizes the mismatch count before you submit.
 - Quick shortcuts to **Raw Editing** and **Query** also live here for convenience.
@@ -154,7 +154,8 @@ See [Querying](/guides/querying/) and the [Query Language Reference](/reference/
 - **Install the app (PWA)**: an inline card at the top of Settings shows whether Zhang is already running as an installed app, offers a one-click **Install** button when supported by your browser, or displays step-by-step "Add to Home Screen" instructions for iOS and Android.
 - **General**: switch interface **Language** (**English** or **中文**) and **Theme** (**Light**, **Dark**, or **System**). Preferences are stored per browser.
 - **Passkeys**: when passkey authentication is enabled on the server, register new passkeys (Face ID, Touch ID, Windows Hello, or hardware security keys), view when each passkey was added, and remove passkeys you no longer need. See [Authentication](/deployment/authentication/#passkeys).
-- **Ledger**: displays the ledger's `title`, `operating_currency`, Zhang server version and build date, an **Upgrade guide** prompt when a newer version is available, a **Reload ledger** button, and a link to the GitHub repository.
+- **Ledger**: displays the ledger's `title`, `operating_currency`, Zhang server version and build date, an **Upgrade guide** prompt when a newer version is available, and a **Reload ledger** button.
+- **GitHub repository**: direct link to the `zhang-accounting/zhang` repository for source code, issues, and contributions.
 - **Options**: read-only table of every `option` directive active in your ledger.
 - **Plugins**: lists all plugins loaded by the server with their version, plugin type, and an **Open** button for router plugins that expose their own routes. See [Plugins](/guides/plugins/).
 - **API documentation**: direct links to the server's live **OpenAPI JSON** (`/openapi.json`), **Swagger UI** (`/swagger`), and **Scalar** (`/scalar`) documentation. See [HTTP API](/reference/http-api/).
