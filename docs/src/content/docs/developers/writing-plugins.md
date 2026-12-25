@@ -410,7 +410,8 @@ registers, so the tables are known before any analysis runs:
   stay empty. When **both `consumes` and `open_meta` are empty or omitted**, the plugin is a **general ledger
   analyzer**: Zhang calls `analyze` on every loaded ledger (with `records: []`), so the plugin can inspect postings and
   accounts directly through BQL — for example reading posting-level metadata with `meta('…')` and running account
-  balances with `account_balance`.
+  balances with `account_balance`. Note that Zhang 0.3.4 and earlier silently skip analyzers whose `consumes` and
+  `open_meta` are both empty; general ledger analyzers require a release after 0.3.4.
 - **`diagnostics`**: the kinds it may report. Any other kind fails the analysis. An analyzer that only emits
   diagnostics (for example targeting transactions via `{"txn": "<id>"}`) does not need to declare any `tables`,
   `columns`, or `queries`.

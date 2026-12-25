@@ -263,7 +263,8 @@ impl AnalysisFailure {
 pub enum Place {
     /// the directive at this index of [`Ledger::directives`]
     Directive(usize),
-    /// the plugin's directive, or for a default plugin the first directive it reads
+    /// the plugin's directive, or for a default plugin the first directive it reads (or the ledger's first directive
+    /// for a general ledger analyzer)
     Plugin,
 }
 
@@ -432,7 +433,7 @@ fn last_transaction(ledger: &Ledger) -> Option<abi::EntryAt> {
 /// analyzer (declaring neither `consumes` nor `open_meta`), and otherwise a record of a kind it consumes or an `open`
 /// with metadata it reads. When `false`, the analyzer is not called and its tables are empty.
 pub fn reads_something(ledger: &Ledger, manifest: &abi::Manifest, input: &abi::Input) -> bool {
-    if manifest.consumes.is_empty() && manifest.open_meta.is_empty() {
+    if manifest.is_general_ledger() {
         return true;
     }
     !input.records.is_empty() || manifest.open_meta.iter().any(|key| !ledger.open_meta_accounts(key).is_empty())
@@ -446,7 +447,7 @@ pub fn plugin_span(ledger: &Ledger, directive_span: &SpanInfo, manifest: Option<
         return Some(directive_span.clone());
     }
     let manifest = manifest?;
-    if manifest.consumes.is_empty() && manifest.open_meta.is_empty() {
+    if manifest.is_general_ledger() {
         return ledger.directives.first().map(|directive| directive.span.clone());
     }
     ledger
@@ -589,7 +590,7 @@ impl Reported {
     }
 
     /// Add `diagnostics`, of an analyzer whose own diagnostics go to `plugin_span` (none for a default plugin the ledger
-    /// gives nothing to read), of `directives`.
+    /// gives nothing to read, or for a general ledger default plugin on an empty ledger), of `directives`.
     pub fn add(&mut self, diagnostics: Vec<Diagnostic>, plugin_span: Option<&SpanInfo>, directives: &[Spanned<Directive>]) {
         for diagnostic in diagnostics {
             match (diagnostic.place, diagnostic.phase) {
@@ -880,6 +881,13 @@ mod test {
         assert!(reads_something(&rich, &consumes_only, &input(&rich, &consumes_only)));
         assert!(reads_something(&rich, &open_meta_only, &input(&rich, &open_meta_only)));
         assert!(reads_something(&rich, &both, &input(&rich, &both)));
+
+        // an empty ledger still triggers a general ledger analyzer without panicking
+        let empty = load("");
+        let empty_input = input(&empty, &general);
+        assert!(reads_something(&empty, &general, &empty_input));
+        assert_eq!(empty_input.last_transaction, None);
+        assert_eq!(plugin_span(&empty, &SpanInfo::default(), Some(&general)), None);
     }
 
     #[test]

@@ -261,6 +261,13 @@ pub struct Manifest {
     pub queries: Vec<QueryManifest>,
 }
 
+impl Manifest {
+    /// Whether the analyzer declares neither `consumes` nor `open_meta` and therefore runs on every loaded ledger.
+    pub fn is_general_ledger(&self) -> bool {
+        self.consumes.is_empty() && self.open_meta.is_empty()
+    }
+}
+
 /// A kind of diagnostic an analyzer may report, and where the host places it in the ledger's errors.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticDecl {

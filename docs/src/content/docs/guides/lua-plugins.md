@@ -186,7 +186,7 @@ return M
 
 `SELECT item, balance FROM #shop_items` then reads the table, and an amount no price converts is a [`PluginError`](/reference/error-codes/#pluginerror) of the kind `Unpriced` on its `custom` directive.
 
-- **When `analyze` runs**: if the manifest declares a non-empty `consumes` or `open_meta`, Zhang skips calling `analyze` when the ledger has no matching record and no `open` directive with any of those keys. If both `consumes` and `open_meta` are empty or omitted, the script is a **general ledger analyzer** and runs on every loaded ledger with `input.records` empty, so it can inspect postings directly through BQL — for example reading posting-level metadata (`meta('…')`) and running account balances (`account_balance`).
+- **When `analyze` runs**: if the manifest declares a non-empty `consumes` or `open_meta`, Zhang skips calling `analyze` when the ledger has no matching record and no `open` directive with any of those keys. If both `consumes` and `open_meta` are empty or omitted, the script is a **general ledger analyzer** and runs on every loaded ledger with `input.records` empty, so it can inspect postings directly through BQL — for example reading posting-level metadata (`meta('…')`) and running account balances (`account_balance`). Zhang 0.3.4 and earlier silently skip analyzers with both `consumes` and `open_meta` empty, so general ledger analyzers require a release after 0.3.4.
 - **What `analyze` gets**: the records of the kinds it consumes (empty for a general ledger analyzer), in the order Zhang processed the ledger, and the ledger's settings: `input.records[i]` with `kind`, `seq`, `date`, `time`, `has_time`, `timestamp` (and `written_time`, the time as written, for a time a daylight-saving change skips, which `time` and `timestamp` read an hour later), `fields` (`fields.values` for a `custom` directive), `meta`, `file` and `line`, `input.ledger` with `title`, `operating_currency` and `timezone`, and `input.last_transaction`, the ledger's last transaction (`seq` and `date`; `nil` without transactions).
 - **What it reads**: the ledger through `zhang.query`, `zhang.query_params` and `zhang.query_schema`, each query with the limits of `POST /api/query`, at most 10,000 of them; `zhang.ledger_info`; `zhang.convert`; and `zhang.now`, the time of the load, which makes the ledger depend on the date. `#errors` and the `errors` and `balanced` columns are refused while it analyses, and so are its own tables. It reads no file, reaches no network and writes nothing: `zhang.query_builtin`, `zhang.read_file`, `zhang.list_dir` and `zhang.write` raise, and what it reports with `zhang.emit_error` is only logged.
 - **What it returns**: a table of the shape of the output, `diagnostics`, `tables`, `series` and `labels` — all optional, so a diagnostics-only analyzer can omit `tables`, `columns`, and `queries` from its manifest and return `{ diagnostics = { … } }` (for example binding each diagnostic to a transaction with `target = { txn = id }`). A cell is a string, an integer, a boolean, a list of strings for a set, a decimal value or a string for a decimal, `{ number = …, currency = … }` (or `{ "12.50", "CNY" }`) for an amount, or `json.null`; a float in a decimal or an amount is refused, and so is a decimal of more than 1000 digits written out in full, before and after its point together. A row of a record table may be the list of its cells in the order of the columns, then maybe its metadata, which is shorter to write and to read; a series fact after a partition's first may leave out the cells it carries and its `$meta`, which it then takes from the fact before it (`["$meta"] = {}` gives it none). The shorter forms need zhang 0.3.0 or later, the first release with analyzers. Where the output has a map, Lua's empty `{}` is written as an object, `json.object()` is not needed: the output itself, `tables`, `series`, `labels`, a row and its `$meta`, a partition's `key`, a label's `params`, a diagnostic's `target` and `metas`. A series partition's `until` is a Lua keyword: write `["until"] = "2024-11-01"`.
@@ -212,14 +212,14 @@ function M.analyze()
   local diagnostics = {}
   for _, row in ipairs(rows) do
     local txn_id, account, expected, actual = row[1], row[2], row[3], row[4]
+    -- this minimal example checks only plain "<number> CNY" values and skips other formats
     local expected_num = expected:match("^([+-]?%d+%.?%d*)%s+CNY$")
-    local actual_num = actual == json.null and "0" or actual
-    if expected_num and d(actual_num) ~= d(expected_num) then
+    if expected_num and d(actual) ~= d(expected_num) then
       diagnostics[#diagnostics + 1] = {
         kind = "BalanceMismatch",
         target = { txn = txn_id },
-        metas = { account = account, expected = expected_num, actual = actual_num },
-        message = account .. " expected " .. expected_num .. " CNY, got " .. actual_num .. " CNY",
+        metas = { account = account, expected = expected_num, actual = actual },
+        message = account .. " expected " .. expected_num .. " CNY, got " .. actual .. " CNY",
       }
     end
   end

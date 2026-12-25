@@ -383,9 +383,7 @@ fn load_errors_anchor_consistently_at_entry_line_zero_without_blaming_healthy_pl
     }
 }
 
-#[test]
-fn general_ledger_analyzer_publishes_transaction_diagnostics_in_lsp() {
-    const AUDIT_LUA: &str = r#"
+const GENERAL_LEDGER_AUDIT_LUA: &str = r#"
 local d = zhang.decimal
 local M = {
   name = "ledger_audit",
@@ -403,24 +401,24 @@ function M.analyze()
   for _, row in ipairs(rows) do
     local txn_id, account, expected_text, actual = row[1], row[2], row[3], row[4]
     local expected_num = expected_text:match("^([+-]?%d+%.?%d*)%s+CNY$")
-    if expected_num ~= nil then
-      local actual_num = actual == json.null and "0" or actual
-      if d(actual_num) ~= d(expected_num) then
-        diagnostics[#diagnostics + 1] = {
-          kind = "BalanceMismatch",
-          target = { txn = txn_id },
-          metas = { account = account, expected = expected_num, actual = actual_num },
-          message = account .. " expected " .. expected_num .. " CNY, got " .. actual_num .. " CNY",
-        }
-      end
+    if expected_num ~= nil and d(actual) ~= d(expected_num) then
+      diagnostics[#diagnostics + 1] = {
+        kind = "BalanceMismatch",
+        target = { txn = txn_id },
+        metas = { account = account, expected = expected_num, actual = actual },
+        message = account .. " expected " .. expected_num .. " CNY, got " .. actual .. " CNY",
+      }
     end
   end
   return { diagnostics = diagnostics }
 end
 return M
 "#;
+
+#[test]
+fn general_ledger_analyzer_publishes_transaction_diagnostics_in_lsp() {
     let dir = CanonicalTempDir::new();
-    std::fs::write(dir.path().join("ledger_audit.lua"), AUDIT_LUA).expect("write analyzer");
+    std::fs::write(dir.path().join("ledger_audit.lua"), GENERAL_LEDGER_AUDIT_LUA).expect("write analyzer");
     let main_path = dir.path().join("main.zhang");
     let main_text = concat!(
         "option \"features.plugin\" \"true\"\n",
