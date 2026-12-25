@@ -109,12 +109,14 @@ export default defineConfig({
           label: 'Reference',
           translations: { 'zh-CN': '参考' },
           items: [
+            'reference/syntax',
             {
               label: 'Directives',
               translations: { 'zh-CN': '指令' },
               items: [{ autogenerate: { directory: 'reference/directives' } }],
             },
             'reference/cli',
+            'reference/http-api',
             'reference/query-language',
             'reference/builtin-queries',
             'reference/error-codes',
@@ -123,7 +125,13 @@ export default defineConfig({
         {
           label: 'Developers',
           translations: { 'zh-CN': '开发者' },
-          items: [{ autogenerate: { directory: 'developers' } }],
+          // Keep completed internal RFC/baseline docs accessible by direct URL without listing
+          // them in the public sidebar.
+          items: [
+            'developers/writing-plugins',
+            'developers/project-structure',
+            'developers/testing',
+          ],
         },
       ],
     }),

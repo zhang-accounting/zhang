@@ -24,7 +24,7 @@ description: 把张记账从 0.2 升级到 0.3 时，账本、插件和调用 AP
 | 写入条目（`allowed_writes`） | `zhang serve --plugins write` 或 `ZHANG_PLUGINS=write` |
 | 超过 256 MiB 的内存 | `ZHANG_PLUGIN_MAX_MEMORY` |
 
-`--plugins off`（`ZHANG_PLUGINS=off`）不加载任何插件。每项设置的说明见[服务器允许的范围](/zh-cn/guides/plugins/#服务器允许的范围)。插件的 HTTP 请求也不再跟随重定向，不再使用环境中的代理设置，并且永远不会访问回环、私有或链路本地地址。
+`--plugins off`（`ZHANG_PLUGINS=off`）不加载任何插件，并在每条声明的 `plugin` 指令上报告 [`PluginsDisabled`](/zh-cn/reference/error-codes/#pluginsdisabled)。每项设置的说明见[服务器允许的范围](/zh-cn/guides/plugins/#服务器允许的范围)。插件的 HTTP 请求也不再跟随重定向，不再使用环境中的代理设置，并且永远不会访问回环、私有或链路本地地址。
 
 **`ZHANG_PLUGINS=off` 也会关闭预算。** 预算由官方插件 `zhang:budget` 解释：每个账本都有它，不需要 `plugin` 指令，也不受 `features.plugin` 选项影响，而运维者的开关会像停止其他插件一样停止它。以 `--plugins off` 或 `ZHANG_PLUGINS=off` 运行的服务器会在启动时记录预算已关闭；预算页面和查询会返回预算表不可用的错误，错误列表会显示一个 [`ExtensionUnavailable`](/zh-cn/reference/error-codes/#extensionunavailable) 错误。查询函数 `account_budgets()` 仍然会返回结果，因为它只读取账户 `open` 指令的 `budget` 元数据。预算需要 `ZHANG_PLUGINS` 为 `read`（默认值）或 `write`。
 
@@ -55,7 +55,7 @@ description: 把张记账从 0.2 升级到 0.3 时，账本、插件和调用 AP
 启动 0.3，打开网页界面，查看**总览**页面上的错误列表。下面是 0.2 的账本最可能遇到的错误和行为变化；每种错误的修复方法见[错误码](/zh-cn/reference/error-codes/)。
 
 - **没有 [`timezone` 选项](/zh-cn/reference/directives/options/#timezone)的账本先从 `TZ` 读取时区，最后回退到 UTC，而不再是 UTC+8。** 以前张记账只读取系统的时区，读取不到时使用 `Asia/Hong_Kong`（UTC+8），并在每次启动时记录 `cannot get timezone, fall back to use GMT+8`。Docker 镜像就是这种情况，因为镜像中没有系统时区：现在这样的账本在镜像中使用 UTC。依赖时区的一切都会随之变化：“今天”和“本月”（预算页面、报表、查询中的 `today()`）、在网页界面中记录的交易的时间，以及账本中写下的日期或时间所代表的时刻（查询中的 `timestamp` 列、插件读取的时间）。如果你依赖了这个回退，请在账本中写上这个选项，例如 `option "timezone" "Asia/Shanghai"`，或者把你的时区传给容器，例如 `-e TZ=Asia/Shanghai`。`TZ` 接受 IANA 名称（`UTC0` 这样的 POSIX 规则会被忽略并给出警告），并且只在服务器启动时读取一次：修改之后需要重启。在设置了 `TZ` 的机器上，`TZ` 现在优先于系统的时区；选项又优先于两者。服务器会在启动时记录这样的账本使用哪个时区，以及它的来源。
-- **账户的生命周期。** 对尚未开设的账户的记账行、`pad` 或 `balance … with pad` 会报告为 [`AccountDoesNotExist`](/zh-cn/reference/error-codes/#accountdoesnotexist)，账户 `close` 之后的会报告为 [`AccountClosed`](/zh-cn/reference/error-codes/#accountclosed)。账户名中的笔误会以这种方式暴露出来。不带时间的 `close` 在当天结束时生效。
+- **账户的生命周期。** 对尚未开设的账户的记账行、`pad` 或 `balance … with pad` 会报告为 [`AccountDoesNotExist`](/zh-cn/reference/error-codes/#accountdoesnotexist)，账户 `close` 之后的会报告为 [`AccountClosed`](/zh-cn/reference/error-codes/#accountclosed)。账户名中的笔误会以这种方式暴露出来。不带时间的 `close` 在当天结束时生效，在 `close` 之后再次 `open` 会重新开启该账户。
 - **账户的商品。** 开立时列出了商品的账户（例如 `open Assets:Bank USD`）只接受这些商品：使用其他商品的记账行或余额断言会报告为 [`CommodityNotAllowed`](/zh-cn/reference/error-codes/#commoditynotallowed)，与 Beancount 一致。把该商品加进 `open`，或者不写列表。
 - **余额断言不再改变余额。** 不成立的[余额断言](/zh-cn/reference/directives/balance/)仍然报告为 [`AccountBalanceCheckError`](/zh-cn/reference/error-codes/#accountbalancecheckerror)，但余额、报表和补齐都以记账行为准。请修正记账行，或者用 `pad` 或 `balance … with pad` 有意地调整余额。
 - **断言包含子账户。** 对 `Assets:Bank` 的余额断言包含 `Assets:Bank:Checking` 等子账户，与 Beancount 一致。请重新检查父账户上的断言。
@@ -65,7 +65,7 @@ description: 把张记账从 0.2 升级到 0.3 时，账本、插件和调用 AP
 - **记账方法。** 使用不受支持的记账方法（`NONE`、`AVERAGE`、`AVERAGE_ONLY`）的账户会报告 [`UnsupportedBookingMethod`](/zh-cn/reference/error-codes/#unsupportedbookingmethod)，使用无效记账方法的会报告 [`ParseInvalidMeta`](/zh-cn/reference/error-codes/#parseinvalidmeta)；账户以默认方法加载，而不是让加载中止。见[记账方法](/zh-cn/reference/directives/account/)。
 - **`.zhang` 文件中的注释。** 记账行可以带有自己的标记，所以以 `*` 开头的行不再是注释，会解析失败。请用 `;` 作为注释行的开头。
 - **包含。** 没有匹配到任何文件、或者指向账本之外的 `include` 会报告为 [`IncludeNotFound`](/zh-cn/reference/error-codes/#includenotfound)，账本的其余部分照常加载。
-- **补齐与预算。** 没有补齐任何金额的补齐会报告 [`UnusedPad`](/zh-cn/reference/error-codes/#unusedpad)；预算 `budget-close` 之后的记账行不再计入（[`BudgetClosed`](/zh-cn/reference/error-codes/#budgetclosed)）；同名的第二个 `budget` 会报告 [`DefineDuplicatedBudget`](/zh-cn/reference/error-codes/#defineduplicatedbudget)。
+- **补齐与预算。** 没有补齐任何金额的补齐会报告 [`UnusedPad`](/zh-cn/reference/error-codes/#unusedpad)；对持有成本批次的账户执行补齐会报告 [`PadWithCost`](/zh-cn/reference/error-codes/#padwithcost)；预算 `budget-close` 之后的记账行不再计入（[`BudgetClosed`](/zh-cn/reference/error-codes/#budgetclosed)）；同名的第二个 `budget` 会报告 [`DefineDuplicatedBudget`](/zh-cn/reference/error-codes/#defineduplicatedbudget)。
 - **Beancount 账本中的新条目**写入 `.bean` 文件：`directive_output_path` 的默认值是 `data/{{year}}/{{month_str}}.{{ext}}`。
 - **只读文件。** 张记账保存本地文件时，先在旁边写一个临时文件，再把它重命名为原文件。张记账无权写入的文件会以 HTTP 403 拒绝，而不会只写了一半；有硬链接的文件仍然原地写入。
 
@@ -90,7 +90,8 @@ description: 把张记账从 0.2 升级到 0.3 时，账本、插件和调用 AP
 - **账户流水**包含该账户的子账户。
 - **凭据。** 未认证的请求会得到 401，但不带 `WWW-Authenticate` 质询：每个请求都要以 HTTP Basic 请求头发送密码，或者以 `Authorization: Bearer` 发送会话令牌。见[身份认证](/zh-cn/deployment/authentication/)。
 - **错误**是 JSON `{"message": …}`，未知的 `/api` 路径会得到 JSON 格式的 404。
-- **命令行。** `zhang parse` 和 `zhang export` 已移除；`zhang serve` 和 `zhang update` 保留。
+- **命令行。** `zhang parse` 和 `zhang export` 已在 0.3.0 中移除；`zhang serve` 和 `zhang update` 保留，后续 0.3.x 版本新增了 [`zhang plugin`](/zh-cn/reference/cli/#zhang-plugin)（0.3.2）和 [`zhang lsp`](/zh-cn/reference/cli/#zhang-lsp)（0.3.4）。
+- **语言绑定。** 未发布过的 Python 绑定已移除，`zhang-wasm` 包移除了 `greet()` 和 `ParseResult.store()`（可用 `ParseResult.lots()` 查看批次）。
 
 ## 登录
 

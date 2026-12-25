@@ -130,7 +130,7 @@ What a plugin sees:
 
 ## Quickstart with the Rust SDK
 
-`zhang-plugin-sdk` lives in the Zhang repository and is versioned with it; it is not on crates.io yet. Pin it to the Zhang release you run: the directives cross the boundary in `zhang-ast`'s JSON shape, and a plugin built against an older `zhang-ast` cannot read a directive kind a newer Zhang added. Zhang keeps the kinds added since ABI v1 (the `pad` directive) away from v1 plugins.
+`zhang-plugin-sdk` lives in the Zhang repository and is not on crates.io yet; its Cargo crate version stays fixed at `0.1.0`, so pin the git dependency to the Zhang release tag (`tag = "vX.Y.Z"`) you run: the directives cross the boundary in `zhang-ast`'s JSON shape, and a plugin built against an older `zhang-ast` cannot read a directive kind a newer Zhang added. Zhang keeps the kinds added since ABI v1 (the `pad` directive) away from v1 plugins.
 
 1. Create a library crate and make it a `cdylib`:
 
@@ -205,7 +205,7 @@ What the SDK offers:
 
 | Module | For |
 |---|---|
-| `plugin!` | the exports, with typed handlers: `fn(Stream) -> Result<Stream, Error>`, `fn(Spanned<Directive>) -> Result<Stream, Error>`, `fn(Request) -> Result<Response, Error>` |
+| `plugin!` | the exports, with typed handlers: `processor` (`fn(Stream) -> Result<Stream, Error>`), `mapper` (`fn(Spanned<Directive>) -> Result<Stream, Error>`), `router` (`fn(Request) -> Result<Response, Error>`), and `analyzer` / `manifest` (`fn(Input) -> Result<Output, Error>` / `fn() -> Manifest`) |
 | `config` | `Config::load()`, `get` (flat keys), `abi`, `plugin` (arguments and multi-valued meta), `meta`, `option`, `seed`, `resolve`, and `Values` to parse numbers, amounts, dates, booleans and accounts |
 | `custom` | `entries(name, &stream)` and `latest(…)` for [`custom` config](#config-in-custom-directives) |
 | `clock` | `now()`, `today()`, `rng()`, `rng_for(&directive)` |
@@ -213,9 +213,11 @@ What the SDK offers:
 | `errors` | `emit_error(message)`, `emit_error_at(span, message, metas)` |
 | `prices` | `PriceMap::from_stream(&stream)`, `rate(base, quote, date)`, `convert(amount, target, date)` for [exchange rates](#exchange-rates) |
 | `realization` | `SparseRealization` for [selected account quantities and costs](#selected-account-balances) |
-| `router` | `Request`, `Response`, `query(bql)`, `query_with_params(bql, &Params)` with `Param` for user input, `schema()`, `ledger_info()` |
+| `router` | `Request`, `Response`, `query(bql)`, `query_with_params(bql, &Params)` with `Param` for user input, `query_builtin(name, &params)`, `schema()`, `ledger_info()`, `write_preview(&directives)`, `write_commit(&directives, token)` |
+| `analysis` | `Manifest`, `Input`, `Output`, `Diagnostic`, and `convert(&conversions)` for [analyzers](#analyzers) publishing diagnostics and query tables |
+| `decimal` | Zhang's exact decimal arithmetic (`add`, `sub`, `mul`, `div`, `mul_in_context`, `per_unit`—28 significant digits on division, matching Beancount) |
 
-On a native target the SDK still compiles: `plugin!` exports nothing and host functions answer `unavailable`, so `cargo test` runs your plugin logic without Zhang, with a `Config::from_map(...)` standing in for the host's config. Four complete plugins live in [`zhang-plugin-sdk/examples`](https://github.com/zhang-accounting/zhang/tree/main/zhang-plugin-sdk/examples): three processors (`guard`, `lots`, which shows the booked view, and `balances`, which records running quantities and costs) and a router. Zhang's own tests build and run them.
+On a native target the SDK still compiles: `plugin!` exports nothing and host functions answer `unavailable`, so `cargo test` runs your plugin logic without Zhang, with a `Config::from_map(...)` standing in for the host's config. Five complete plugins live in [`zhang-plugin-sdk/examples`](https://github.com/zhang-accounting/zhang/tree/main/zhang-plugin-sdk/examples): three processors (`guard`, `lots`, which shows the booked view, and `balances`, which records running quantities and costs), a router (`summary`), and an analyzer (`budget`). Zhang's own tests build and run them.
 
 ## Determinism
 

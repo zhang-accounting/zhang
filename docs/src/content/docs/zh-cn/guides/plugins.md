@@ -1,11 +1,11 @@
 ---
 title: 插件
-description: 用 plugin 指令在账本中启用 WASM 插件，为插件授予能力，并决定信任哪些插件。
+description: 用 plugin 指令在账本中启用 WebAssembly 与 Lua 插件，为插件授予能力，并决定信任哪些插件。
 sidebar:
   order: 7
 ---
 
-插件可以在不修改张记账本身的情况下为它增加功能。插件可以生成条目（周期性交易、分摊支出），按你自己的规则检查账本，或者提供自己的报表页面。插件是 WebAssembly（WASM）模块，张记账在加载账本时在沙箱中运行它们。
+插件可以在不修改张记账本身的情况下为它增加功能。插件可以生成条目（周期性交易、分摊支出），按你自己的规则检查账本，或者提供自己的报表页面或 HTTP API。插件可以是 WebAssembly（WASM）模块或 Lua 脚本，张记账会在加载账本或处理请求时在沙箱中运行它们。
 
 本指南介绍如何使用插件。要编写插件，见[编写插件](/zh-cn/developers/writing-plugins/)。这条指令的确切语法见 [`plugin`](/zh-cn/reference/directives/plugin/)。
 

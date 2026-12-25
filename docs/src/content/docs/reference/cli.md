@@ -34,7 +34,7 @@ zhang [OPTIONS] <COMMAND>
 - **Validation behavior**:
   - Invalid `ZHANG_PLUGINS` or `ZHANG_PLUGIN_*` values stop `zhang serve` immediately with exit code `1` naming the variable so security and resource limits are never silently dropped.
   - An `--auth` / `ZHANG_AUTH` value without a `:` separator is ignored; an empty `ZHANG_PASSKEY` is ignored; an unrecognized `ZHANG_DATA_SOURCE` falls back to `fs`.
-  - An invalid `TZ` or `ZHANG_QUERY_MAX_RESULT_VALUES` logs a warning and falls back to the default; an unusable or refused `ZHANG_PLUGIN_CACHE_DIR` logs a warning and runs plugins without disk caching.
+  - An invalid `TZ` or `ZHANG_QUERY_MAX_RESULT_VALUES` logs a warning and falls back to the default; an unusable or refused `ZHANG_PLUGIN_CACHE_DIR` logs a warning and runs `zhang serve` without disk caching, whereas `zhang plugin install` and a `zhang plugin fetch` that needs to download exit with an error when the cache is disabled or unwritable.
 
 ---
 
@@ -153,11 +153,11 @@ zhang lsp [OPTIONS]
 | `ZHANG_DATA_SOURCE` | `fs` | `serve`, `plugin` | Storage backend: `fs`, `s3`, `web-dav`, or `github`. Overridden by `--source`. |
 | `ZHANG_S3_BUCKET` | required for `s3` | `serve`, `plugin` | S3 bucket name. |
 | `ZHANG_S3_ROOT` | `/` | `serve`, `plugin` | Root prefix inside the bucket. |
-| `ZHANG_S3_ENDPOINT` | provider default | `serve`, `plugin` | Custom S3-compatible endpoint URL (e.g. Cloudflare R2, MinIO). |
-| `ZHANG_S3_REGION` | provider default | `serve`, `plugin` | S3 region (e.g. `us-east-1` or `auto` for R2). |
-| `ZHANG_S3_ACCESS_KEY_ID` | none | `serve`, `plugin` | S3 access key ID. |
-| `ZHANG_S3_SECRET_ACCESS_KEY` | none | `serve`, `plugin` | S3 secret access key. |
-| `ZHANG_S3_SESSION_TOKEN` | none | `serve`, `plugin` | Temporary STS session token, if required. |
+| `ZHANG_S3_ENDPOINT` | `AWS_ENDPOINT_URL` / `AWS_ENDPOINT` / `AWS_S3_ENDPOINT`, else `https://s3.amazonaws.com` | `serve`, `plugin` | Custom S3-compatible endpoint URL (e.g. Cloudflare R2, MinIO). |
+| `ZHANG_S3_REGION` | `AWS_REGION` / `AWS_DEFAULT_REGION` (required if all unset) | `serve`, `plugin` | S3 region (e.g. `us-east-1` or `auto` for R2). Startup fails if none of the three is set. |
+| `ZHANG_S3_ACCESS_KEY_ID` | AWS credential chain | `serve`, `plugin` | S3 access key ID. Falls back to `AWS_ACCESS_KEY_ID` / `~/.aws` / instance metadata when unset. |
+| `ZHANG_S3_SECRET_ACCESS_KEY` | AWS credential chain | `serve`, `plugin` | S3 secret access key. Falls back to `AWS_SECRET_ACCESS_KEY` / `~/.aws` / instance metadata when unset. |
+| `ZHANG_S3_SESSION_TOKEN` | AWS credential chain | `serve`, `plugin` | Temporary STS session token, if required. Falls back to the AWS credential chain when unset. |
 | `ZHANG_S3_VIRTUAL_HOST_STYLE` | off | `serve`, `plugin` | Set to `true` or `1` to enable virtual-host-style S3 URLs. |
 | `ZHANG_WEBDAV_ENDPOINT` | required for `web-dav` | `serve`, `plugin` | WebDAV server base URL. |
 | `ZHANG_WEBDAV_ROOT` | required for `web-dav` | `serve`, `plugin` | Ledger root path on the WebDAV server. |
@@ -191,7 +191,7 @@ See [Authentication](/deployment/authentication/).
 | `ZHANG_PLUGIN_REMOTE_HOSTS` | `*` | `serve`, `plugin` | Public HTTPS hosts allowed when downloading SHA-256 pinned remote plugins on cache miss. `*` allows any public HTTPS host; `none` or empty (`""`) enforces offline cache-only loading; comma-separated patterns restrict the initial URL and every redirect hop. |
 | `ZHANG_PLUGIN_MAX_TIMEOUT` | `30s` | `serve` | Maximum duration for a single plugin call (and combined analyzer budget per load). Accepts whole seconds (`90`) or `ms`/`s`/`m`/`h` up to `24h`. |
 | `ZHANG_PLUGIN_MAX_MEMORY` | `256MiB` | `serve` | Maximum linear memory per plugin instance (rounded down to 64 KiB Wasm pages; Lua heap gets this minus 32 MiB, or minus 25% below 128 MiB). Accepts bytes or `KiB`/`MiB`/`GiB` (`K`/`M`/`G`/`KB`/`MB`/`GB`). |
-| `ZHANG_PLUGIN_CACHE_DIR` | `$XDG_CACHE_HOME/zhang` or `~/.cache/zhang` | `serve`, `plugin`, `lsp` (`--plugins all`) | Directory for compiled Wasmtime code (`zhang-wasmtime-cache`, ~128 MiB soft limit) and cached remote plugins (`remote/`, up to 128 MiB / 64 files). Set to `""` to disable disk caching. Refused if overlapping the served ledger directory. |
+| `ZHANG_PLUGIN_CACHE_DIR` | `$XDG_CACHE_HOME/zhang` or `~/.cache/zhang` | `serve`, `plugin`, `lsp` (`read` reads pre-cached remote plugins; `all` reads and writes) | Directory for compiled Wasmtime code (`zhang-wasmtime-cache`, ~128 MiB soft limit) and cached remote plugins (`remote/`, up to 128 MiB / 64 files). Set to `""` to disable disk caching. Refused if overlapping the served ledger directory. |
 | `ZHANG_PLUGIN_MAX_BODY` | `4MiB` | `serve` | Maximum HTTP request body size accepted by router plugins (`413` above this limit). |
 | `ZHANG_PLUGIN_MAX_CONCURRENCY` | `4` | `serve` | Concurrent requests handled per router plugin (positive integer; up to 16 additional requests wait up to 5 seconds before returning `503` with `Retry-After`). |
 

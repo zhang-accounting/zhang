@@ -1,11 +1,11 @@
 ---
 title: Using Plugins
-description: Enable WASM plugins in a ledger with the plugin directive, grant them capabilities and decide which plugins to trust.
+description: Enable WebAssembly and Lua plugins in a ledger with the plugin directive, grant them capabilities and decide which plugins to trust.
 sidebar:
   order: 7
 ---
 
-Plugins add behavior to Zhang without changing Zhang itself. A plugin can generate entries (recurring transactions, split expenses), check your ledger against your own rules, or serve a report page of its own. Plugins are WebAssembly (WASM) modules that Zhang runs in a sandbox while it loads your ledger.
+Plugins add behavior to Zhang without changing Zhang itself. A plugin can generate entries (recurring transactions, split expenses), check your ledger against your own rules, or serve a report page or HTTP API of its own. Plugins are WebAssembly (WASM) modules or Lua scripts that Zhang runs in a sandbox while loading your ledger or handling requests.
 
 This guide is for using plugins. To write one, see [Writing Plugins](/developers/writing-plugins/). The exact syntax of the directive is in [Plugin](/reference/directives/plugin/).
 

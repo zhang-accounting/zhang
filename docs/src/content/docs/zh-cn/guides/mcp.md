@@ -107,7 +107,7 @@ plugin "https://github.com/zhang-accounting/zhang/releases/download/mcp-v0.5.0/z
 | 新增内置查询（`zhang.query_builtin`）、新 BQL 函数或新 `zhang.*` Lua 宿主 API | 不可以 | 需要 |
 | 修改 HTTP 请求头转发白名单或宿主能力边界 | 不可以 | 需要 |
 
-在早于 Lua 插件运行时的旧版张记账（例如 0.2.x）上，账本会直接加载失败并在错误中指出脚本或缺失的宿主函数；在带有 Lua 运行时但缺少 `zhang.query_builtin`（Lua API version 1）的张记账上，请求会返回 HTTP `501` 并提示所需最低宿主版本；当新宿主通过 `zhang.supported_writes` 上报支持的写入类型时，新版 `mcp.lua` 会自动隐藏老宿主不支持的写入工具（优雅降级；在张记账 `0.3.1` 及更早版本上回退集严格收紧为 `transaction`、`open` 和 `price`，不会暴露新增的编辑、删除与详情工具）。在插件内置之前发布的张记账会对 `plugin "zhang:mcp"` 回答 `"plugin module not found: zhang:mcp"`，在该类版本上请直接运行脚本副本。
+在早于 Lua 插件运行时的旧版张记账（例如 0.2.x）上，账本会直接加载失败并在错误中指出脚本或缺失的宿主函数；在带有 Lua 运行时但 Lua API 版本低于 1 或缺少 `zhang.query_builtin` 的张记账上，请求会返回 HTTP `501` 并提示所需最低宿主版本；当新宿主通过 `zhang.supported_writes` 上报支持的写入类型时，新版 `mcp.lua` 会自动隐藏老宿主不支持的写入工具（优雅降级；在张记账 `0.3.1` 及更早版本上回退集严格收紧为 `transaction`、`open` 和 `price`，不会暴露新增的编辑、删除与详情工具）。在插件内置之前发布的张记账会对 `plugin "zhang:mcp"` 回答 `"plugin module not found: zhang:mcp"`，在该类版本上请直接运行脚本副本。
 
 ## 连接客户端
 

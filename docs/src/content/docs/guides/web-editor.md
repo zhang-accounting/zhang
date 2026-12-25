@@ -84,7 +84,7 @@ Cached fold ranges remap smoothly across edits so gutter controls do not flicker
 
 Click **Outline** in the editor header (which also displays the number of symbols in the current file) or press <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> (macOS) / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd> (Windows/Linux) to open the file outline popover:
 
-- Filter symbols by name, detail, directive kind (`txn`, `open`, `close`, `commodity`, `price`, `balance`, `pad`, `b-add`, `b-xfer`, `b-close`, etc.), date, or 1-based line number (for example, `L42` or `42`).
+- Filter symbols by name, detail, directive kind (`transaction`, `open`, `close`, `commodity`, `price`, `balance`, `pad`, `budget`, `budget-add`, `budget-transfer`, `budget-close`, etc.—UI badges abbreviate four of these to `txn`, `b-add`, `b-xfer`, and `b-close`, while filtering matches the full kind name), date, or 1-based line number (for example, `L42` or `42`).
 - Navigate results with <kbd>↑</kbd>/<kbd>↓</kbd> and press <kbd>Enter</kbd> (IME-safe) or click an entry to jump straight to that line. Press <kbd>Esc</kbd> to close.
 
 ## Go to definition

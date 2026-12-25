@@ -84,7 +84,7 @@ Web Worker 与 `.wasm` 模块仅在你访问 `/edit` 时才会懒加载。浏览
 
 点击编辑器顶部的**大纲**按钮（同时显示当前文件的符号总数），或按 <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>（macOS）/ <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>（Windows/Linux）打开大纲浮层：
 
-- 支持按符号名称、详情、指令类型（`txn`、`open`、`close`、`commodity`、`price`、`balance`、`pad`、`b-add`、`b-xfer`、`b-close` 等）、日期或行号（例如 `L42` 或 `42`）实时筛选。
+- 支持按符号名称、详情、指令类型（`transaction`、`open`、`close`、`commodity`、`price`、`balance`、`pad`、`budget`、`budget-add`、`budget-transfer`、`budget-close` 等；界面徽章会将其中四类缩写为 `txn`、`b-add`、`b-xfer`、`b-close`，筛选时请使用原始完整类型名）、日期或行号（例如 `L42` 或 `42`）实时筛选。
 - 使用 <kbd>↑</kbd>/<kbd>↓</kbd> 选择条目并按 <kbd>Enter</kbd>（兼容输入法，确认中文候选词不会误触发跳转）或鼠标点击，即可直达对应行；按 <kbd>Esc</kbd> 关闭。
 
 ## 跳转到定义

@@ -130,7 +130,7 @@ plugin "plugins/receipts.wasm"
 
 ## 使用 Rust SDK 快速上手
 
-`zhang-plugin-sdk` 位于张记账仓库中，与张记账一起发布版本；它还没有发布到 crates.io。请把它固定到你所运行的张记账发布版：指令以 `zhang-ast` 的 JSON 结构跨越边界传递，基于较旧 `zhang-ast` 构建的插件无法读取较新张记账新增的指令类型。张记账不会把 ABI v1 之后新增的类型（`pad` 指令）交给 v1 插件。
+`zhang-plugin-sdk` 位于张记账仓库中，还没有发布到 crates.io；它的 Cargo crate 版本号固定为 `0.1.0`，请通过 Git tag（`tag = "vX.Y.Z"`）固定到你所运行的张记账发布版：指令以 `zhang-ast` 的 JSON 结构跨越边界传递，基于较旧 `zhang-ast` 构建的插件无法读取较新张记账新增的指令类型。张记账不会把 ABI v1 之后新增的类型（`pad` 指令）交给 v1 插件。
 
 1. 创建一个库 crate，并把它设为 `cdylib`：
 
@@ -205,7 +205,7 @@ SDK 提供的内容：
 
 | 模块 | 用途 |
 |---|---|
-| `plugin!` | 导出函数，以及带类型的处理函数：`fn(Stream) -> Result<Stream, Error>`、`fn(Spanned<Directive>) -> Result<Stream, Error>`、`fn(Request) -> Result<Response, Error>` |
+| `plugin!` | 导出函数，以及带类型的处理函数：`processor`（`fn(Stream) -> Result<Stream, Error>`）、`mapper`（`fn(Spanned<Directive>) -> Result<Stream, Error>`）、`router`（`fn(Request) -> Result<Response, Error>`）以及 `analyzer` / `manifest`（`fn(Input) -> Result<Output, Error>` / `fn() -> Manifest`） |
 | `config` | `Config::load()`、`get`（扁平键）、`abi`、`plugin`（参数和多值元数据）、`meta`、`option`、`seed`、`resolve`，以及用来解析数字、金额、日期、布尔值和账户的 `Values` |
 | `custom` | 用于 [`custom` 配置](#custom-指令中的配置)的 `entries(name, &stream)` 和 `latest(…)` |
 | `clock` | `now()`、`today()`、`rng()`、`rng_for(&directive)` |
@@ -213,9 +213,11 @@ SDK 提供的内容：
 | `errors` | `emit_error(message)`、`emit_error_at(span, message, metas)` |
 | `prices` | 用于[汇率](#汇率)的 `PriceMap::from_stream(&stream)`、`rate(base, quote, date)`、`convert(amount, target, date)` |
 | `realization` | 用于[指定账户数量和成本汇总](#指定账户余额)的 `SparseRealization` |
-| `router` | `Request`、`Response`、`query(bql)`、用 `Param` 绑定用户输入的 `query_with_params(bql, &Params)`、`schema()`、`ledger_info()` |
+| `router` | `Request`、`Response`、`query(bql)`、用 `Param` 绑定用户输入的 `query_with_params(bql, &Params)`、`query_builtin(name, &params)`、`schema()`、`ledger_info()`、`write_preview(&directives)`、`write_commit(&directives, token)` |
+| `analysis` | 用于[分析器](#分析器)发布诊断和查询表的 `Manifest`、`Input`、`Output`、`Diagnostic` 与 `convert(&conversions)` |
+| `decimal` | 张记账的精确十进制算术（`add`、`sub`、`mul`、`div`、`mul_in_context`、`per_unit`——除法保留 28 位有效数字，与 Beancount 一致） |
 
-在原生 target 上 SDK 依然可以编译：`plugin!` 不导出任何东西，宿主函数返回 `unavailable`，所以 `cargo test` 可以在没有张记账的情况下运行你的插件逻辑，并用 `Config::from_map(...)` 代替宿主提供的配置。[`zhang-plugin-sdk/examples`](https://github.com/zhang-accounting/zhang/tree/main/zhang-plugin-sdk/examples) 中有四个完整的插件：三个 processor（`guard`、展示记账后视图的 `lots`、记录数量和成本累计值的 `balances`）和一个 router。张记账自己的测试会构建并运行它们。
+在原生 target 上 SDK 依然可以编译：`plugin!` 不导出任何东西，宿主函数返回 `unavailable`，所以 `cargo test` 可以在没有张记账的情况下运行你的插件逻辑，并用 `Config::from_map(...)` 代替宿主提供的配置。[`zhang-plugin-sdk/examples`](https://github.com/zhang-accounting/zhang/tree/main/zhang-plugin-sdk/examples) 中有五个完整的插件：三个 processor（`guard`、展示记账后视图的 `lots`、记录数量和成本累计值的 `balances`）、一个 router（`summary`）和一个 analyzer（`budget`）。张记账自己的测试会构建并运行它们。
 
 ## 确定性
 
