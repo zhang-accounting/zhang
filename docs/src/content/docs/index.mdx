@@ -28,18 +28,22 @@ Explore the [online demo](https://zhang-demo.onrender.com/) with a fictional, re
 transactions, investment lots, budgets, saved queries and sample receipts. You can browse, run queries and export
 CSV; changes and uploads cannot be saved. See the [demo tour](/getting-started/introduction/#try-the-online-demo).
 
+**New in v0.3.4**: an in-browser WebAssembly [web editor](/guides/web-editor/), the built-in `zhang lsp` server and
+[VS Code extension](/guides/lsp-and-editors/), plus `zhang-mcp` v0.5.0 transaction editing and deletion — see
+[What's New](/whats-new/) or jump to the [CLI Reference](/reference/cli/).
+
 <CardGrid>
 	<Card title="Plain text you own" icon="document">
 		Your books are text files in a folder you control: edit them in any editor and keep them in Git. Zhang reads beancount ledgers as they are. Start with [your first ledger](/getting-started/first-ledger/) or [bring a beancount ledger](/getting-started/from-beancount/).
 	</Card>
 	<Card title="A web UI on your files" icon="laptop">
-		Overview, journals, reports, balance sheet, budgets, commodities, documents, queries and an in-browser Wasm editor with syntax highlighting, lossless formatting, completion, hover, outline and go-to-definition. [Take the tour](/getting-started/first-ledger/#a-tour-of-the-web-ui).
+		Overview, journals, reports, balance sheet, budgets, commodities, documents, queries and an [in-browser Wasm editor](/guides/web-editor/) with syntax highlighting, lossless formatting, completion, hover, outline and go-to-definition. [Take the tour](/getting-started/first-ledger/#a-tour-of-the-web-ui).
 	</Card>
 	<Card title="LSP & editor tooling" icon="pencil">
 		Built-in `zhang lsp` language server and a Visual Studio Code extension for `.zhang` and beancount files, sharing the same diagnostics, formatting, completion, hover, outline and go-to-definition as the browser editor. See [LSP and editors](/guides/lsp-and-editors/).
 	</Card>
 	<Card title="Built-in MCP server" icon="star">
-		Connect MCP-compatible AI assistants to read balances, spending, journals, BQL queries and errors through the bundled `zhang-mcp` plugin, with opt-in, preview-checked writes. See [MCP server](/guides/mcp/).
+		Connect MCP-compatible AI assistants to read balances, spending, journals, BQL queries and errors through the bundled `zhang-mcp` plugin, plus opt-in writes, with transactions previewed before they are recorded or edited. See [MCP server](/guides/mcp/).
 	</Card>
 	<Card title="Lots and cost basis" icon="list-format">
 		Hold investments at cost and sell them with FIFO, LIFO or STRICT booking, with exact decimal amounts. See [lots and cost basis](/guides/lots-and-cost-basis/).
@@ -57,6 +61,6 @@ CSV; changes and uploads cannot be saved. See the [demo tour](/getting-started/i
 		Opt-in [Lua](/guides/lua-plugins/) scripts and WebAssembly modules check or transform the ledger, or serve their own pages and APIs, with only the capabilities you grant. Manage SHA-256 pinned remote plugins with `zhang plugin`. See [plugins](/guides/plugins/) and [writing plugins](/developers/writing-plugins/).
 	</Card>
 	<Card title="Deploy anywhere" icon="rocket">
-		A Docker image and binaries for Linux and macOS (plus untested Windows and FreeBSD builds). Keep the ledger on [local disk](/deployment/data-sources/local/), [S3](/deployment/data-sources/s3/), [WebDAV](/deployment/data-sources/webdav/) or [GitHub](/deployment/data-sources/github/), and sign in with a [password or passkeys](/deployment/authentication/).
+		A Docker image and binaries for Linux and macOS (plus untested Windows and FreeBSD builds). Keep the ledger on [local disk](/deployment/data-sources/local/), [S3](/deployment/data-sources/s3/), [WebDAV](/deployment/data-sources/webdav/) or [GitHub](/deployment/data-sources/github/), sign in with a [password or passkeys](/deployment/authentication/), and configure every flag and environment variable in the [CLI reference](/reference/cli/).
 	</Card>
 </CardGrid>

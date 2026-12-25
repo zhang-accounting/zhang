@@ -5,12 +5,12 @@ sidebar:
   order: 15
 ---
 
-When Zhang loads a ledger, it reports the problems it finds as errors. The ledger still loads: the errors list on the
+When Zhang loads a ledger, it reports the problems it finds as errors. The ledger still loads: the error list on the
 Overview page of the web UI shows them, with the directive that caused each one, and so do the
 [`journals.errors`](/reference/builtin-queries/#journalserrors) built-in query and the
 [`#errors`](/reference/query-language/#errors) query table. They come by file, then by position in the file, and the
-errors page shows where each one is as its file and the byte offsets of the directive. Each error has a code, listed
-below with the message the errors page shows for it. An error may carry metas, such as the `transaction_amount` of a
+error list shows where each one is as its file and the byte offsets of the directive. Each error has a code, listed
+below with the message the error list shows for it. An error may carry metas, such as the `transaction_amount` of a
 posting; a number in a meta is written in plain notation, with all its digits and decimal places (`-0.0000001`, never
 `-1E-7`), as in the rest of the API.
 

@@ -39,14 +39,14 @@ sidebar:
 
 **断言。** [`balance`](/zh-cn/reference/directives/balance/) 指令声明某个账户在某一天持有多少，例如银行对账单上印的余额。张记账会检查它，账目不一致时报告错误。除非你明确给出容差，断言必须精确相等。
 
-**网页界面读取的是文件。** 张记账把账本加载到内存中，并据此提供网页界面。你在界面中记录的内容会作为普通指令写回文件；你自己修改文件时，张记账会重新加载账本（何时会重新加载，见[本地文件系统](/zh-cn/deployment/data-sources/local/)）。内置的网页源码编辑器在浏览器中运行 WebAssembly 语法与语言引擎（高亮、无损格式化、补全、悬停、大纲和跳转定义），账目中的问题则会显示在网页界面的错误列表中。
+**网页界面读取的是文件。** 张记账把账本加载到内存中，并据此提供网页界面。你在界面中记录的内容会作为普通指令写回文件；你自己修改文件时，张记账会重新加载账本（何时会重新加载，见[本地文件系统](/zh-cn/deployment/data-sources/local/)）。内置的[网页源码编辑器](/zh-cn/guides/web-editor/)在浏览器中运行 WebAssembly 语法与语言引擎（高亮、无损格式化、补全、悬停、大纲和跳转定义），账目中的问题则会显示在网页界面的错误列表中。
 
-**编辑器、AI 助手与插件。** 除了网页界面，`zhang lsp` 和 [VS Code 扩展](/zh-cn/guides/lsp-and-editors/)将同样的语言能力带到本地编辑器。内置的 [`zhang-mcp` 插件](/zh-cn/guides/mcp/)提供 MCP 服务器，让 AI 助手查询账本并在预览确认后记录条目。按需启用的 [Lua](/zh-cn/guides/lua-plugins/) 与 WebAssembly [插件](/zh-cn/guides/plugins/)可扩展校验、分析与自定义 HTTP 路由，并可通过 `zhang plugin` 管理锁 SHA-256 的远程插件。
+**编辑器、AI 助手与插件。** 除了网页界面，`zhang lsp` 和 [VS Code 扩展](/zh-cn/guides/lsp-and-editors/)将同样的语言能力带到本地编辑器。内置的 [`zhang-mcp` 插件](/zh-cn/guides/mcp/)提供 MCP 服务器，让 AI 助手查询账本并支持按需开启的写入能力（新增和编辑交易均先经预览确认）。按需启用的 [Lua](/zh-cn/guides/lua-plugins/) 与 WebAssembly [插件](/zh-cn/guides/plugins/)可扩展校验、分析与自定义 HTTP 路由，并可通过 `zhang plugin` 管理锁 SHA-256 的远程插件。
 
 ## 文档的组织方式
 
-- [入门](/zh-cn/getting-started/installation/)：安装张记账（Docker 或 Linux、macOS、Windows、FreeBSD 预编译二进制），编写[你的第一个账本](/zh-cn/getting-started/first-ledger/)，或者[导入你的 Beancount 账本](/zh-cn/getting-started/from-beancount/)。
-- [指南](/zh-cn/guides/recording-transactions/)：日常任务，包括记录交易、核对余额、跟踪投资、预算、文档、查询、[LSP 与编辑器集成](/zh-cn/guides/lsp-and-editors/)、[MCP 服务器](/zh-cn/guides/mcp/)以及 [Lua 与 WebAssembly 插件](/zh-cn/guides/plugins/)。
+- [入门](/zh-cn/getting-started/installation/)：安装张记账（Docker 或 Linux、macOS 预编译二进制，另提供未经测试的 Windows 与 FreeBSD 构建），编写[你的第一个账本](/zh-cn/getting-started/first-ledger/)，或者[导入你的 Beancount 账本](/zh-cn/getting-started/from-beancount/)。
+- [指南](/zh-cn/guides/recording-transactions/)：日常任务，包括记录交易、核对余额、跟踪投资、预算、文档、查询、[网页编辑器](/zh-cn/guides/web-editor/)、[LSP 与编辑器集成](/zh-cn/guides/lsp-and-editors/)、[MCP 服务器](/zh-cn/guides/mcp/)以及 [Lua 与 WebAssembly 插件](/zh-cn/guides/plugins/)。
 - [部署](/zh-cn/deployment/data-sources/local/)：账本存放在哪里（本地磁盘、S3、WebDAV 或 GitHub），以及登录和升级。
-- [参考](/zh-cn/reference/directives/options/)：所有指令和选项、[查询语言](/zh-cn/reference/query-language/)、[内置查询](/zh-cn/reference/builtin-queries/)以及[错误码](/zh-cn/reference/error-codes/)。
+- [参考](/zh-cn/reference/directives/options/)：所有指令和选项、[命令行参考](/zh-cn/reference/cli/)、[查询语言](/zh-cn/reference/query-language/)、[内置查询](/zh-cn/reference/builtin-queries/)以及[错误码](/zh-cn/reference/error-codes/)。
 - [开发者](/zh-cn/developers/writing-plugins/)：编写插件，以及熟悉源代码。

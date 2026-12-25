@@ -2,12 +2,12 @@
 title: LSP and Editors
 description: "Use the built-in zhang lsp language server with Visual Studio Code, Neovim, Helix, and Zed for highlighting, lossless formatting, completion, hover, and live diagnostics."
 sidebar:
-  order: 11
+  order: 12
 ---
 
 Zhang includes a built-in Language Server Protocol (LSP) server via `zhang lsp`. It communicates over standard input and output (`stdio`) and supports both Zhang (`.zhang`) and Beancount (`.bean`, `.beancount`, `.bc`) ledgers.
 
-Interactive requests (semantic tokens, lossless formatting, completion, hover, go-to-definition, document outline, and folding) run directly against in-memory buffers on the same `zhang-syntax` and `zhang-lsp` cores used by the web editor. Full multi-file ledger analysis runs on a debounced background thread over unsaved buffer overlays, so syntax feedback stays immediate while accounting errors and symbol snapshots update automatically as you edit.
+Interactive requests (semantic tokens, lossless formatting, completion, hover, go-to-definition, document outline, and folding) run directly against in-memory buffers on the same `zhang-syntax` and `zhang-lsp` cores used by the [web editor](/guides/web-editor/). Full multi-file ledger analysis runs on a debounced background thread over unsaved buffer overlays, so syntax feedback stays immediate while accounting errors and symbol snapshots update automatically as you edit.
 
 ## Capabilities
 

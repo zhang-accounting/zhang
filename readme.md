@@ -77,7 +77,7 @@ See [Launching with Beancount Data](https://zhang-accounting.kilerd.me/getting-s
   [VS Code extension](https://zhang-accounting.kilerd.me/guides/lsp-and-editors/) locally.
 - **Built-in MCP server**: connect MCP-compatible AI assistants through the bundled
   [`zhang-mcp` plugin](https://zhang-accounting.kilerd.me/guides/mcp/) to inspect balances, spending, journals, BQL
-  queries and errors, with opt-in, preview-checked writes.
+  queries and errors, plus opt-in writes, with transactions previewed before they are recorded or edited.
 - **Plugins**: opt-in [Lua](https://zhang-accounting.kilerd.me/guides/lua-plugins/) scripts and WebAssembly modules
   that transform or validate the ledger, or serve their own pages and APIs. Each plugin gets only the capabilities you
   grant (network hosts, file paths, writes, a time limit); manage SHA-256 pinned remote plugins with `zhang plugin`,

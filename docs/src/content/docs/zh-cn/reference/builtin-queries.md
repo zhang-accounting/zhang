@@ -686,9 +686,9 @@ LIMIT :size OFFSET :offset
 
 `transaction` JSON 对象包含以下字段：
 
-- `id`、`version`（源文本的 64 位十六进制 SHA-256 摘要）以及 `file`（账本内相对路径；插件生成的交易为 `null`）；
+- `id`、`version`（源文本的 64 位十六进制 SHA-256 摘要；非文件来源时为 `null`，例如插件生成的交易）以及 `file`（账本内相对路径；非文件来源时为 `null`）；
 - `date`（`YYYY-MM-DD`，写有时刻时为 `YYYY-MM-DDTHH:MM:SS`）与 `has_time`；
-- `flag`、`payee`、`narration`（缺省为 `null`，空字符串为 `""`）、`tags`、`links` 以及 `metas`（按书写顺序）；
+- `flag`、`payee`（缺省时为空字符串 `""`，而非 `null`）、`narration`（缺省为 `null`，显式写为空字符串时为 `""`）、`tags`、`links` 以及 `metas`（按书写顺序）；
 - `written_postings`：按书写原样保留、未经批次拆分合并的分录列表，每项包含 `account`、`amount`、`currency`、`cost`、`price`、`comment`、`flag` 和 `metas`；
 - `raw_text`（指令源文本；非文件来源时为 `null`）与 `edit_drops_text`（按结构化字段重写该交易时是否会丢失注释或其他无法导出的行）。
 
