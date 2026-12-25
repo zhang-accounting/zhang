@@ -32,7 +32,7 @@ description: 使用 Render 免费实例和只读 S3 或 Cloudflare R2 存储桶�
 5. 账本不在桶根目录时，将 `ZHANG_S3_ROOT` 设为对应前缀（例如 `/accounting`）。主文件不是 `main.zhang` 时，修改 `ZHANG_DEMO_ENDPOINT`。在部署前保存这些设置，或修改后重新部署。入口也可以是 `.bean` 文件。使用临时 AWS 凭据时，另加 `ZHANG_S3_SESSION_TOKEN` 并在过期前更新凭据。
 6. 打开服务的 `onrender.com` 地址，确认预期账户和交易出现，并运行一次 Explore 查询、导出 CSV。验证只读权限时，用 **demo 凭据**尝试写入一个独立的临时对象，确认被存储服务拒绝。
 
-构建脚本固定使用 pnpm 9，先构建前端，再仅编译启用了前端嵌入功能的 `zhang` 二进制。启动脚本检查必填设置并监听 `0.0.0.0:$PORT`。健康检查使用 `/api/info`；还需检查账户数据，因为找不到主文件时，空账本也可能通过健康检查。
+构建脚本（`deploy/render/build.sh`）会添加 `wasm32-unknown-unknown` target、在缺失时安装 `wasm-pack 0.13.1`、运行 `scripts/build-editor-wasm.sh` 构建网页编辑器 Wasm 包、固定使用 pnpm 9（配合 `render.yaml` 中的 `NODE_VERSION=24`）构建前端，再仅编译启用了 `zhang-server/frontend` 嵌入功能的 `zhang` 二进制。`render.yaml` 还将 `ZHANG_QUERY_MAX_RESULT_VALUES` 设为 `100000`（低于默认值 `1000000`），以适配 Render 免费实例的内存上限。启动脚本检查必填设置并监听 `0.0.0.0:$PORT`。健康检查使用 `/api/info`；还需检查账户数据，因为找不到主文件时，空账本也可能通过健康检查。
 
 配置关闭了自动部署，避免每次提交都消耗构建分钟。更新分支后使用 **Manual Deploy**。桶内文件更新后，使用张记账的重新加载按钮或重启服务：张记账不会监视远程存储。Render 重新部署或重启不会影响桶里的源文件，本地附件和插件缓存可重新生成。
 

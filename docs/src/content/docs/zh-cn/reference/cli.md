@@ -34,7 +34,7 @@ zhang [OPTIONS] <COMMAND>
 - **参数校验行为**：
   - 无效的 `ZHANG_PLUGINS` 或 `ZHANG_PLUGIN_*` 值会让 `zhang serve` 立刻以退出码 `1` 报错并指出变量名，避免安全与资源上限被悄悄忽略。
   - 不含 `:` 的 `--auth` / `ZHANG_AUTH` 会被忽略；空的 `ZHANG_PASSKEY` 会被忽略；无法识别的 `ZHANG_DATA_SOURCE` 会回退为 `fs`。
-  - 无效的 `TZ` 或 `ZHANG_QUERY_MAX_RESULT_VALUES` 会输出警告并回退默认值；不可用或被拒绝的 `ZHANG_PLUGIN_CACHE_DIR` 会输出警告并关闭磁盘缓存，插件仍照常运行。
+  - 无效的 `TZ` 或 `ZHANG_QUERY_MAX_RESULT_VALUES` 会输出警告并回退默认值；不可用或被拒绝的 `ZHANG_PLUGIN_CACHE_DIR` 在 `zhang serve` 下会输出警告并关闭磁盘缓存照常运行，但 `zhang plugin install` 与需要下载的 `zhang plugin fetch` 在缓存关闭或不可写时会报错退出。
 
 ---
 
@@ -153,11 +153,11 @@ zhang lsp [OPTIONS]
 | `ZHANG_DATA_SOURCE` | `fs` | `serve`、`plugin` | 数据源后端：`fs`、`s3`、`web-dav` 或 `github`，会被 `--source` 覆盖。 |
 | `ZHANG_S3_BUCKET` | `s3` 时必填 | `serve`、`plugin` | S3 存储桶名称。 |
 | `ZHANG_S3_ROOT` | `/` | `serve`、`plugin` | 存储桶内的根路径前缀。 |
-| `ZHANG_S3_ENDPOINT` | 服务商默认 | `serve`、`plugin` | 自定义 S3 兼容端点 URL（如 Cloudflare R2、MinIO）。 |
-| `ZHANG_S3_REGION` | 服务商默认 | `serve`、`plugin` | S3 区域（如 `us-east-1`，R2 使用 `auto`）。 |
-| `ZHANG_S3_ACCESS_KEY_ID` | 无 | `serve`、`plugin` | S3 Access Key ID。 |
-| `ZHANG_S3_SECRET_ACCESS_KEY` | 无 | `serve`、`plugin` | S3 Secret Access Key。 |
-| `ZHANG_S3_SESSION_TOKEN` | 无 | `serve`、`plugin` | 临时 STS Session Token（如使用）。 |
+| `ZHANG_S3_ENDPOINT` | 回退 `AWS_ENDPOINT_URL` / `AWS_ENDPOINT` / `AWS_S3_ENDPOINT`，否则 `https://s3.amazonaws.com` | `serve`、`plugin` | 自定义 S3 兼容端点 URL（如 Cloudflare R2、MinIO）。 |
+| `ZHANG_S3_REGION` | 回退 `AWS_REGION` / `AWS_DEFAULT_REGION`（三者均未设则必填） | `serve`、`plugin` | S3 区域（如 `us-east-1`，R2 使用 `auto`）；三者均未设时启动失败。 |
+| `ZHANG_S3_ACCESS_KEY_ID` | 标准 AWS 凭据链 | `serve`、`plugin` | S3 Access Key ID；未设置时回退至 `AWS_ACCESS_KEY_ID`、`~/.aws` 或实例元数据。 |
+| `ZHANG_S3_SECRET_ACCESS_KEY` | 标准 AWS 凭据链 | `serve`、`plugin` | S3 Secret Access Key；未设置时回退至 `AWS_SECRET_ACCESS_KEY`、`~/.aws` 或实例元数据。 |
+| `ZHANG_S3_SESSION_TOKEN` | 标准 AWS 凭据链 | `serve`、`plugin` | 临时 STS Session Token（如使用）；未设置时沿用标准 AWS 凭据链。 |
 | `ZHANG_S3_VIRTUAL_HOST_STYLE` | 关闭 | `serve`、`plugin` | 设为 `true` 或 `1` 以启用虚拟主机风格 URL。 |
 | `ZHANG_WEBDAV_ENDPOINT` | `web-dav` 时必填 | `serve`、`plugin` | WebDAV 服务器基础 URL。 |
 | `ZHANG_WEBDAV_ROOT` | `web-dav` 时必填 | `serve`、`plugin` | WebDAV 服务器上的账本根路径。 |
@@ -191,7 +191,7 @@ zhang lsp [OPTIONS]
 | `ZHANG_PLUGIN_REMOTE_HOSTS` | `*` | `serve`、`plugin` | 缓存未命中时允许下载锁 SHA-256 远程插件的公网 HTTPS 主机。`*` 允许任意公网主机；`none` 或空字符串（`""`）强制纯离线模式；逗号分隔的主机模式同时约束初始 URL 与每一跳重定向。 |
 | `ZHANG_PLUGIN_MAX_TIMEOUT` | `30s` | `serve` | 单次插件调用（及单次加载中全部分析器的总预算）的最长耗时。支持纯秒数（`90`）或带 `ms`/`s`/`m`/`h` 单位的整数，上限 `24h`。 |
 | `ZHANG_PLUGIN_MAX_MEMORY` | `256MiB` | `serve` | 单个插件实例的线性内存上限（按 64 KiB Wasm 页向下取整；Lua 脚本可用上限为该值减 32 MiB，低于 128 MiB 时减 25%）。支持字节数或 `KiB`/`MiB`/`GiB`（`K`/`M`/`G`/`KB`/`MB`/`GB`）。 |
-| `ZHANG_PLUGIN_CACHE_DIR` | `$XDG_CACHE_HOME/zhang` 或 `~/.cache/zhang` | `serve`、`plugin`、`lsp`（`--plugins all`） | 编译后 Wasmtime 代码（`zhang-wasmtime-cache`，软上限约 128 MiB）与远程插件缓存（`remote/`，上限 128 MiB / 64 文件）的根目录。设为 `""` 关闭磁盘缓存；与当前服务的账本目录重叠时会被拒绝。 |
+| `ZHANG_PLUGIN_CACHE_DIR` | `$XDG_CACHE_HOME/zhang` 或 `~/.cache/zhang` | `serve`、`plugin`、`lsp`（`read` 只读取已缓存的远程插件；`all` 可读写） | 编译后 Wasmtime 代码（`zhang-wasmtime-cache`，软上限约 128 MiB）与远程插件缓存（`remote/`，上限 128 MiB / 64 文件）的根目录。设为 `""` 关闭磁盘缓存；与当前服务的账本目录重叠时会被拒绝。 |
 | `ZHANG_PLUGIN_MAX_BODY` | `4MiB` | `serve` | Router 插件接收的最大 HTTP 请求体大小（超出返回 `413`）。 |
 | `ZHANG_PLUGIN_MAX_CONCURRENCY` | `4` | `serve` | 每个 Router 插件的最大并发请求数（正整数；超出后最多允许 16 个请求排队等待 5 秒，否则返回 `503` 及 `Retry-After`）。 |
 

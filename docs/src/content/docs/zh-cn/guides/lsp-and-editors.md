@@ -5,7 +5,7 @@ sidebar:
   order: 12
 ---
 
-张记账内置了符合 Language Server Protocol（LSP）规范的语言服务器 `zhang lsp`，通过标准输入输出（`stdio`）通信，同时支持张记账（`.zhang`）与 Beancount（`.bean`、`.beancount`、`.bc`）账本。
+张记账自 `v0.3.4` 起内置了符合 Language Server Protocol（LSP）规范的语言服务器 `zhang lsp`，通过标准输入输出（`stdio`）通信，同时支持张记账（`.zhang`）与 Beancount（`.bean`、`.beancount`、`.bc`）账本。
 
 前台交互请求（语义高亮、无损格式化、补全、悬停、跳转到定义、文档大纲和折叠）直接基于与[网页编辑器](/zh-cn/guides/web-editor/)共享的 `zhang-syntax` 与 `zhang-lsp` 核心在内存缓冲区上即时响应；完整的多文件账本分析则在后台去抖线程中叠加未保存缓冲运行，既保证编辑低延迟，又能自动更新记账错误与符号快照。
 
@@ -60,7 +60,7 @@ zhang lsp --help
 
 ### 本地构建与离线安装（`.vsix`）
 
-请先安装 `zhang` CLI 并确保它在 `PATH` 中（见[安装](/zh-cn/getting-started/installation/)），然后使用 Node.js 与 pnpm 9 本地打包并离线安装：
+该 VS Code 扩展目前尚未上架 Visual Studio Marketplace 或 Open VSX，GitHub Releases 也不附带预编译 `.vsix` 安装包。请先安装 `zhang` CLI（`v0.3.4` 或更高版本）并确保它在 `PATH` 中（见[安装](/zh-cn/getting-started/installation/)），然后克隆仓库并使用 Node.js 与 pnpm 9 本地打包并离线安装：
 
 ```shell
 cd editors/vscode

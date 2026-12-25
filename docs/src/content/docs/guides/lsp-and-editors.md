@@ -5,7 +5,7 @@ sidebar:
   order: 12
 ---
 
-Zhang includes a built-in Language Server Protocol (LSP) server via `zhang lsp`. It communicates over standard input and output (`stdio`) and supports both Zhang (`.zhang`) and Beancount (`.bean`, `.beancount`, `.bc`) ledgers.
+Zhang includes a built-in Language Server Protocol (LSP) server via `zhang lsp` (available since `v0.3.4`). It communicates over standard input and output (`stdio`) and supports both Zhang (`.zhang`) and Beancount (`.bean`, `.beancount`, `.bc`) ledgers.
 
 Interactive requests (semantic tokens, lossless formatting, completion, hover, go-to-definition, document outline, and folding) run directly against in-memory buffers on the same `zhang-syntax` and `zhang-lsp` cores used by the [web editor](/guides/web-editor/). Full multi-file ledger analysis runs on a debounced background thread over unsaved buffer overlays, so syntax feedback stays immediate while accounting errors and symbol snapshots update automatically as you edit.
 
@@ -60,7 +60,7 @@ The repository includes a thin VS Code extension in `editors/vscode/` that launc
 
 ### Build and install offline (`.vsix`)
 
-Make sure `zhang` is installed and available on `PATH` (see [Installation](/getting-started/installation/)). Then package and install the extension locally with Node.js and pnpm 9:
+The VS Code extension is not currently published on the Visual Studio Marketplace or Open VSX, and GitHub Releases do not include a prebuilt `.vsix` package. Make sure `zhang` (`v0.3.4` or newer) is installed and available on `PATH` (see [Installation](/getting-started/installation/)). Then clone the repository and package/install the extension locally with Node.js and pnpm 9:
 
 ```shell
 cd editors/vscode

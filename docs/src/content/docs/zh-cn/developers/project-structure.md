@@ -14,19 +14,27 @@ sidebar:
 | `zhang-syntax/` | `zhang-syntax` | 零 IO 的共享词法、语义高亮 token、无损块偏移格式化器与行级语法诊断，同时服务张记账与 Beancount。 |
 | `zhang-lsp/` | `zhang-lsp` | 基于 `zhang-syntax` 的零 IO 编辑器语言功能：补全、悬停、跳转到定义、折叠与大纲，所需的账本符号来自快照（`GET /api/editor/context`）。 |
 | `zhang-ast/` | `zhang-ast` | 所有 crate 共用的指令类型（`Directive`、`Transaction`、`Posting`、`Account`、金额、日期），以及表示账本错误种类的 `ErrorKind`。 |
+| `zhang-shared/` | `zhang-shared` | 原生与 WASM crate 共用的可移植逻辑：精确十进制算术（`decimal`）、价格估值（`prices`），以及插件宿主与 SDK 共享的插件 ABI 传输结构（`plugin_abi`）。 |
 | `zhang-core/` | `zhang-core` | 加载账本：张记账文本格式的解析器和导出器（`src/data_type/text/`）、`DataSource` trait、选项、处理流水线（`src/pipeline/`）、记账、加载对每条指令的判定结果（`src/outcome.rs`），以及 WASM 插件运行时（`src/plugin/`，feature `plugin_runtime`，基于 [Extism](https://extism.org/)）。 |
 | `extensions/beancount/` | `beancount` | Beancount 的解析器和导出器，用于以 `.bean`、`.beancount` 或 `.bc` 结尾的主文件。 |
 | `zhang-query/` | `zhang-query` | 兼容 BQL 的查询引擎，在内存中已加载的账本上执行查询。 |
 | `zhang-server/` | `zhang-server` | HTTP API（axum 和 gotcha，后者也负责生成 OpenAPI 描述）、身份认证（`src/auth/`）、文件监视和重新加载（`src/watch.rs`），以及网页界面：启用 `frontend` feature 时从 `frontend/dist` 嵌入。 |
 | `zhang-cli/` | `zhang` | `zhang` 二进制文件（`src/main.rs`），包含 `zhang serve`、`zhang update`、`zhang plugin`、基于 stdio 的语言服务器子命令 `zhang lsp`（`src/lsp.rs`、`src/lsp/`），以及本地文件系统、S3、WebDAV 和 GitHub 的数据源，基于 [Apache OpenDAL](https://opendal.apache.org/)（`src/opendal.rs`）。 |
-| `zhang-plugin-sdk/` | `zhang-plugin-sdk` | WASM 插件的 Rust SDK，`examples/` 中有两个示例插件。见[编写插件](/zh-cn/developers/writing-plugins/)。 |
+| `zhang-plugin-sdk/` | `zhang-plugin-sdk` | WASM 插件的 Rust SDK，`examples/` 中有五个示例插件（`balances`、`budget`、`guard`、`lots`、`summary`）。见[编写插件](/zh-cn/developers/writing-plugins/)。 |
+| `zhang-testkit/` | `zhang-testkit` | 集成测试共用支撑库（仅 `tests/` 使用）：账本夹具、账本构造器、黄金文件比对以及张记账/Beancount 双语共享测试场景。 |
+| `plugins/` | | 官方内置 Lua 插件：`plugins/budget/budget.lua`（`zhang:budget`）与 `plugins/mcp/`（`zhang:mcp` MCP 服务器、变更日志与说明）。 |
+| `tools/lua-runtime/` | | 可复现构建脚本（`prepare.py`、`build.py`）、锁定工具链配置（`PINS.toml`）及随仓保存的 Lua 5.4.8 C 源码，用于编译内置 `lua-runtime.wasm`。 |
+| `vendor/extism/` | `extism` | 通过 `[patch.crates-io]` 引入的带补丁 Extism 1.41.0 运行时，增强了线性内存与表上限、实例化超时控制及张记账共享 Wasmtime 代码缓存。 |
 | `bindings/editor-wasm/` | `zhang-editor-wasm` | 供网页版源码编辑器使用的轻量 WebAssembly 绑定（高亮、无损格式化、语法诊断，以及 `zhang-lsp` 的语言功能），通过 `wasm-pack --target web` 构建。 |
 | `bindings/wasm/` | `zhang-wasm` | 用 wasm-pack 编译为 WebAssembly 的解析器，供在线 Playground 使用。 |
 | `editors/vscode/` | | 基于 `zhang lsp` 的薄壳 Visual Studio Code 扩展，支持 `.zhang` 与 Beancount 账本，提供语义高亮映射、轻量 TextMate 回退语法、单元测试与离线 `.vsix` 打包。见[LSP 与编辑器集成](/zh-cn/guides/lsp-and-editors/)。 |
 | `frontend/` | | 网页界面：React、TypeScript、Vite 和 Tailwind CSS。 |
 | `docs/` | | 本站点，用 Astro 和 Starlight 构建。见 `docs/README.md`。 |
+| `scripts/` | | 辅助构建脚本，例如 `scripts/build-editor-wasm.sh`。 |
+| `deploy/render/` | | 与仓库根目录 `render.yaml` Blueprint 配套的在线 Demo 构建与启动脚本（`build.sh`、`start.sh`）。 |
 | `integration-tests/` | | 端到端测试用例：每个用例一个文件夹，包含一个账本以及它必须产生的 API 响应。 |
 | `examples/` | | 一个示例账本，`examples/main.zhang`。 |
+| `assets/` | | 仓库静态素材（如 `screenshot.png` 与 `TestFlight_Light.svg`）。 |
 
 ## 账本在代码中的流转
 
@@ -89,15 +97,17 @@ CI（`.github/workflows/build-latest.yml`）会在每个 pull request 上运行�
 | --- | --- |
 | Rust 测试 | 分三组运行的 `cargo nextest run`（`zhang-query`、`zhang-server`、其余部分）、`cargo test --doc`，以及 `cargo test -p zhang-core`（不含插件运行时） |
 | 格式 | `cargo +nightly fmt --all -- --check` |
-| Lint | `cargo clippy --all-features --all-targets -- -D warnings -D clippy::dbg_macro -A clippy::empty_docs`，以及针对 `--target wasm32-unknown-unknown -p zhang-plugin-sdk -p zhang-plugin-example-guard -p zhang-plugin-example-summary` 的同样检查 |
-| WebAssembly 绑定 | 在 `bindings/wasm` 中运行 `wasm-pack build`，以及运行 `./scripts/build-editor-wasm.sh` 并在 `bindings/editor-wasm` 中运行 `wasm-pack test --node` |
+| Lint | `cargo clippy --all-features --all-targets -- -D warnings -D clippy::dbg_macro -A clippy::empty_docs`，针对 `--target wasm32-unknown-unknown` 检查 `zhang-plugin-sdk` 及全部五个示例插件（`guard`、`summary`、`lots`、`balances`、`budget`），以及 `editor-wasm` 任务中针对 `--target wasm32-unknown-unknown -p zhang-syntax -p zhang-editor-wasm` 的检查 |
+| WebAssembly 绑定 | 在 `bindings/wasm` 中运行 `wasm-pack build`、`wasm-pack test --node` 与 `wasm-pack pack`；在 `bindings/editor-wasm` 中运行 `./scripts/build-editor-wasm.sh`、体积极限校验与 `wasm-pack test --node` |
+| Lua 运行时 | 校验 `zhang-core/src/plugin/lua/lua-runtime.wasm.sha256`，并从 `tools/lua-runtime/` 重新编译 `lua-runtime.wasm` 验证逐字节一致 |
 | 网页界面 | 在 `frontend` 中运行 `pnpm run prettier:check`、`pnpm lint`、`pnpm test` 和 `pnpm build`，并验证 `zhang-server --features frontend` 的 `.wasm` 嵌入与 MIME |
+| 文档站点 | 在 `docs` 中运行 `pnpm install` 与 `pnpm build`（`astro check && astro build`） |
 | VS Code 扩展 | 在 `editors/vscode` 中运行 `pnpm install --frozen-lockfile`、`pnpm run typecheck`、`pnpm run build`、`pnpm test` 与离线 `vsce package` 打包校验 |
 | 拼写 | [typos](https://github.com/crate-ci/typos)，配置在 `_typos.toml` 中 |
 
 Rust 测试包含 `integration-tests/` 中的端到端用例。每个文件夹包含一个 `main.zhang` 或 `main.bean`，以及一个 `validations.json`：一组 API URI，每个 URI 带有若干 JSONPath 表达式及其必须返回的值。网页界面也有单元测试：在 `frontend` 中运行 `pnpm test`。测试如何分层、新测试放在哪里以及它们遵循的约定，见[测试](/zh-cn/developers/testing/)页。
 
-文档只在推送到 `main` 和 `develop` 时构建和部署，pull request 上不会构建。修改 `docs/` 之前请先自己构建一次，见 `docs/README.md`。
+`docs` 任务会在每个 pull request 上构建文档站点，以便在合入前拦截页面或链接错误；部署到 Cloudflare Pages 仅在推送到 `main` 和 `develop` 时触发。本地预览方式见 `docs/README.md`。
 
 ## 从哪里入手
 
