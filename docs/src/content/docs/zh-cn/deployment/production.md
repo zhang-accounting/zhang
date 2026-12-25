@@ -253,11 +253,10 @@ services:
       - "traefik.http.routers.zhang.entrypoints=websecure"
       - "traefik.http.routers.zhang.tls.certresolver=letsencrypt"
       - "traefik.http.services.zhang.loadbalancer.server.port=8000"
-      # 可选：在公网实例上限制 /openapi.json、/scalar 与 /redoc 仅允许本机访问
-      - "traefik.http.routers.zhang-block-docs.rule=Host(`ledger.example.com`) && Path(`/openapi.json`, `/scalar`, `/redoc`)"
+      # 可选（Traefik v3）：在公网实例上限制 /openapi.json、/scalar 与 /redoc 仅允许本机访问
+      - "traefik.http.routers.zhang-block-docs.rule=Host(`ledger.example.com`) && (Path(`/openapi.json`) || Path(`/scalar`) || Path(`/redoc`))"
       - "traefik.http.routers.zhang-block-docs.entrypoints=websecure"
       - "traefik.http.routers.zhang-block-docs.tls.certresolver=letsencrypt"
-      - "traefik.http.routers.zhang-block-docs.priority=100"
       - "traefik.http.routers.zhang-block-docs.middlewares=zhang-deny-docs"
       - "traefik.http.middlewares.zhang-deny-docs.ipallowlist.sourcerange=127.0.0.1/32"
 ```
