@@ -733,9 +733,16 @@ fn an_analyzer_declaring_open_meta_without_matching_opens_does_not_run() {
     // once an `open` directive carries `audit_group`, the analyzer runs
     scratch.write(
         "plugins/meta_guard.wat",
-        &analyzer("meta_guard", Some(manifest), Analyze::Output(json!({"tables": {"items": [{"item": "matched"}]}}))),
+        &analyzer(
+            "meta_guard",
+            Some(manifest),
+            Analyze::Output(json!({"tables": {"items": [{"item": "matched"}]}})),
+        ),
     );
-    scratch.write("main.zhang", &base.replace("1970-01-01 open Assets:Cash\n", "1970-01-01 open Assets:Cash\n  audit_group: \"core\"\n"));
+    scratch.write(
+        "main.zhang",
+        &base.replace("1970-01-01 open Assets:Cash\n", "1970-01-01 open Assets:Cash\n  audit_group: \"core\"\n"),
+    );
     let matched = load(&scratch);
     assert_eq!(failures(&matched), []);
     assert_eq!(own_analyzer(&matched).snapshot.get().unwrap().status, SnapshotStatus::Ok);
@@ -769,7 +776,12 @@ fn a_diagnostics_only_general_ledger_analyzer_runs_and_binds_transaction_diagnos
     assert_eq!(failures(&wat_ledger), []);
     assert_eq!(own_analyzer(&wat_ledger).snapshot.get().unwrap().status, SnapshotStatus::Ok);
     let plugin_line = plain.lines().count() + 1;
-    assert_eq!(errors(&wat_ledger), [format!("PluginError @{plugin_line} kind=LedgerNotice message=checked whole ledger plugin=notice")]);
+    assert_eq!(
+        errors(&wat_ledger),
+        [format!(
+            "PluginError @{plugin_line} kind=LedgerNotice message=checked whole ledger plugin=notice"
+        )]
+    );
 
     // 2. Diagnostics-only Lua general ledger analyzer reading posting metadata and account_balance
     const LUA_DIAGNOSTICS_ONLY: &str = r#"
@@ -819,7 +831,12 @@ return M
             "PluginError @{lunch_line} account=Assets:Wallet actual=70 expected=60 kind=BalanceMismatch message=Assets:Wallet expected 60 CNY, got 70 CNY plugin=ledger_audit"
         )]
     );
-    let (index, _) = lua_ledger.directives.iter().enumerate().find(|(_, directive)| directive.span.line == Some(lunch_line)).unwrap();
+    let (index, _) = lua_ledger
+        .directives
+        .iter()
+        .enumerate()
+        .find(|(_, directive)| directive.span.line == Some(lunch_line))
+        .unwrap();
     let Detail::Transaction { id, errors } = &lua_ledger.outcomes[index].detail else {
         panic!("expected Lunch transaction at line {lunch_line}");
     };
@@ -932,7 +949,14 @@ return M
     let router = router_of(app(serve_config(scratch.dir(), "main.zhang", source, &settings), Arc::new(RwLock::new(ledger)))).await;
 
     // 1. Custom table published by the general ledger analyzer is queryable via POST /api/query
-    let table_reply = call(&router, Method::POST, "/api/query", &[], Some(&json!({"query": "SELECT account, expected, actual, ok FROM #audit_checks"}))).await;
+    let table_reply = call(
+        &router,
+        Method::POST,
+        "/api/query",
+        &[],
+        Some(&json!({"query": "SELECT account, expected, actual, ok FROM #audit_checks"})),
+    )
+    .await;
     assert_eq!(table_reply.status, StatusCode::OK, "{}", table_reply.body);
     assert_eq!(
         table_reply.body["data"]["rows"],
@@ -943,7 +967,14 @@ return M
     );
 
     // 2. Transaction-bound PluginError appears in journals.errors with its txn_id and custom metas
-    let errors_reply = call(&router, Method::POST, "/api/query/builtins/journals.errors", &[], Some(&json!({"params": {"size": 100, "offset": 0}}))).await;
+    let errors_reply = call(
+        &router,
+        Method::POST,
+        "/api/query/builtins/journals.errors",
+        &[],
+        Some(&json!({"params": {"size": 100, "offset": 0}})),
+    )
+    .await;
     assert_eq!(errors_reply.status, StatusCode::OK, "{}", errors_reply.body);
     let rows = errors_reply.body["data"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{}", errors_reply.body);

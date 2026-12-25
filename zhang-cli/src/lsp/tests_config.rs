@@ -1,5 +1,6 @@
 //! Load-failure diagnostics and explicit configuration recovery regression tests.
 
+use std::convert::TryFrom;
 use std::time::Duration;
 
 use lsp_types::notification::{DidChangeWatchedFiles, DidSaveTextDocument};
@@ -439,7 +440,13 @@ return M
     );
     std::fs::write(&main_path, main_text).expect("write main");
     let main_uri = path_to_uri(&main_path).expect("main uri");
-    let lunch_line = u32::try_from(main_text.lines().position(|line| line.starts_with("2024-01-02 * \"Lunch\"")).expect("lunch line")).expect("u32");
+    let lunch_line = u32::try_from(
+        main_text
+            .lines()
+            .position(|line| line.starts_with("2024-01-02 * \"Lunch\""))
+            .expect("lunch line"),
+    )
+    .expect("u32");
 
     let mut opts = default_opts(Some(dir.path().to_path_buf()), None);
     opts.plugins = LspPluginMode::Read;

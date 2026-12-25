@@ -859,7 +859,10 @@ mod test {
 
         let general = manifest_with(&[], &[]);
         assert!(reads_something(&plain, &general, &input(&plain, &general)));
-        assert_eq!(plugin_span(&plain, &SpanInfo::default(), Some(&general)), Some(plain.directives[0].span.clone()));
+        assert_eq!(
+            plugin_span(&plain, &SpanInfo::default(), Some(&general)),
+            Some(plain.directives[0].span.clone())
+        );
 
         let consumes_only = manifest_with(&["custom:shop"], &[]);
         assert!(!reads_something(&plain, &consumes_only, &input(&plain, &consumes_only)));
