@@ -51,7 +51,7 @@ return M
 | `types` | 否 | 插件类型列表：`{ "Router" }`（默认值）、`{ "Analyzer" }`，或两者都有。没有任何类型的列表、其他类型，或者把列表写成了映射，都无法加载。 |
 | `router` | router 需要 | 响应请求的函数。 |
 | `analyze` | 分析器需要 | 分析账本的函数（[分析器](#分析器)）。 |
-| `analysis_abi`、`namespace`、`consumes`、`open_meta`、`diagnostics`、`tables`、`columns` | 分析器需要 | 它的清单，即[清单](/zh-cn/developers/writing-plugins/#清单)中的字段，写成 Lua 表：`analysis_abi = 1`、`consumes = { "custom:shop" }`、`tables = { { name = "items", kind = "records", columns = { … } } }`。 |
+| `analysis_abi`、`namespace`、`consumes`、`open_meta`、`diagnostics`、`tables`、`columns`、`queries` | 分析器需要 | 它的清单，即[清单](/zh-cn/developers/writing-plugins/#清单)中的字段，写成 Lua 表：`analysis_abi = 1`、`consumes = { "custom:shop" }`、`tables = { { name = "items", kind = "records", columns = { … } } }`。同时省略（或留空）`consumes` 与 `open_meta` 时视为全账本分析器，每次账本加载都会运行；仅发诊断的分析器可省略 `tables`、`columns` 和 `queries`。 |
 | `writes` | 否 | 插件用 `zhang.write` 执行的写入种类，`{ "transaction", "open", "price", "transaction_edit", "transaction_delete" }`。账本所有者在 `plugin` 指令上用 `allowed_writes` 逐项独立授予它们；没有声明时写入函数抛出 `unavailable: …`，没有授予时抛出 `denied: …`。 |
 
 张记账加载账本时运行这个代码块以读取名字、版本、类型和分析器的清单，之后每个请求、每次分析再运行一次。每次运行都从头开始，在一个全新的解释器里：全局变量、表和 upvalue 都不会从一个请求残留到下一个请求，插件之间也不共享任何东西。
@@ -186,11 +186,48 @@ return M
 
 之后 `SELECT item, balance FROM #shop_items` 就能读取这张表；没有价格能换算的金额会成为它的 `custom` 指令上一个种类为 `Unpriced` 的 [`PluginError`](/zh-cn/reference/error-codes/#pluginerror)。
 
-- **`analyze` 收到什么**：它消费的种类的记录，按张记账处理账本的顺序排列，以及账本的设置：`input.records[i]` 带有 `kind`、`seq`、`date`、`time`、`has_time`、`timestamp`（以及 `written_time`：夏令时切换跳过的时间按书写的时间给出，而 `time` 和 `timestamp` 把它读作一小时之后）、`fields`（`custom` 指令为 `fields.values`）、`meta`、`file` 和 `line`；`input.ledger` 带有 `title`、`operating_currency` 和 `timezone`；`input.last_transaction` 是账本的最后一笔交易（`seq` 和 `date`；没有交易时为 `nil`）。
+- **`analyze` 何时运行**：若清单声明了非空的 `consumes` 或 `open_meta`，且账本中没有匹配的记录、也没有带这些键的 `open` 指令，张记账会跳过调用 `analyze`。若 `consumes` 和 `open_meta` **均为空或省略**，该脚本视为**全账本分析器**，每次加载账本时都会运行（`input.records` 为空），可直接通过 BQL 检视分录数据——例如用 `meta('…')` 读取分录级元数据、用 `account_balance` 读取账户累计余额。
+- **`analyze` 收到什么**：它消费的种类的记录（全账本分析器为空列表），按张记账处理账本的顺序排列，以及账本的设置：`input.records[i]` 带有 `kind`、`seq`、`date`、`time`、`has_time`、`timestamp`（以及 `written_time`：夏令时切换跳过的时间按书写的时间给出，而 `time` 和 `timestamp` 把它读作一小时之后）、`fields`（`custom` 指令为 `fields.values`）、`meta`、`file` 和 `line`；`input.ledger` 带有 `title`、`operating_currency` 和 `timezone`；`input.last_transaction` 是账本的最后一笔交易（`seq` 和 `date`；没有交易时为 `nil`）。
 - **它读取什么**：通过 `zhang.query`、`zhang.query_params` 和 `zhang.query_schema` 读取账本，每条查询的限制与 `POST /api/query` 相同，最多 10,000 条；`zhang.ledger_info`；`zhang.convert`；以及 `zhang.now`，即加载的时间，读取它会让账本依赖于日期。分析期间 `#errors` 以及 `errors` 和 `balanced` 列被拒绝，它自己的表也一样。它不读文件、不访问网络、不写入任何内容：`zhang.query_builtin`、`zhang.read_file`、`zhang.list_dir` 和 `zhang.write` 会抛出错误，它用 `zhang.emit_error` 报告的内容只会记录到日志。
-- **它返回什么**：一个形状与输出相同的表，包含 `diagnostics`、`tables`、`series` 和 `labels`。单元格是字符串、整数、布尔值、表示集合的字符串列表、表示小数的小数值或字符串、表示金额的 `{ number = …, currency = … }`（或 `{ "12.50", "CNY" }`），或 `json.null`；小数或金额中的浮点数会被拒绝，完整写出时小数点前后合计超过 1000 位的小数也会被拒绝。记录表的一行可以写成按列顺序排列的单元格列表，后面可以再跟它的元数据，写起来和读起来都更短；分区中第一个事实行之后的事实行可以省略它沿用的单元格和它的 `$meta`，这时它沿用前一个事实行的值（`["$meta"] = {}` 表示它没有元数据）。这些更短的写法需要张记账 0.3.0 或更高版本，这是第一个带有分析器的版本。输出中是映射的地方，Lua 的空 `{}` 会写成对象，不需要 `json.object()`：输出本身、`tables`、`series`、`labels`、一行及其 `$meta`、分区的 `key`、标签的 `params`、诊断的 `target` 和 `metas`。序列分区的 `until` 是 Lua 关键字：写成 `["until"] = "2024-11-01"`。
+- **它返回什么**：一个形状与输出相同的表，包含 `diagnostics`、`tables`、`series` 和 `labels`——均为可选，因此仅发诊断的分析器可在清单中省略 `tables`、`columns` 和 `queries`，只返回 `{ diagnostics = { … } }`（例如用 `target = { txn = id }` 将诊断挂在对应交易上）。单元格是字符串、整数、布尔值、表示集合的字符串列表、表示小数的小数值或字符串、表示金额的 `{ number = …, currency = … }`（或 `{ "12.50", "CNY" }`），或 `json.null`；小数或金额中的浮点数会被拒绝，完整写出时小数点前后合计超过 1000 位的小数也会被拒绝。记录表的一行可以写成按列顺序排列的单元格列表，后面可以再跟它的元数据，写起来和读起来都更短；分区中第一个事实行之后的事实行可以省略它沿用的单元格和它的 `$meta`，这时它沿用前一个事实行的值（`["$meta"] = {}` 表示它没有元数据）。这些更短的写法需要张记账 0.3.0 或更高版本，这是第一个带有分析器的版本。输出中是映射的地方，Lua 的空 `{}` 会写成对象，不需要 `json.object()`：输出本身、`tables`、`series`、`labels`、一行及其 `$meta`、分区的 `key`、标签的 `params`、诊断的 `target` 和 `metas`。序列分区的 `until` 是 Lua 关键字：写成 `["until"] = "2024-11-01"`。
 - **失败时**：它抛出的错误（未捕获，带脚本行号）、没有 `analyze` 函数、输出不成立、超过 `timeout` 或用尽它的 [Lua 内存](#限制)（原因为 `memory`）。账本仍会加载，插件的指令上有一个 [`PluginAnalysisFailed`](/zh-cn/reference/error-codes/#pluginanalysisfailed) 错误，其 `reason` 为 `trap`、`output`、`timeout` 或 `memory`，`message` 说明发生了什么；查询它的表会回答它们不可用。清单不成立时，每次分析都以 `manifest` 为原因失败。
 - **它的开销**：每次加载、每次写入都会重新分析账本，所以脚本运行在每个 `POST /api/transactions` 的路径上。少提问题，每个问题都在张记账中聚合（`GROUP BY`、`sum`、`convert`），而不是逐条读取记账，脚本只累加查询给出的结果。
+
+仅发诊断的全账本分析器既不需要声明 `consumes`/`open_meta`，也不需要声明 `tables`：
+
+```lua
+-- plugins/posting_check.lua：将分录元数据中的预期余额与 account_balance 比对
+local d = zhang.decimal
+local M = {
+  name = "posting_check", version = "0.1.0", types = { "Analyzer" },
+  analysis_abi = 1,
+  diagnostics = { { kind = "BalanceMismatch" } },
+}
+
+function M.analyze()
+  local rows = zhang.query(
+    "SELECT id, account, meta('expected_balance'), number(only('CNY', units(account_balance))) " ..
+    "WHERE meta('expected_balance') IS NOT NULL ORDER BY seq, posting_index"
+  ).rows
+  local diagnostics = {}
+  for _, row in ipairs(rows) do
+    local txn_id, account, expected, actual = row[1], row[2], row[3], row[4]
+    local expected_num = expected:match("^([+-]?%d+%.?%d*)%s+CNY$")
+    local actual_num = actual == json.null and "0" or actual
+    if expected_num and d(actual_num) ~= d(expected_num) then
+      diagnostics[#diagnostics + 1] = {
+        kind = "BalanceMismatch",
+        target = { txn = txn_id },
+        metas = { account = account, expected = expected_num, actual = actual_num },
+        message = account .. " expected " .. expected_num .. " CNY, got " .. actual_num .. " CNY",
+      }
+    end
+  end
+  return { diagnostics = diagnostics }
+end
+
+return M
+```
 
 ## JSON
 

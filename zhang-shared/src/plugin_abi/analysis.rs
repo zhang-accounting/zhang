@@ -238,11 +238,12 @@ pub struct Manifest {
     #[serde(default)]
     pub namespace: Option<String>,
     /// the kinds of the records the plugin reads, such as `budget-add` or `custom:shop` (the `custom "shop"`
-    /// directives)
+    /// directives). When both `consumes` and `open_meta` are empty, the analyzer is a general ledger analyzer and runs
+    /// on every loaded ledger
     #[serde(default)]
     pub consumes: Vec<String>,
-    /// the metadata keys of `open` directives the plugin reads; with no record to read and no `open` with one of
-    /// these keys, the plugin is not called
+    /// the metadata keys of `open` directives the plugin reads. When either `consumes` or `open_meta` is non-empty and
+    /// the ledger has no matching record or `open` metadata, the plugin is not called
     #[serde(default)]
     pub open_meta: Vec<String>,
     /// the kinds of the diagnostics the plugin may report; any other kind fails its analysis

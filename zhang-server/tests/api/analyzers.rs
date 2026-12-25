@@ -7,8 +7,10 @@
 
 use std::sync::Arc;
 
+use axum::http::{Method, StatusCode};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
+use tokio::sync::RwLock;
 use zhang_ast::error::ErrorKind;
 use zhang_core::analysis::LoadOptions;
 use zhang_core::clock::Clock;
@@ -21,6 +23,8 @@ use zhang_core::outcome::Detail;
 use zhang_core::plugin_policy::{PluginPolicy, MIB};
 use zhang_query::{Catalog, ParamTypes, Params, Query};
 use zhang_server::analysis::load_options;
+use zhang_server::routes::plugin_router::PluginSettings;
+use zhang_testkit::http::{app, call, router_of, serve_config, Settings};
 use zhang_testkit::ledger::Scratch;
 
 /// What an analyzer's `analyze` export does.
@@ -702,4 +706,261 @@ fn a_failed_zhang_budget_leaves_its_error_and_no_budget_error() {
     quiet["diagnostics"] = json!([]);
     let other = with_default_budget(Analyze::Output(json!({})), quiet);
     assert_eq!(kinds(&other), Vec::<String>::new());
+}
+
+/// An analyzer declaring `open_meta` (with empty `consumes`) is still skipped when no `open` directive carries any of
+/// those keys, and runs once one does.
+#[test]
+fn an_analyzer_declaring_open_meta_without_matching_opens_does_not_run() {
+    let manifest = json!({
+        "analysis_abi": 1,
+        "namespace": "meta_guard",
+        "open_meta": ["audit_group"],
+        "tables": [{"name": "items", "kind": "records", "columns": [{"name": "item", "type": "str"}]}]
+    });
+    let base = "option \"features.plugin\" \"true\"\n\
+                option \"operating_currency\" \"CNY\"\n\
+                1970-01-01 commodity CNY\n\
+                1970-01-01 open Assets:Cash\n\
+                plugin \"plugins/meta_guard.wat\"\n";
+    let scratch = Scratch::with_main("main.zhang", base);
+    scratch.write("plugins/meta_guard.wat", &analyzer("meta_guard", Some(manifest.clone()), Analyze::Traps));
+    let skipped = load(&scratch);
+    assert_eq!(failures(&skipped), []);
+    assert_eq!(own_analyzer(&skipped).snapshot.get().unwrap().status, SnapshotStatus::Skipped);
+    assert_eq!(query(&skipped, "SELECT count(*) FROM #meta_guard_items").unwrap(), [["0"]]);
+
+    // once an `open` directive carries `audit_group`, the analyzer runs
+    scratch.write(
+        "plugins/meta_guard.wat",
+        &analyzer("meta_guard", Some(manifest), Analyze::Output(json!({"tables": {"items": [{"item": "matched"}]}}))),
+    );
+    scratch.write("main.zhang", &base.replace("1970-01-01 open Assets:Cash\n", "1970-01-01 open Assets:Cash\n  audit_group: \"core\"\n"));
+    let matched = load(&scratch);
+    assert_eq!(failures(&matched), []);
+    assert_eq!(own_analyzer(&matched).snapshot.get().unwrap().status, SnapshotStatus::Ok);
+    assert_eq!(query(&matched, "SELECT item FROM #meta_guard_items").unwrap(), [["matched"]]);
+}
+
+/// A diagnostics-only general ledger analyzer (empty `consumes`, empty `open_meta`, and no published tables) runs on a
+/// regular ledger: both WAT and Lua analyzers register cleanly, query posting metadata and `account_balance`, and bind
+/// diagnostics to transactions via `{ "txn": id }`.
+#[test]
+fn a_diagnostics_only_general_ledger_analyzer_runs_and_binds_transaction_diagnostics() {
+    // 1. Diagnostics-only WAT general ledger analyzer (no consumes, no open_meta, no tables)
+    let wat_manifest = json!({
+        "analysis_abi": 1,
+        "diagnostics": [{"kind": "LedgerNotice"}]
+    });
+    let wat_output = json!({
+        "diagnostics": [{"kind": "LedgerNotice", "target": {"plugin": true}, "message": "checked whole ledger"}]
+    });
+    let plain = "option \"features.plugin\" \"true\"\n\
+                 option \"operating_currency\" \"CNY\"\n\
+                 1970-01-01 commodity CNY\n\
+                 1970-01-01 open Assets:Wallet\n\
+                 1970-01-01 open Expenses:Food\n\
+                 2024-01-01 * \"Deposit\"\n  Assets:Wallet 100 CNY\n    expected_balance: \"100 CNY\"\n  Expenses:Food -100 CNY\n\
+                 2024-01-02 * \"Coffee\"\n  Assets:Wallet -10 CNY\n  Expenses:Food 10 CNY\n\
+                 2024-01-03 * \"Lunch\"\n  Assets:Wallet -20 CNY\n    expected_balance: \"60 CNY\"\n  Expenses:Food 20 CNY\n";
+    let wat_scratch = Scratch::with_main("main.zhang", &format!("{plain}plugin \"plugins/notice.wat\"\n"));
+    wat_scratch.write("plugins/notice.wat", &analyzer("notice", Some(wat_manifest), Analyze::Output(wat_output)));
+    let wat_ledger = load(&wat_scratch);
+    assert_eq!(failures(&wat_ledger), []);
+    assert_eq!(own_analyzer(&wat_ledger).snapshot.get().unwrap().status, SnapshotStatus::Ok);
+    let plugin_line = plain.lines().count() + 1;
+    assert_eq!(errors(&wat_ledger), [format!("PluginError @{plugin_line} kind=LedgerNotice message=checked whole ledger plugin=notice")]);
+
+    // 2. Diagnostics-only Lua general ledger analyzer reading posting metadata and account_balance
+    const LUA_DIAGNOSTICS_ONLY: &str = r#"
+local d = zhang.decimal
+local M = {
+  name = "ledger_audit",
+  version = "0.1.0",
+  types = { "Analyzer" },
+  analysis_abi = 1,
+  diagnostics = { { kind = "BalanceMismatch" } },
+}
+function M.analyze(input)
+  assert(#input.records == 0, "general ledger analyzer receives no consumed records")
+  local rows = zhang.query(
+    "SELECT id, account, meta('expected_balance'), number(only('CNY', units(account_balance))) " ..
+    "WHERE meta('expected_balance') IS NOT NULL ORDER BY seq, posting_index"
+  ).rows
+  local diagnostics = {}
+  for _, row in ipairs(rows) do
+    local txn_id, account, expected_text, actual = row[1], row[2], row[3], row[4]
+    local expected_num = expected_text:match("^([+-]?%d+%.?%d*)%s+CNY$")
+    if expected_num ~= nil then
+      local actual_num = actual == json.null and "0" or actual
+      if d(actual_num) ~= d(expected_num) then
+        diagnostics[#diagnostics + 1] = {
+          kind = "BalanceMismatch",
+          target = { txn = txn_id },
+          metas = { account = account, expected = expected_num, actual = actual_num },
+          message = account .. " expected " .. expected_num .. " CNY, got " .. actual_num .. " CNY",
+        }
+      end
+    end
+  end
+  return { diagnostics = diagnostics }
+end
+return M
+"#;
+    let lua_scratch = Scratch::with_main("main.zhang", &format!("{plain}plugin \"plugins/ledger_audit.lua\"\n"));
+    lua_scratch.write("plugins/ledger_audit.lua", LUA_DIAGNOSTICS_ONLY);
+    let lua_ledger = load(&lua_scratch);
+    assert_eq!(failures(&lua_ledger), []);
+    assert_eq!(own_analyzer(&lua_ledger).snapshot.get().unwrap().status, SnapshotStatus::Ok);
+    let lunch_line = plain.lines().position(|line| line.starts_with("2024-01-03 * \"Lunch\"")).unwrap() + 1;
+    assert_eq!(
+        errors(&lua_ledger),
+        [format!(
+            "PluginError @{lunch_line} account=Assets:Wallet actual=70 expected=60 kind=BalanceMismatch message=Assets:Wallet expected 60 CNY, got 70 CNY plugin=ledger_audit"
+        )]
+    );
+    let (index, _) = lua_ledger.directives.iter().enumerate().find(|(_, directive)| directive.span.line == Some(lunch_line)).unwrap();
+    let Detail::Transaction { id, errors } = &lua_ledger.outcomes[index].detail else {
+        panic!("expected Lunch transaction at line {lunch_line}");
+    };
+    assert_eq!(errors.len(), 1);
+    assert_eq!(lua_ledger.errors[errors[0]].metas["txn_id"], id.to_string());
+    assert_eq!(
+        query(&lua_ledger, "SELECT narration, errors FROM #transactions ORDER BY date").unwrap(),
+        [["Deposit", ""], ["Coffee", ""], ["Lunch", "PluginError"]]
+    );
+}
+
+/// A general ledger Lua analyzer (empty `consumes` and empty `open_meta`) publishing both a custom table and a
+/// transaction-bound diagnostic works end-to-end through `zhang-server`'s query and `journals.errors` endpoints.
+#[tokio::test]
+async fn a_general_ledger_lua_analyzer_publishes_tables_and_diagnostics_through_server_queries() {
+    const LUA_AUDIT_WITH_TABLE: &str = r#"
+local d = zhang.decimal
+local M = {
+  name = "ledger_audit",
+  version = "0.1.0",
+  types = { "Analyzer" },
+  analysis_abi = 1,
+  namespace = "audit",
+  consumes = {},
+  open_meta = {},
+  diagnostics = { { kind = "BalanceMismatch" } },
+  tables = {
+    {
+      name = "checks",
+      kind = "records",
+      order = "published",
+      columns = {
+        { name = "account", type = "str" },
+        { name = "expected", type = "amount" },
+        { name = "actual", type = "amount" },
+        { name = "ok", type = "bool" },
+      },
+    },
+  },
+}
+function M.analyze()
+  local rows = zhang.query(
+    "SELECT id, account, meta('expected_balance'), number(only('CNY', units(account_balance))) " ..
+    "WHERE meta('expected_balance') IS NOT NULL ORDER BY seq, posting_index"
+  ).rows
+  local checks, diagnostics = {}, {}
+  for _, row in ipairs(rows) do
+    local txn_id, account, expected_text, actual = row[1], row[2], row[3], row[4]
+    local expected_num = expected_text:match("^([+-]?%d+%.?%d*)%s+CNY$")
+    if expected_num ~= nil then
+      local actual_num = actual == json.null and "0" or actual
+      local matched = d(actual_num) == d(expected_num)
+      checks[#checks + 1] = {
+        account = account,
+        expected = { number = expected_num, currency = "CNY" },
+        actual = { number = actual_num, currency = "CNY" },
+        ok = matched,
+      }
+      if not matched then
+        diagnostics[#diagnostics + 1] = {
+          kind = "BalanceMismatch",
+          target = { txn = txn_id },
+          metas = { account = account, expected = expected_num, actual = actual_num },
+          message = account .. " expected " .. expected_num .. " CNY, got " .. actual_num .. " CNY",
+        }
+      end
+    end
+  end
+  return { diagnostics = diagnostics, tables = { checks = checks } }
+end
+return M
+"#;
+    let main = "option \"features.plugin\" \"true\"\n\
+                option \"operating_currency\" \"CNY\"\n\
+                1970-01-01 commodity CNY\n\
+                1970-01-01 open Assets:Wallet\n\
+                1970-01-01 open Expenses:Food\n\
+                2024-01-01 * \"Deposit\"\n  Assets:Wallet 100 CNY\n    expected_balance: \"100 CNY\"\n  Expenses:Food -100 CNY\n\
+                2024-01-02 * \"Coffee\"\n  Assets:Wallet -10 CNY\n  Expenses:Food 10 CNY\n\
+                2024-01-03 * \"Lunch\"\n  Assets:Wallet -20 CNY\n    expected_balance: \"60 CNY\"\n  Expenses:Food 20 CNY\n\
+                plugin \"plugins/ledger_audit.lua\"\n";
+    let scratch = Scratch::with_main("main.zhang", main);
+    scratch.write("plugins/ledger_audit.lua", LUA_AUDIT_WITH_TABLE);
+
+    let policy = PluginPolicy::default();
+    let source = Arc::new(LocalFileSystemDataSource::new(ZhangDataType {}));
+    let ledger = Ledger::load_with_options(
+        scratch.dir().to_path_buf(),
+        "main.zhang".to_owned(),
+        source.clone(),
+        Clock::System,
+        load_options(Arc::new(policy.clone())),
+    )
+    .unwrap_or_else(|error| panic!("the ledger loads: {error}"));
+    let lunch_line = main.lines().position(|line| line.starts_with("2024-01-03 * \"Lunch\"")).unwrap() + 1;
+    let lunch_id = ledger
+        .transactions()
+        .into_iter()
+        .find(|(_, txn)| txn.narration.as_ref().is_some_and(|n| n.as_str() == "Lunch"))
+        .map(|(id, _)| id.to_string())
+        .unwrap();
+
+    let settings = Settings {
+        plugins: PluginSettings {
+            policy,
+            ..PluginSettings::default()
+        },
+        ..Settings::default()
+    };
+    let router = router_of(app(serve_config(scratch.dir(), "main.zhang", source, &settings), Arc::new(RwLock::new(ledger)))).await;
+
+    // 1. Custom table published by the general ledger analyzer is queryable via POST /api/query
+    let table_reply = call(&router, Method::POST, "/api/query", &[], Some(&json!({"query": "SELECT account, expected, actual, ok FROM #audit_checks"}))).await;
+    assert_eq!(table_reply.status, StatusCode::OK, "{}", table_reply.body);
+    assert_eq!(
+        table_reply.body["data"]["rows"],
+        json!([
+            ["Assets:Wallet", {"number": "100", "currency": "CNY"}, {"number": "100", "currency": "CNY"}, true],
+            ["Assets:Wallet", {"number": "60", "currency": "CNY"}, {"number": "70", "currency": "CNY"}, false],
+        ])
+    );
+
+    // 2. Transaction-bound PluginError appears in journals.errors with its txn_id and custom metas
+    let errors_reply = call(&router, Method::POST, "/api/query/builtins/journals.errors", &[], Some(&json!({"params": {"size": 100, "offset": 0}}))).await;
+    assert_eq!(errors_reply.status, StatusCode::OK, "{}", errors_reply.body);
+    let rows = errors_reply.body["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{}", errors_reply.body);
+    assert_eq!(rows[0][1], json!("PluginError"));
+    assert_eq!(rows[0][2], json!("main.zhang"));
+    assert_eq!(rows[0][3], json!(lunch_line));
+    let metas = rows[0][8]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| (entry["key"].as_str().unwrap().to_owned(), entry["value"].as_str().unwrap().to_owned()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(metas["plugin"], "ledger_audit");
+    assert_eq!(metas["kind"], "BalanceMismatch");
+    assert_eq!(metas["message"], "Assets:Wallet expected 60 CNY, got 70 CNY");
+    assert_eq!(metas["account"], "Assets:Wallet");
+    assert_eq!(metas["expected"], "60");
+    assert_eq!(metas["actual"], "70");
+    assert_eq!(metas["txn_id"], lunch_id);
 }
