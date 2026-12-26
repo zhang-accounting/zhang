@@ -51,7 +51,7 @@ The script is one chunk that returns a table:
 | `types` | no | The plugin types, a list: `{ "Router" }`, the default, `{ "Analyzer" }`, or both. A list with no type or another type, or a map where a list was meant, does not load. |
 | `router` | for a router | The function that answers a request. |
 | `analyze` | for an analyzer | The function that analyses the ledger ([Analyzers](#analyzers)). |
-| `analysis_abi`, `namespace`, `consumes`, `open_meta`, `diagnostics`, `tables`, `columns` | for an analyzer | Its manifest, the fields of [the manifest](/developers/writing-plugins/#the-manifest) as Lua tables: `analysis_abi = 1`, `consumes = { "custom:shop" }`, `tables = { { name = "items", kind = "records", columns = { … } } }`. |
+| `analysis_abi`, `namespace`, `consumes`, `open_meta`, `diagnostics`, `tables`, `columns`, `queries` | for an analyzer | Its manifest, the fields of [the manifest](/developers/writing-plugins/#the-manifest) as Lua tables: `analysis_abi = 1`, `consumes = { "custom:shop" }`, `tables = { { name = "items", kind = "records", columns = { … } } }`. Omit both `consumes` and `open_meta` (or leave them empty) for a general ledger analyzer that runs on every loaded ledger; `tables`, `columns`, and `queries` are optional for diagnostics-only analyzers. |
 | `writes` | no | The kinds of directives the plugin writes with `zhang.write`, `{ "transaction", "open", "price", "transaction_edit", "transaction_delete" }`. The ledger owner grants them independently with `allowed_writes` on the `plugin` directive; without the declaration the write functions raise `unavailable: …`, without the grant `denied: …`. |
 
 Zhang runs the chunk when it loads the ledger, to read the name, the version, the types and an analyzer's manifest, and again for every request and every analysis. Every run starts from scratch, in a fresh interpreter: no global, no table and no upvalue survives from one request to the next, and nothing is shared between plugins.
@@ -186,11 +186,48 @@ return M
 
 `SELECT item, balance FROM #shop_items` then reads the table, and an amount no price converts is a [`PluginError`](/reference/error-codes/#pluginerror) of the kind `Unpriced` on its `custom` directive.
 
-- **What `analyze` gets**: the records of the kinds it consumes, in the order Zhang processed the ledger, and the ledger's settings: `input.records[i]` with `kind`, `seq`, `date`, `time`, `has_time`, `timestamp` (and `written_time`, the time as written, for a time a daylight-saving change skips, which `time` and `timestamp` read an hour later), `fields` (`fields.values` for a `custom` directive), `meta`, `file` and `line`, `input.ledger` with `title`, `operating_currency` and `timezone`, and `input.last_transaction`, the ledger's last transaction (`seq` and `date`; `nil` without transactions).
+- **When `analyze` runs**: if the manifest declares a non-empty `consumes` or `open_meta`, Zhang skips calling `analyze` when the ledger has no matching record and no `open` directive with any of those keys. If both `consumes` and `open_meta` are empty or omitted, the script is a **general ledger analyzer** and runs on every loaded ledger with `input.records` empty, so it can inspect postings directly through BQL — for example reading posting-level metadata (`meta('…')`) and running account balances (`account_balance`). Zhang 0.3.4 and earlier silently skip analyzers with both `consumes` and `open_meta` empty, so general ledger analyzers require a release after 0.3.4.
+- **What `analyze` gets**: the records of the kinds it consumes (empty for a general ledger analyzer), in the order Zhang processed the ledger, and the ledger's settings: `input.records[i]` with `kind`, `seq`, `date`, `time`, `has_time`, `timestamp` (and `written_time`, the time as written, for a time a daylight-saving change skips, which `time` and `timestamp` read an hour later), `fields` (`fields.values` for a `custom` directive), `meta`, `file` and `line`, `input.ledger` with `title`, `operating_currency` and `timezone`, and `input.last_transaction`, the ledger's last transaction (`seq` and `date`; `nil` without transactions).
 - **What it reads**: the ledger through `zhang.query`, `zhang.query_params` and `zhang.query_schema`, each query with the limits of `POST /api/query`, at most 10,000 of them; `zhang.ledger_info`; `zhang.convert`; and `zhang.now`, the time of the load, which makes the ledger depend on the date. `#errors` and the `errors` and `balanced` columns are refused while it analyses, and so are its own tables. It reads no file, reaches no network and writes nothing: `zhang.query_builtin`, `zhang.read_file`, `zhang.list_dir` and `zhang.write` raise, and what it reports with `zhang.emit_error` is only logged.
-- **What it returns**: a table of the shape of the output, `diagnostics`, `tables`, `series` and `labels`. A cell is a string, an integer, a boolean, a list of strings for a set, a decimal value or a string for a decimal, `{ number = …, currency = … }` (or `{ "12.50", "CNY" }`) for an amount, or `json.null`; a float in a decimal or an amount is refused, and so is a decimal of more than 1000 digits written out in full, before and after its point together. A row of a record table may be the list of its cells in the order of the columns, then maybe its metadata, which is shorter to write and to read; a series fact after a partition's first may leave out the cells it carries and its `$meta`, which it then takes from the fact before it (`["$meta"] = {}` gives it none). The shorter forms need zhang 0.3.0 or later, the first release with analyzers. Where the output has a map, Lua's empty `{}` is written as an object, `json.object()` is not needed: the output itself, `tables`, `series`, `labels`, a row and its `$meta`, a partition's `key`, a label's `params`, a diagnostic's `target` and `metas`. A series partition's `until` is a Lua keyword: write `["until"] = "2024-11-01"`.
+- **What it returns**: a table of the shape of the output, `diagnostics`, `tables`, `series` and `labels` — all optional, so a diagnostics-only analyzer can omit `tables`, `columns`, and `queries` from its manifest and return `{ diagnostics = { … } }` (for example binding each diagnostic to a transaction with `target = { txn = id }`). A cell is a string, an integer, a boolean, a list of strings for a set, a decimal value or a string for a decimal, `{ number = …, currency = … }` (or `{ "12.50", "CNY" }`) for an amount, or `json.null`; a float in a decimal or an amount is refused, and so is a decimal of more than 1000 digits written out in full, before and after its point together. A row of a record table may be the list of its cells in the order of the columns, then maybe its metadata, which is shorter to write and to read; a series fact after a partition's first may leave out the cells it carries and its `$meta`, which it then takes from the fact before it (`["$meta"] = {}` gives it none). The shorter forms need zhang 0.3.0 or later, the first release with analyzers. Where the output has a map, Lua's empty `{}` is written as an object, `json.object()` is not needed: the output itself, `tables`, `series`, `labels`, a row and its `$meta`, a partition's `key`, a label's `params`, a diagnostic's `target` and `metas`. A series partition's `until` is a Lua keyword: write `["until"] = "2024-11-01"`.
 - **When it fails**: an error it raises (uncaught, with the script's line), no `analyze` function, an output that does not hold, its `timeout` or its [Lua memory](#limits) (the reason `memory`). The ledger still loads, with one [`PluginAnalysisFailed`](/reference/error-codes/#pluginanalysisfailed) error on the plugin's directive whose `reason` is `trap`, `output`, `timeout` or `memory` and whose `message` says what; a query of its tables answers that they are unavailable. A manifest that does not hold fails every analysis with the reason `manifest`.
 - **What it costs**: every load and every write analyses the ledger again, so the script runs on the path of every `POST /api/transactions`. Ask few questions, each aggregated in Zhang (`GROUP BY`, `sum`, `convert`), rather than reading postings one by one, and add up only what the queries give.
+
+A diagnostics-only general ledger analyzer needs neither `consumes`/`open_meta` nor `tables`:
+
+```lua
+-- plugins/posting_check.lua: compare a posting metadata checkpoint against account_balance
+local d = zhang.decimal
+local M = {
+  name = "posting_check", version = "0.1.0", types = { "Analyzer" },
+  analysis_abi = 1,
+  diagnostics = { { kind = "BalanceMismatch" } },
+}
+
+function M.analyze()
+  local rows = zhang.query(
+    "SELECT id, account, meta('expected_balance'), number(only('CNY', units(account_balance))) " ..
+    "WHERE meta('expected_balance') IS NOT NULL ORDER BY seq, posting_index"
+  ).rows
+  local diagnostics = {}
+  for _, row in ipairs(rows) do
+    local txn_id, account, expected, actual = row[1], row[2], row[3], row[4]
+    -- this minimal example checks only plain "<number> CNY" values and skips other formats
+    local expected_num = expected:match("^([+-]?%d+%.?%d*)%s+CNY$")
+    if expected_num and d(actual) ~= d(expected_num) then
+      diagnostics[#diagnostics + 1] = {
+        kind = "BalanceMismatch",
+        target = { txn = txn_id },
+        metas = { account = account, expected = expected_num, actual = actual },
+        message = account .. " expected " .. expected_num .. " CNY, got " .. actual .. " CNY",
+      }
+    end
+  end
+  return { diagnostics = diagnostics }
+end
+
+return M
+```
 
 ## JSON
 

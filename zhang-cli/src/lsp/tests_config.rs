@@ -1,5 +1,6 @@
 //! Load-failure diagnostics and explicit configuration recovery regression tests.
 
+use std::convert::TryFrom;
 use std::time::Duration;
 
 use lsp_types::notification::{DidChangeWatchedFiles, DidSaveTextDocument};
@@ -380,4 +381,90 @@ fn load_errors_anchor_consistently_at_entry_line_zero_without_blaming_healthy_pl
         assert!(err.message.contains(missing_plugin), "message must name `{}`: {:?}", missing_plugin, err);
         assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
     }
+}
+
+const GENERAL_LEDGER_AUDIT_LUA: &str = r#"
+local d = zhang.decimal
+local M = {
+  name = "ledger_audit",
+  version = "0.1.0",
+  types = { "Analyzer" },
+  analysis_abi = 1,
+  diagnostics = { { kind = "BalanceMismatch" } },
+}
+function M.analyze()
+  local rows = zhang.query(
+    "SELECT id, account, meta('expected_balance'), number(only('CNY', units(account_balance))) " ..
+    "WHERE meta('expected_balance') IS NOT NULL ORDER BY seq, posting_index"
+  ).rows
+  local diagnostics = {}
+  for _, row in ipairs(rows) do
+    local txn_id, account, expected_text, actual = row[1], row[2], row[3], row[4]
+    local expected_num = expected_text:match("^([+-]?%d+%.?%d*)%s+CNY$")
+    if expected_num ~= nil and d(actual) ~= d(expected_num) then
+      diagnostics[#diagnostics + 1] = {
+        kind = "BalanceMismatch",
+        target = { txn = txn_id },
+        metas = { account = account, expected = expected_num, actual = actual },
+        message = account .. " expected " .. expected_num .. " CNY, got " .. actual .. " CNY",
+      }
+    end
+  end
+  return { diagnostics = diagnostics }
+end
+return M
+"#;
+
+#[test]
+fn general_ledger_analyzer_publishes_transaction_diagnostics_in_lsp() {
+    let dir = CanonicalTempDir::new();
+    std::fs::write(dir.path().join("ledger_audit.lua"), GENERAL_LEDGER_AUDIT_LUA).expect("write analyzer");
+    let main_path = dir.path().join("main.zhang");
+    let main_text = concat!(
+        "option \"features.plugin\" \"true\"\n",
+        "option \"operating_currency\" \"CNY\"\n",
+        "plugin \"ledger_audit.lua\"\n",
+        "1970-01-01 commodity CNY\n",
+        "1970-01-01 open Assets:Wallet\n",
+        "1970-01-01 open Expenses:Food\n",
+        "2024-01-01 * \"Deposit\"\n",
+        "  Assets:Wallet 100 CNY\n",
+        "    expected_balance: \"100 CNY\"\n",
+        "  Expenses:Food -100 CNY\n",
+        "2024-01-02 * \"Lunch\"\n",
+        "  Assets:Wallet -20 CNY\n",
+        "    expected_balance: \"70 CNY\"\n",
+        "  Expenses:Food 20 CNY\n",
+    );
+    std::fs::write(&main_path, main_text).expect("write main");
+    let main_uri = path_to_uri(&main_path).expect("main uri");
+    let lunch_line = u32::try_from(
+        main_text
+            .lines()
+            .position(|line| line.starts_with("2024-01-02 * \"Lunch\""))
+            .expect("lunch line"),
+    )
+    .expect("u32");
+
+    let mut opts = default_opts(Some(dir.path().to_path_buf()), None);
+    opts.plugins = LspPluginMode::Read;
+    let mut client = MemoryClient::start(opts, Duration::from_millis(20));
+    client.initialize(Some(dir.path()), None);
+    client.open_doc(&main_uri, "zhang", 1, main_text);
+
+    let published = client.wait_diagnostics(Duration::from_secs(15), |p| {
+        p.uri == main_uri
+            && p.diagnostics
+                .iter()
+                .any(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE) && d.code == Some(NumberOrString::String("PluginError".to_owned())))
+    });
+    let diag = published
+        .diagnostics
+        .iter()
+        .find(|d| d.source.as_deref() == Some(SEMANTIC_SOURCE) && d.code == Some(NumberOrString::String("PluginError".to_owned())))
+        .expect("PluginError diagnostic");
+    assert_eq!(diag.severity, Some(DiagnosticSeverity::ERROR));
+    assert_eq!(diag.range.start.line, lunch_line, "{diag:?}");
+    assert_eq!(diag.message, "Plugin ledger_audit: Assets:Wallet expected 70 CNY, got 80 CNY");
+    assert_eq!(client.shutdown(), ExitOutcome::CleanAfterExit);
 }

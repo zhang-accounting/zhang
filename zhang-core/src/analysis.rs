@@ -263,7 +263,8 @@ impl AnalysisFailure {
 pub enum Place {
     /// the directive at this index of [`Ledger::directives`]
     Directive(usize),
-    /// the plugin's directive, or for a default plugin the first directive it reads
+    /// the plugin's directive, or for a default plugin the first directive it reads (or the ledger's first directive
+    /// for a general ledger analyzer)
     Plugin,
 }
 
@@ -428,19 +429,27 @@ fn last_transaction(ledger: &Ledger) -> Option<abi::EntryAt> {
         })
 }
 
-/// Whether `ledger` gives the analyzer declaring `manifest` something to read: a record of a kind it consumes, or an
-/// `open` with metadata it reads. Otherwise it is not called, and its tables are empty.
+/// Whether `ledger` gives the analyzer declaring `manifest` something to read: always `true` for a general ledger
+/// analyzer (declaring neither `consumes` nor `open_meta`), and otherwise a record of a kind it consumes or an `open`
+/// with metadata it reads. When `false`, the analyzer is not called and its tables are empty.
 pub fn reads_something(ledger: &Ledger, manifest: &abi::Manifest, input: &abi::Input) -> bool {
+    if manifest.is_general_ledger() {
+        return true;
+    }
     !input.records.is_empty() || manifest.open_meta.iter().any(|key| !ledger.open_meta_accounts(key).is_empty())
 }
 
 /// The place a diagnostic about the analyzer itself goes to: the span of its `plugin` directive, or for a default plugin
-/// (which has none) the first directive it reads: a record of a kind it consumes, or an `open` with metadata it reads.
+/// (which has none) the first directive it reads: a record of a kind it consumes, an `open` with metadata it reads, or
+/// the ledger's first directive for a general ledger analyzer.
 pub fn plugin_span(ledger: &Ledger, directive_span: &SpanInfo, manifest: Option<&abi::Manifest>) -> Option<SpanInfo> {
     if directive_span.filename.is_some() || !directive_span.content.is_empty() {
         return Some(directive_span.clone());
     }
     let manifest = manifest?;
+    if manifest.is_general_ledger() {
+        return ledger.directives.first().map(|directive| directive.span.clone());
+    }
     ledger
         .directives
         .iter()
@@ -581,7 +590,7 @@ impl Reported {
     }
 
     /// Add `diagnostics`, of an analyzer whose own diagnostics go to `plugin_span` (none for a default plugin the ledger
-    /// gives nothing to read), of `directives`.
+    /// gives nothing to read, or for a general ledger default plugin on an empty ledger), of `directives`.
     pub fn add(&mut self, diagnostics: Vec<Diagnostic>, plugin_span: Option<&SpanInfo>, directives: &[Spanned<Directive>]) {
         for diagnostic in diagnostics {
             match (diagnostic.place, diagnostic.phase) {
@@ -640,7 +649,7 @@ mod test {
     use zhang_ast::SpanInfo;
     use zhang_shared::plugin_abi::analysis as abi;
 
-    use super::{diagnostics, hms, input, merge, ymd, Place, Reported, MAX_DIAGNOSTICS};
+    use super::{diagnostics, hms, input, merge, plugin_span, reads_something, ymd, Place, Reported, MAX_DIAGNOSTICS};
 
     #[test]
     fn a_records_date_and_time_are_written_as_chrono_writes_them() {
@@ -831,5 +840,70 @@ mod test {
             handle
         };
         assert_eq!(handle.with(|it| it.directives.len()), None);
+    }
+
+    #[test]
+    fn a_general_ledger_analyzer_always_runs_while_filtered_analyzers_require_a_match() {
+        let plain = load(
+            "1970-01-01 open Assets:Cash\n\
+             1970-01-01 open Expenses:Food\n\
+             2024-01-01 * \"Coffee\"\n  Expenses:Food 10 CNY\n  Assets:Cash -10 CNY\n",
+        );
+        let manifest_with = |consumes: &[&str], open_meta: &[&str]| -> abi::Manifest {
+            serde_json::from_value(json!({
+                "analysis_abi": 1,
+                "consumes": consumes,
+                "open_meta": open_meta,
+            }))
+            .unwrap()
+        };
+
+        let general = manifest_with(&[], &[]);
+        assert!(reads_something(&plain, &general, &input(&plain, &general)));
+        assert_eq!(
+            plugin_span(&plain, &SpanInfo::default(), Some(&general)),
+            Some(plain.directives[0].span.clone())
+        );
+
+        let consumes_only = manifest_with(&["custom:shop"], &[]);
+        assert!(!reads_something(&plain, &consumes_only, &input(&plain, &consumes_only)));
+        assert_eq!(plugin_span(&plain, &SpanInfo::default(), Some(&consumes_only)), None);
+
+        let open_meta_only = manifest_with(&[], &["budget"]);
+        assert!(!reads_something(&plain, &open_meta_only, &input(&plain, &open_meta_only)));
+        assert_eq!(plugin_span(&plain, &SpanInfo::default(), Some(&open_meta_only)), None);
+
+        let both = manifest_with(&["custom:shop"], &["budget"]);
+        assert!(!reads_something(&plain, &both, &input(&plain, &both)));
+
+        // once the ledger has a matching record or open metadata, the filtered analyzers run
+        let rich = load(TEXT);
+        assert!(reads_something(&rich, &consumes_only, &input(&rich, &consumes_only)));
+        assert!(reads_something(&rich, &open_meta_only, &input(&rich, &open_meta_only)));
+        assert!(reads_something(&rich, &both, &input(&rich, &both)));
+
+        // an empty ledger still triggers a general ledger analyzer without panicking
+        let empty = load("");
+        let empty_input = input(&empty, &general);
+        assert!(reads_something(&empty, &general, &empty_input));
+        assert_eq!(empty_input.last_transaction, None);
+        assert_eq!(plugin_span(&empty, &SpanInfo::default(), Some(&general)), None);
+    }
+
+    #[test]
+    fn a_diagnostic_can_target_a_transaction_by_id() {
+        let ledger = load(
+            "1970-01-01 open Assets:Cash\n\
+             1970-01-01 open Expenses:Food\n\
+             2024-01-01 * \"Coffee\"\n  Expenses:Food 10 CNY\n  Assets:Cash -10 CNY\n",
+        );
+        let (txn_id, _) = ledger.transactions()[0];
+        let expected_index = ledger.directive_index(&txn_id).unwrap();
+        let checked = diagnostics(&ledger, "audit", &manifest(&[]), false, &[reported("Mine", json!({"txn": txn_id.to_string()}))]).unwrap();
+        assert_eq!(checked.len(), 1);
+        assert_eq!(checked[0].kind, ErrorKind::PluginError);
+        assert_eq!(checked[0].place, Place::Directive(expected_index));
+        assert_eq!(checked[0].metas["plugin"], "audit");
+        assert_eq!(checked[0].metas["kind"], "Mine");
     }
 }

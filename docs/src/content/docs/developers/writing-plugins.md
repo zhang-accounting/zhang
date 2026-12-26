@@ -364,8 +364,8 @@ moves into the official plugin `zhang:budget`.
 
 - **When:** at every load, and so at every write, which reloads the ledger: after booking and Zhang's own checks, before
   the errors are numbered. Analyzers run one after the other, in the order of their `plugin` directives.
-- **What it reads:** the *records* of the directive kinds it consumes, and BQL. Not the directive stream: a query
-  aggregates in Zhang, exactly, and only the answer crosses the boundary.
+- **What it reads:** the *records* of the directive kinds it consumes (if any), and BQL. Not the directive stream: a
+  query aggregates in Zhang, exactly, and only the answer crosses the boundary.
 - **What it may do:** nothing else. It reads no file and reaches no network, whatever its directive grants; its
   `timeout` (within `ZHANG_PLUGIN_MAX_TIMEOUT`) and the server's memory limit apply. It may run up to 10,000 queries.
   The analyses of one load share `ZHANG_PLUGIN_MAX_TIMEOUT`: each runs at most what the analyses before it left, and
@@ -403,11 +403,18 @@ registers, so the tables are known before any analysis runs:
     "bql": "SELECT item, price FROM #shop_items WHERE item = :item", "params": [{"name": "item", "type": "str"}]}]}
 ```
 
-- **`consumes`**: the record kinds it reads, `budget`, `budget-add`, `budget-transfer`, `budget-close`, or
-  `custom:<type>` for `custom "<type>"` directives. **`open_meta`**: metadata keys of `open` directives it reads through
-  queries. With no record to read and no `open` with one of those keys, the plugin is not called and its tables are
-  empty.
-- **`diagnostics`**: the kinds it may report. Any other kind fails the analysis.
+- **`consumes`** and **`open_meta`**: `consumes` lists the record kinds the plugin reads (`budget`, `budget-add`,
+  `budget-transfer`, `budget-close`, or `custom:<type>` for `custom "<type>"` directives), and `open_meta` lists the
+  metadata keys of `open` directives it reads through queries. When either list is non-empty and the ledger has no
+  matching record and no `open` directive with any of those keys, Zhang skips calling `analyze` and the plugin's tables
+  stay empty. When **both `consumes` and `open_meta` are empty or omitted**, the plugin is a **general ledger
+  analyzer**: Zhang calls `analyze` on every loaded ledger (with `records: []`), so the plugin can inspect postings and
+  accounts directly through BQL — for example reading posting-level metadata with `meta('…')` and running account
+  balances with `account_balance`. Note that Zhang 0.3.4 and earlier silently skip analyzers whose `consumes` and
+  `open_meta` are both empty; general ledger analyzers require a release after 0.3.4.
+- **`diagnostics`**: the kinds it may report. Any other kind fails the analysis. An analyzer that only emits
+  diagnostics (for example targeting transactions via `{"txn": "<id>"}`) does not need to declare any `tables`,
+  `columns`, or `queries`.
 - **Tables.** A *record table* (`"kind": "records"`) holds every row of the output, in the order published or sorted by
   the columns of `order`, which Zhang checks. A *series table* (`"kind": "series"`) holds per partition only the periods
   that have something, its facts, and Zhang fills the periods between and after them in every query, up to the

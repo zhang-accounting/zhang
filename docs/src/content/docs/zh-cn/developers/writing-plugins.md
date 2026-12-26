@@ -355,7 +355,7 @@ fn route(request: Request) -> Result<Response, Error> {
 分析器在账本加载完成后读取账本，并发布它的发现：**诊断**，会加入账本的错误列表；以及**表**的行，查询读取它们就像读取张记账自己的表一样（`SELECT * FROM #shop_items`）。它不修改账本中的任何内容。这是用于派生数据的插件类型，例如预算：[RFC #698](/developers/rfc-698-budget-plugin/) 把预算迁移到官方插件 `zhang:budget` 中。
 
 - **何时运行**：每次加载时，因此每次写入时也会运行（写入会重新加载账本）：在记账和张记账自己的检查之后，在错误被编号之前。多个分析器按 `plugin` 指令的顺序依次运行。
-- **读取什么**：它所消费的指令种类的*记录*，以及 BQL。不读取指令流：查询在张记账中精确地完成聚合，只有答案跨越边界。
+- **读取什么**：它所消费的指令种类的*记录*（如有），以及 BQL。不读取指令流：查询在张记账中精确地完成聚合，只有答案跨越边界。
 - **可以做什么**：除此之外什么都不能做。无论指令授予了什么，它都不读取文件，也不访问网络；它的 `timeout`（不超过 `ZHANG_PLUGIN_MAX_TIMEOUT`）和服务器的内存上限照常生效。它最多可以运行 10,000 次查询。一次加载的所有分析共用 `ZHANG_PLUGIN_MAX_TIMEOUT`：每个分析最多运行之前的分析剩下的时间；轮到某个分析器时若已超过这个时间，它不会运行，并以原因 `timeout` 失败。
 - **失败时**（trap、超时、内存不足、输出不成立、清单不成立），账本仍会加载，这与失败的 processor 不同：插件的指令上会有一个 [`PluginAnalysisFailed`](/zh-cn/reference/error-codes/#pluginanalysisfailed) 错误，查询它的表或标签列会回答它们不可用。其他分析器不受影响，下一次加载会重新尝试。
 
@@ -386,8 +386,8 @@ fn route(request: Request) -> Result<Response, Error> {
     "bql": "SELECT item, price FROM #shop_items WHERE item = :item", "params": [{"name": "item", "type": "str"}]}]}
 ```
 
-- **`consumes`**：它读取的记录种类，`budget`、`budget-add`、`budget-transfer`、`budget-close`，或者表示 `custom "<type>"` 指令的 `custom:<type>`。**`open_meta`**：它通过查询读取的 `open` 指令元数据键。没有可读的记录、也没有带这些键的 `open` 时，插件不会被调用，它的表为空。
-- **`diagnostics`**：它可以报告的诊断种类。报告其他种类会使分析失败。
+- **`consumes` 与 `open_meta`**：`consumes` 列出插件读取的记录种类（`budget`、`budget-add`、`budget-transfer`、`budget-close`，或表示 `custom "<type>"` 指令的 `custom:<type>`）；`open_meta` 列出它通过查询读取的 `open` 指令元数据键。当两者任一非空，且账本中没有匹配的记录、也没有带这些键的 `open` 指令时，张记账会跳过调用 `analyze`，插件的表保持为空。当**`consumes` 和 `open_meta` 都为空或省略**时，该插件视为**全账本分析器**：每次账本加载时张记账都会调用 `analyze`（`records` 为空数组），让插件直接通过 BQL 检视全账本数据——例如用 `meta('…')` 读取分录级元数据、用 `account_balance` 读取账户累计余额。注意：张记账 0.3.4 及更早版本会静默跳过同时不声明 `consumes` 和 `open_meta` 的分析器；全账本分析器需要 0.3.4 之后包含此改动的版本。
+- **`diagnostics`**：它可以报告的诊断种类。报告其他种类会使分析失败。仅发出诊断的分析器（例如通过 `{"txn": "<id>"}` 将诊断挂在交易上）无需声明任何 `tables`、`columns` 或 `queries`。
 - **表**。*记录表*（`"kind": "records"`）保存输出中的每一行，顺序为发布的顺序，或者按 `order` 中的列排序（张记账会检查）。*序列表*（`"kind": "series"`）每个分区只保存有内容的周期，即它的事实；张记账在每次查询时填充事实之间和之后的周期，直到分区的 `until`、在 `extend_to_today` 时直到当前月份，但不会超过查询的日期过滤条件保留的范围：`carry` 复制上一行的值，`zero` 是以其商品计的零，`{"previous": "<列>"}` 是上一行中另一个以 `carry` 填充的列的值。周期列保存每个月的第一天，`derive` 中的列是它的年份或月份。列的类型是 `str`、`int`、`decimal`、`date`、`bool`、`amount`、`set` 和 `metas` 之一；`wildcard` 列出 `SELECT *` 展开的列（默认是全部列）。
 - **标签列**（`columns`）：`postings` 的一个 `set` 列，它在一条分录上的值是谓词对该分录成立的那些标签。谓词是针对一条分录的 BQL，读取 `:label` 和声明的参数，每个标签在输出中绑定这些参数。它不读取累计余额、聚合，也不读取插件的表。
 - **命名查询**（`queries`）：针对账本各表（包括它自己的表）、带有类型化参数的 BQL，服务器把它们与[内置查询](/zh-cn/reference/builtin-queries/#http-api)一起列出和执行：`GET /api/query/builtins`、`POST /api/query/builtins/{name}`、批量形式和 `/text` 形式，以及路由插件的 `zhang_query_builtin`。参数类型是 `bool`、`int`、`decimal`、`str`、`date` 和 `set` 之一，查询必须按名称用到它声明的每个参数。每个查询都必须在账本加载时能够编译，否则插件得不到它的任何表和查询，并会被报告。
