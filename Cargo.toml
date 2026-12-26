@@ -45,7 +45,7 @@ default-members = [
 # zhang-plugin-sdk and its examples (the plugin API's own version), and bindings/wasm (the npm package's version, written
 # from the tag by bindings/wasm/update-cargo-version.sh)
 [workspace.package]
-version = "0.3.4"
+version = "0.3.5"
 
 [workspace.dependencies]
 base64 = "0.23"
