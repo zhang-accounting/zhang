@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-26
+
+### Added
+
+- **General-ledger analyzer support (`Manifest::is_general_ledger()`)**: analyzer plugins that leave both `consumes`
+  and `open_meta` empty now run on every ledger load and reload across `zhang serve` and `zhang lsp`, enabling
+  standalone BQL-based analyzer plugins to inspect postings and posting-level metadata without subscribing to specific
+  directives or open metadata (#955)
+  - *Note*: existing third-party analyzers with empty `consumes` and `open_meta` (previously skipped) now execute on
+    every load and reload and count toward `ZHANG_PLUGIN_MAX_TIMEOUT`.
+
+### Documentation
+
+- **Comprehensive documentation refresh**: adds a bilingual (English and Simplified Chinese) Web UI tour with updated
+  v0.3.4 screenshots (#954), Production Deployment guide (#953), Ledger Syntax and HTTP API references (#952), Web
+  Editor guide, CLI reference, and What's New page (#951), plus Starlight last-updated timestamps, refreshed landing
+  pages, and factual fixes across documentation (#949)
+
+### Chores
+
+- **Rust 1.101 lint compatibility**: moves inline test modules to the end of files to satisfy
+  `clippy::items_after_test_module` (#949)
+
 ## [0.3.4] - 2026-12-23
 
 ### Added
